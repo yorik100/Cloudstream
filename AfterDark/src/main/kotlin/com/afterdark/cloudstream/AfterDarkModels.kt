@@ -47,25 +47,27 @@ data class PlaybackRequest(
 
     companion object {
         fun decode(data: String): PlaybackRequest? {
-            val values = data.split("&")
-                .mapNotNull { part ->
+            val values = runCatching {
+                data.split("&").mapNotNull { part ->
                     val index = part.indexOf('=')
                     if (index <= 0) return@mapNotNull null
                     urlDecode(part.substring(0, index)) to urlDecode(part.substring(index + 1))
-                }
-                .toMap()
+                }.toMap()
+            }.getOrNull() ?: return null
 
-            val tmdbId = values["tmdbId"]?.toIntOrNull() ?: return null
+            val tmdbId = values["tmdbId"]?.toIntOrNull()?.takeIf { it > 0 } ?: return null
             val type = values["type"]?.takeIf { it == "movie" || it == "tv" } ?: return null
             val title = values["title"]?.takeIf { it.isNotBlank() } ?: return null
+            val season = values["season"]?.let { it.toIntOrNull()?.takeIf { n -> n >= 0 } ?: return null }
+            val episode = values["episode"]?.let { it.toIntOrNull()?.takeIf { n -> n > 0 } ?: return null }
 
             return PlaybackRequest(
                 tmdbId = tmdbId,
                 type = type,
                 title = title,
                 releaseYear = values["releaseYear"]?.toIntOrNull(),
-                season = values["season"]?.toIntOrNull(),
-                episode = values["episode"]?.toIntOrNull(),
+                season = season,
+                episode = episode,
             )
         }
 
@@ -76,28 +78,6 @@ data class PlaybackRequest(
             URLDecoder.decode(value, "UTF-8")
     }
 }
-
-data class CapturedSourceResponse(
-    val proof: String,
-    val url: String,
-    val headers: Map<String, String>,
-    val referer: String?,
-    val statusCode: Int,
-    val body: String,
-)
-
-data class ProofSession(
-    val proof: String,
-    val cookie: String?,
-    val userAgent: String,
-    val sourceRequestUrl: String? = null,
-    val sourceRequestHeaders: Map<String, String> = emptyMap(),
-    val sourceReferer: String? = null,
-    val sourceResponseStatus: Int? = null,
-    val sourceResponseBody: String? = null,
-    val resolvedMedia: ResolvedWebMedia? = null,
-    val resolvedService: String? = null,
-)
 
 data class ParsedSubtitle(
     val language: String,

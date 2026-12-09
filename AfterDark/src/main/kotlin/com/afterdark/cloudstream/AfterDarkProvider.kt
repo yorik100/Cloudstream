@@ -28,585 +28,216 @@ import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URLEncoder
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
-import java.util.concurrent.ConcurrentHashMap
+import java.net.URI
 
 class AfterDarkProvider : MainAPI() {
-    override var mainUrl = AfterDarkDomainResolver.SOURCE_ORIGIN
+    override var mainUrl = AfterDarkDomainResolver.DEFAULT_ORIGIN
+    // Preserve the provider identity and saved CloudStream entries.
     override var name = "AfterDark"
     override var lang = "fr"
-
     override val hasMainPage = true
-    // Only verification opens a WebView; native resolution never opens a player.
-    // Keep CloudStream from treating the unresolved registry URL as a page to
-    // open automatically when link loading fails.
     override val usesWebView = false
     override val hasDownloadSupport = false
     override val hasChromecastSupport = false
     override val loadLinksTimeoutMs: Long? = 210_000L
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
-    private val tmdbApi = "https://api.themoviedb.org/3"
-    private val tmdbImages = "https://image.tmdb.org/t/p"
-
-    // Public frontend key present in AfterDark's current browser bundle.
-    private val tmdbApiKey = "f3d757824f08ea2cff45eb8f47ca3a1e"
-
-    private data class CachedProof(val session: ProofSession, val createdAtNanos: Long)
-    private val proofCache = ConcurrentHashMap<String, CachedProof>()
     private val domainResolver = AfterDarkDomainResolver()
+    private val apiHeaders = AfterDarkDomainResolver.SOURCE_HEADERS + mapOf(
+        "Accept" to "application/json,application/x-ndjson;q=0.9,*/*;q=0.8",
+    )
 
-    private suspend fun ensureAfterDarkDomain(): String? {
-        val resolved = domainResolver.resolve() ?: return null
-        mainUrl = resolved
-        return resolved
+    private suspend fun ensureAfterDarkDomain(): String? = domainResolver.resolve()?.also {
+        mainUrl = it
     }
 
     internal suspend fun prepareDomainInBackground() {
-        Log.i(PROVIDER_TAG, "Résolution AfterDark en arrière-plan démarrée")
-        domainResolver.resolve()?.let { resolved ->
-            mainUrl = resolved
-            Log.i(PROVIDER_TAG, "Résolution AfterDark en arrière-plan réussie : $resolved")
-        } ?: run {
-            Log.w(PROVIDER_TAG, "Résolution AfterDark en arrière-plan sans résultat")
-        }
+        ensureAfterDarkDomain()
     }
 
     private suspend fun requireAfterDarkDomainForPlayback() {
-        Log.i(PROVIDER_TAG, "Résolution AfterDark demandée par le lancement vidéo")
-
-        val resolved = ensureAfterDarkDomain()
-        if (resolved == null) {
-            Log.w(PROVIDER_TAG, "Lancement vidéo annulé : aucun lien AfterDark trouvé")
-            throw ErrorLoadingException("Le lien AfterDark n'a pas été trouvé")
+        if (ensureAfterDarkDomain() == null) {
+            throw ErrorLoadingException("Le lien AfterDark / GoStrm n'a pas été trouvé")
         }
-
-        Log.i(PROVIDER_TAG, "Résolution AfterDark pour la vidéo réussie : $resolved")
     }
 
     override val mainPage = mainPageOf(
-        "movie" to "Films populaires",
-        "tv" to "Séries populaires",
+        "films" to "Films GoStrm",
+        "series" to "Séries GoStrm",
     )
 
-    private fun encode(value: String): String =
-        URLEncoder.encode(value, "UTF-8")
-
-    private fun tmdbUrl(
-        path: String,
-        params: Map<String, String?> = emptyMap(),
-    ): String {
-        val query = linkedMapOf(
-            "api_key" to tmdbApiKey,
-            "language" to "fr-FR",
-            "include_adult" to "false",
-        )
-
-        params.forEach { (key, value) ->
-            if (value != null) query[key] = value
-        }
-
-        return "$tmdbApi$path?" + query.entries.joinToString("&") { (key, value) ->
-            "${encode(key)}=${encode(value)}"
-        }
-    }
-
-    private fun poster(path: String?, size: String = "w500"): String? =
-        path?.takeIf { it.isNotBlank() }?.let { "$tmdbImages/$size$it" }
-
-    private fun year(date: String?): Int? =
-        date?.take(4)?.toIntOrNull()
-
-    private fun watchUrl(type: String, id: Int): String =
-        "$mainUrl/watch/$type-$id"
+    private fun watchUrl(type: String, id: Int): String = "$mainUrl/watch/$type-$id"
 
     private fun JSONObject.stringOrNull(key: String): String? =
-        optString(key, "").trim().takeIf { it.isNotEmpty() }
-
-    private fun JSONObject.stringMap(key: String): Map<String, String> {
-        val obj = optJSONObject(key) ?: return emptyMap()
-        val result = LinkedHashMap<String, String>()
-        val keys = obj.keys()
-
-        while (keys.hasNext()) {
-            val name = keys.next()
-            val value = obj.optString(name, "")
-            if (value.isNotBlank()) result[name] = value
-        }
-
-        return result
-    }
+        if (isNull(key)) null else optString(key).trim().takeIf(String::isNotEmpty)
 
     private fun JSONArray.objects(): Sequence<JSONObject> = sequence {
-        for (index in 0 until length()) {
-            optJSONObject(index)?.let { yield(it) }
+        for (index in 0 until length()) optJSONObject(index)?.let { yield(it) }
+    }
+
+    private fun JSONArray.strings(): List<String> = (0 until length()).mapNotNull {
+        if (isNull(it)) null else optString(it).takeIf(String::isNotBlank)
+    }
+
+    private suspend fun apiText(
+        path: String,
+        referer: String = "$mainUrl/",
+        timeout: Long = 20L,
+    ): String {
+        val response = app.get(
+            url = "$mainUrl$path",
+            headers = apiHeaders,
+            referer = referer,
+            cacheTime = 0,
+            timeout = timeout,
+        )
+        if (response.code !in 200..299) {
+            throw ErrorLoadingException("GoStrm : HTTP ${response.code}")
+        }
+        return response.text
+    }
+
+    private suspend fun apiObject(path: String, timeout: Long = 20L): JSONObject =
+        runCatching { JSONObject(apiText(path, timeout = timeout)) }.getOrElse {
+            if (it is CancellationException) throw it
+            if (it is ErrorLoadingException) throw it
+            throw ErrorLoadingException("Réponse GoStrm invalide")
+        }
+
+    private fun score(meta: List<String>): Score? = Score.from10(
+        meta.firstOrNull { it.endsWith("/10") }?.substringBefore("/")
+            ?.replace(',', '.')?.toDoubleOrNull(),
+    )
+
+    private fun JSONObject.toSearchResponse(): SearchResponse? {
+        val id = stringOrNull("id") ?: return null
+        val match = Regex("""^(movie|tv)-(\d+)$""").matchEntire(id) ?: return null
+        val tmdb = match.groupValues[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
+        val type = match.groupValues[1]
+        val title = stringOrNull("title") ?: return null
+        val meta = optJSONArray("meta")?.strings().orEmpty()
+        val year = stringOrNull("year")?.toIntOrNull()
+            ?: meta.firstOrNull { Regex("""\d{4}""").matches(it) }?.toIntOrNull()
+        val poster = stringOrNull("poster") ?: stringOrNull("image") ?: stringOrNull("backdrop")
+        val rating = if (isNull("rating")) score(meta) else Score.from10(optDouble("rating"))
+        return if (type == "movie") {
+            newMovieSearchResponse(title, watchUrl(type, tmdb), TvType.Movie) {
+                posterUrl = poster
+                this.year = year
+                this.score = rating
+            }
+        } else {
+            newTvSeriesSearchResponse(title, watchUrl(type, tmdb), TvType.TvSeries) {
+                posterUrl = poster
+                this.year = year
+                this.score = rating
+            }
         }
     }
 
-    private suspend fun tmdbGet(path: String, params: Map<String, String?> = emptyMap()): JSONObject {
-        val response = app.get(tmdbUrl(path, params), cacheTime = 0)
-        return runCatching { JSONObject(response.text) }
-            .getOrElse { throw ErrorLoadingException("Réponse TMDB invalide") }
-    }
-
-    private fun JSONObject.toSearchResponse(forcedType: String? = null): SearchResponse? {
-        val mediaType = forcedType ?: stringOrNull("media_type") ?: return null
-        if (mediaType != "movie" && mediaType != "tv") return null
-
-        val id = optInt("id", 0).takeIf { it > 0 } ?: return null
-        val itemName = if (mediaType == "movie") {
-            stringOrNull("title")
-        } else {
-            stringOrNull("name")
-        } ?: return null
-
-        val itemYear = year(
-            if (mediaType == "movie") stringOrNull("release_date")
-            else stringOrNull("first_air_date")
-        )
-
-        val itemPoster = poster(stringOrNull("poster_path"))
-        val itemScore = Score.from10(
-            if (has("vote_average")) optDouble("vote_average") else null
-        )
-
-        return if (mediaType == "movie") {
-            newMovieSearchResponse(
-                name = itemName,
-                url = watchUrl(mediaType, id),
-                type = TvType.Movie,
-            ) {
-                posterUrl = itemPoster
-                year = itemYear
-                score = itemScore
-            }
-        } else {
-            newTvSeriesSearchResponse(
-                name = itemName,
-                url = watchUrl(mediaType, id),
-                type = TvType.TvSeries,
-            ) {
-                posterUrl = itemPoster
-                year = itemYear
-                score = itemScore
-            }
-        }
-    }
-
-    override suspend fun getMainPage(
-        page: Int,
-        request: MainPageRequest,
-    ): HomePageResponse {
-        if (ensureAfterDarkDomain() == null) {
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        // /explore returns complete editorial rows; it has no page parameter.
+        if (page > 1 || ensureAfterDarkDomain() == null) {
             return newHomePageResponse(request, emptyList<SearchResponse>(), false)
         }
-
-        val type = if (request.data == "tv") "tv" else "movie"
-        val endpoint = if (type == "tv") "/tv/popular" else "/movie/popular"
-        val root = tmdbGet(endpoint, mapOf("page" to page.toString()))
-        val results = root.optJSONArray("results") ?: JSONArray()
-
-        val items = results.objects()
-            .mapNotNull { it.toSearchResponse(type) }
-            .toList()
-
-        val totalPages = root.optInt("total_pages", page)
-        return newHomePageResponse(request, items, page < totalPages)
+        val section = if (request.data == "series") "series" else "films"
+        val root = apiObject("/api/explore/$section")
+        val rows = (root.optJSONArray("rows") ?: JSONArray()).objects()
+        val cards = rows.flatMap { (it.optJSONArray("items") ?: JSONArray()).objects() }
+        val hero = (root.optJSONArray("hero") ?: JSONArray()).objects()
+        val items = (cards + hero).mapNotNull { it.toSearchResponse() }.distinctBy { it.url }.toList()
+        return newHomePageResponse(request, items, false)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        if (query.isBlank()) return emptyList()
-        if (ensureAfterDarkDomain() == null) return emptyList()
-
-        val root = tmdbGet(
-            "/search/multi",
-            mapOf(
-                "query" to query,
-                "page" to "1",
-            ),
-        )
-        val results = root.optJSONArray("results") ?: JSONArray()
-
-        return results.objects()
-            .mapNotNull { it.toSearchResponse() }
-            .distinctBy { it.url }
-            .toList()
+        if (query.isBlank() || ensureAfterDarkDomain() == null) return emptyList()
+        val params = GostrmProtocol.query(mapOf("q" to query.trim(), "page" to "1"))
+        return (apiObject("/api/search?$params").optJSONArray("items") ?: JSONArray())
+            .objects().mapNotNull { it.toSearchResponse() }.distinctBy { it.url }.toList()
     }
 
     override suspend fun load(url: String): LoadResponse {
-        if (ensureAfterDarkDomain() == null) {
-            throw ErrorLoadingException("AfterDark est temporairement inaccessible")
-        }
-
-        val match = Regex("""/watch/(movie|tv)-(\d+)""").find(url)
+        requireAfterDarkDomainForPlayback()
+        // Accept both new title links and previously saved watch links, including
+        // those from an old domain. Always fetch metadata on the resolved origin.
+        val path = runCatching { URI(url).path }.getOrNull().orEmpty()
+        val match = Regex("""/(?:watch|title)/(movie|tv)-(\d+)/?$""").matchEntire(path)
             ?: throw ErrorLoadingException("URL AfterDark invalide")
-
         val type = match.groupValues[1]
-        val tmdbId = match.groupValues[2].toIntOrNull()
+        val id = match.groupValues[2].toIntOrNull()?.takeIf { it > 0 }
             ?: throw ErrorLoadingException("TMDB ID invalide")
+        val root = apiObject("/api/titles/$type-$id")
+        val details = root.optJSONObject("detail") ?: throw ErrorLoadingException("Titre introuvable")
+        val title = details.stringOrNull("title") ?: throw ErrorLoadingException("Titre introuvable")
+        val year = details.optInt("releaseYear", 0).takeIf { it > 0 }
+        val poster = details.stringOrNull("posterPath")?.let { "https://image.tmdb.org/t/p/w500$it" }
+        val backdrop = details.stringOrNull("backdrop")
+        val overview = details.stringOrNull("overview")
+        val genres = details.optJSONArray("genres")?.strings().orEmpty()
+        val meta = details.optJSONArray("meta")?.strings().orEmpty()
+        val rating = score(meta)
+        val currentUrl = watchUrl(type, id)
 
-        val details = tmdbGet("/$type/$tmdbId")
-
-        val title = if (type == "movie") {
-            details.stringOrNull("title")
-        } else {
-            details.stringOrNull("name")
-        } ?: throw ErrorLoadingException("Titre introuvable")
-
-        val releaseYear = year(
-            if (type == "movie") details.stringOrNull("release_date")
-            else details.stringOrNull("first_air_date")
-        )
-
-        val commonPoster = poster(details.stringOrNull("poster_path"))
-        val backdrop = poster(details.stringOrNull("backdrop_path"), "w1280")
-        val plotText = details.stringOrNull("overview")
-        val scoreValue = Score.from10(
-            if (details.has("vote_average")) details.optDouble("vote_average") else null
-        )
-        val tags = (details.optJSONArray("genres") ?: JSONArray())
-            .objects()
-            .mapNotNull { it.stringOrNull("name") }
-            .toList()
-
-        return if (type == "movie") {
-            val playback = PlaybackRequest(
-                tmdbId = tmdbId,
-                type = "movie",
-                title = title,
-                releaseYear = releaseYear,
-            )
-
-            newMovieLoadResponse(
-                name = title,
-                url = url,
-                type = TvType.Movie,
-                dataUrl = playback.encode(),
+        if (type == "movie") {
+            return newMovieLoadResponse(
+                title, currentUrl, TvType.Movie,
+                PlaybackRequest(id, type, title, year).encode(),
             ) {
-                posterUrl = commonPoster
+                posterUrl = poster
                 backgroundPosterUrl = backdrop
-                year = releaseYear
-                plot = plotText
-                this.tags = tags
-                duration = details.optInt("runtime", 0).takeIf { it > 0 }
-                score = scoreValue
-            }
-        } else {
-            val seasons = (details.optJSONArray("seasons") ?: JSONArray())
-                .objects()
-                .filter { it.optInt("episode_count", 0) > 0 }
-                .sortedBy { it.optInt("season_number", 0) }
-                .toList()
-
-            // Match AfterDark's title page exactly:
-            // an episode is considered aired when air_date is missing or when
-            // its ISO date is <= today's UTC ISO date.
-            val todayUtc = afterDarkTodayUtc()
-            val episodes = mutableListOf<Episode>()
-
-            for (season in seasons) {
-                val seasonNumber = season.optInt("season_number", 0)
-                if (seasonNumber < 0) continue
-
-                val episodeCount = season.optInt("episode_count", 0)
-                val seasonPoster = poster(season.stringOrNull("poster_path"))
-
-                val seasonDetails = runCatching {
-                    tmdbGet("/tv/$tmdbId/season/$seasonNumber")
-                }.getOrNull()
-
-                val episodeMetadata = (seasonDetails?.optJSONArray("episodes") ?: JSONArray())
-                    .objects()
-                    .associateBy { it.optInt("episode_number", 0) }
-
-                for (episodeNumber in 1..episodeCount) {
-                    val metadata = episodeMetadata[episodeNumber]
-                    val airDate = metadata?.stringOrNull("air_date")
-                    val aired = isAiredOnAfterDark(airDate, todayUtc)
-
-                    val episodeTitle = metadata
-                        ?.stringOrNull("name")
-                        ?.takeIf { it.isNotBlank() }
-                        ?: "Épisode $episodeNumber"
-
-                    val episodePoster = poster(
-                        metadata?.stringOrNull("still_path"),
-                        "w500",
-                    ) ?: seasonPoster
-
-                    val episodeOverview = metadata
-                        ?.stringOrNull("overview")
-                        ?.takeIf { it.isNotBlank() }
-
-                    val runtime = metadata
-                        ?.optInt("runtime", 0)
-                        ?.takeIf { it > 0 }
-
-                    val playback = PlaybackRequest(
-                        tmdbId = tmdbId,
-                        type = "tv",
-                        title = title,
-                        releaseYear = releaseYear,
-                        season = seasonNumber,
-                        episode = episodeNumber,
-                    )
-
-                    episodes += newEpisode(
-                        url = playback.encode(),
-                        initializer = {
-                            name = if (aired) {
-                                episodeTitle
-                            } else {
-                                "⏳ À venir · $episodeTitle"
-                            }
-                            this.season = seasonNumber
-                            episode = episodeNumber
-                            posterUrl = episodePoster
-                            description = if (aired) {
-                                episodeOverview
-                            } else {
-                                listOfNotNull(
-                                    airDate?.let { "Prévu le $it" },
-                                    episodeOverview,
-                                ).joinToString("\n\n").ifBlank {
-                                    "Épisode à venir"
-                                }
-                            }
-                            runTime = runtime
-                            addDate(airDate)
-                        },
-                        fix = false,
-                    )
-                }
-            }
-
-            newTvSeriesLoadResponse(
-                name = title,
-                url = url,
-                type = TvType.TvSeries,
-                episodes = episodes,
-            ) {
-                posterUrl = commonPoster
-                backgroundPosterUrl = backdrop
-                year = releaseYear
-                plot = plotText
-                this.tags = tags
-                score = scoreValue
-            }
-        }
-    }
-
-    private fun sourcesApiUrl(request: PlaybackRequest): String {
-        val params = linkedMapOf(
-            "tmdbId" to request.tmdbId.toString(),
-            "type" to request.type,
-            "title" to request.title,
-        )
-
-        request.releaseYear?.let { params["releaseYear"] = it.toString() }
-        request.season?.let { params["season"] = it.toString() }
-        request.episode?.let { params["episode"] = it.toString() }
-
-        return "$mainUrl/api/sources?" + params.entries.joinToString("&") { (key, value) ->
-            "${encode(key)}=${encode(value)}"
-        }
-    }
-
-    private suspend fun fetchSources(
-        request: PlaybackRequest,
-        session: ProofSession,
-    ): Pair<Int, String> {
-        val capturedStatus = session.sourceResponseStatus
-        val capturedBody = session.sourceResponseBody
-
-        if (capturedStatus != null && capturedBody != null) {
-            // Normal v11 flow: this is the exact response from the one official
-            // /api/sources request intercepted during verification.
-            return capturedStatus to capturedBody
-        }
-
-        // Defensive fallback for an older/incomplete in-memory session only.
-        val headers = LinkedHashMap<String, String>()
-
-        session.sourceRequestHeaders.forEach { (key, value) ->
-            if (
-                !key.equals("Host", ignoreCase = true) &&
-                !key.equals("Connection", ignoreCase = true) &&
-                !key.equals("Content-Length", ignoreCase = true) &&
-                !key.equals("Cookie", ignoreCase = true) &&
-                !key.equals("Referer", ignoreCase = true)
-            ) {
-                headers[key] = value
+                this.year = year
+                plot = overview
+                tags = genres
+                duration = meta.firstNotNullOfOrNull(GostrmProtocol::durationMinutes)
+                score = rating
             }
         }
 
-        headers["Accept"] = "application/x-ndjson"
-        headers["x-nabi-proof"] = session.proof
-        headers["User-Agent"] = session.userAgent
-
-        session.cookie?.takeIf { it.isNotBlank() }?.let {
-            headers["Cookie"] = it
-        }
-
-        // Replay the exact official GET /api/sources observed by the WebView
-        // for this exact episode instead of rebuilding the URL after proof.
-        val sourceUrl = session.sourceRequestUrl
-            ?.takeIf { it.startsWith("$mainUrl/api/sources") }
-            ?: sourcesApiUrl(request)
-
-        val response = app.get(
-            url = sourceUrl,
-            headers = headers,
-            referer = session.sourceReferer ?: request.watchUrl(mainUrl),
-            cacheTime = 0,
-        )
-
-        return response.okhttpResponse.code to response.text
-    }
-
-    private suspend fun obtainSession(
-        request: PlaybackRequest,
-        backgroundPreload: Boolean,
-    ): ProofSession? {
-        // /api/sources contains expiring signed URLs, not a reusable catalogue.
-        // Consume a recent capture once; never reuse it indefinitely on replay.
-        proofCache.remove(request.sessionKey)?.takeIf {
-            System.nanoTime() - it.createdAtNanos < 60_000_000_000L
-        }?.let { return it.session }
-
-        val session = try {
-            AfterDarkProofWebView.acquire(
-                request = request,
-                mainUrl = mainUrl,
-                backgroundPreload = backgroundPreload,
-            )
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
-        } ?: return null
-
-        if (session.resolvedMedia == null) {
-            proofCache[request.sessionKey] = CachedProof(session, System.nanoTime())
-        }
-        return session
-    }
-
-    private fun parseSubtitle(node: JSONObject): ParsedSubtitle? {
-        val url = sequenceOf("url", "file", "src")
-            .mapNotNull { node.stringOrNull(it) }
-            .firstOrNull()
-            ?: return null
-
-        val language = sequenceOf("language", "lang", "label", "name")
-            .mapNotNull { node.stringOrNull(it) }
-            .firstOrNull()
-            ?: "Sous-titre"
-
-        return ParsedSubtitle(
-            language = language,
-            url = url,
-            headers = node.stringMap("headers"),
-        )
-    }
-
-    private fun parseSubtitles(array: JSONArray?): List<ParsedSubtitle> {
-        if (array == null) return emptyList()
-
-        val result = ArrayList<ParsedSubtitle>()
-
-        for (index in 0 until array.length()) {
-            val raw = array.opt(index)
-            when (raw) {
-                is String -> if (raw.startsWith("http")) {
-                    result += ParsedSubtitle("Sous-titre", raw)
-                }
-                is JSONObject -> parseSubtitle(raw)?.let { result += it }
+        val episodes = mutableListOf<Episode>()
+        val seasons = (details.optJSONArray("seasons") ?: JSONArray()).objects()
+            .filter { it.optInt("number", -1) >= 0 && it.optInt("episodeCount", 0) > 0 }
+            .sortedBy { it.optInt("number") }.toList()
+        for (season in seasons) {
+            val number = season.optInt("number")
+            val metadata = try {
+                JSONArray(apiText("/api/titles/tv-$id/seasons/$number"))
+                    .objects().associateBy { it.optInt("number", 0) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Keep all declared episode numbers if one metadata call fails.
+                Log.w(PROVIDER_TAG, "Métadonnées indisponibles: tv-$id saison $number")
+                emptyMap<Int, JSONObject>()
+            }
+            for (episode in 1..season.optInt("episodeCount")) {
+                val item = metadata[episode]
+                val episodeTitle = item?.stringOrNull("title") ?: "Épisode $episode"
+                val aired = item?.optBoolean("aired", true) ?: true
+                val description = item?.stringOrNull("description")
+                val airDate = item?.stringOrNull("airDate") ?: item?.stringOrNull("air_date")
+                val playback = PlaybackRequest(id, "tv", title, year, number, episode)
+                episodes += newEpisode(playback.encode(), initializer = {
+                    name = if (aired) episodeTitle else "⏳ À venir · $episodeTitle"
+                    this.season = number
+                    this.episode = episode
+                    posterUrl = item?.stringOrNull("thumb") ?: poster
+                    this.description = if (aired) description else listOfNotNull("Épisode à venir", description).joinToString("\n\n")
+                    runTime = GostrmProtocol.durationMinutes(item?.stringOrNull("duration"))
+                    addDate(airDate)
+                }, fix = false)
             }
         }
-
-        return result
-    }
-
-    private fun parseNdjson(body: String): List<ParsedSource> {
-        val sources = ArrayList<ParsedSource>()
-
-        body.lineSequence().forEach { rawLine ->
-            val line = rawLine.trim()
-            if (line.isEmpty()) return@forEach
-
-            val group = runCatching { JSONObject(line) }.getOrNull()
-                ?: return@forEach
-            val items = group.optJSONArray("items")
-                ?: return@forEach
-            if (items.length() == 0) return@forEach
-
-            val groupName = group.stringOrNull("provider")
-                ?: group.stringOrNull("id")
-                ?: "AfterDark"
-
-            for (index in 0 until items.length()) {
-                val item = items.optJSONObject(index) ?: continue
-                val sourceUrl = item.stringOrNull("url") ?: continue
-
-                sources += ParsedSource(
-                    group = groupName,
-                    service = item.stringOrNull("service") ?: "AfterDark",
-                    provider = item.stringOrNull("provider") ?: groupName,
-                    url = sourceUrl,
-                    quality = item.stringOrNull("quality"),
-                    language = item.stringOrNull("language"),
-                    type = item.stringOrNull("type"),
-                    proxied = item.optBoolean("proxied", false),
-                    referer = item.stringOrNull("referer"),
-                    headers = item.stringMap("headers"),
-                    subtitles = parseSubtitles(item.optJSONArray("subtitles")),
-                )
-            }
+        return newTvSeriesLoadResponse(title, currentUrl, TvType.TvSeries, episodes) {
+            posterUrl = poster
+            backgroundPosterUrl = backdrop
+            this.year = year
+            plot = overview
+            tags = genres
+            score = rating
         }
-
-        return sources.distinctBy(AfterDarkSourcePolicy::sourceKey)
-    }
-
-    private fun fallbackSources(request: PlaybackRequest): List<ParsedSource> {
-        val season = request.season ?: 1
-        val episode = request.episode ?: 1
-
-        // The verification WebView is destroyed as soon as /api/sources is
-        // captured and is never allowed to mount AfterDark's official player.
-        // Therefore an empty official response reaches this native fallback
-        // path instead of staying inside the /watch page.
-        //
-        // Peachify remains the existing defensive fallback here.
-        val peachify = if (request.type == "tv") {
-            "https://peachify.top/embed/tv/${request.tmdbId}/$season/$episode" +
-                "?dub=French&sub=French&autoNext=30"
-        } else {
-            "https://peachify.top/embed/movie/${request.tmdbId}" +
-                "?dub=French&sub=French"
-        }
-
-        return listOf(
-            ParsedSource(
-                group = "Secours",
-                service = "peachify",
-                provider = "AfterDark",
-                url = peachify,
-                quality = null,
-                language = null,
-                type = "embed",
-                proxied = false,
-                referer = "$mainUrl/",
-                headers = emptyMap(),
-                subtitles = emptyList(),
-            ),
-        )
     }
 
     private fun directType(source: ParsedSource): ExtractorLinkType? {
@@ -630,20 +261,6 @@ class AfterDarkProvider : MainAPI() {
     }
 
     private fun displayName(source: ParsedSource): String = AfterDarkSourcePolicy.displayName(source)
-
-    private fun afterDarkTodayUtc(): String =
-        SimpleDateFormat(
-            "yyyy-MM-dd",
-            Locale.US,
-        ).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date())
-
-    private fun isAiredOnAfterDark(
-        airDate: String?,
-        todayUtc: String,
-    ): Boolean =
-        airDate == null || airDate <= todayUtc
 
     private suspend fun validateResolvedMedia(
         resolved: ResolvedWebMedia,
@@ -670,105 +287,45 @@ class AfterDarkProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        // Keep CloudStream's player in its normal loading state while the same
-        // HTTP-only resolver used at extension startup runs. Throwing here on
-        // failure prevents CloudStream from opening mainUrl (the registry) as
-        // a fallback WebView.
+        val startedAt = System.nanoTime()
         requireAfterDarkDomainForPlayback()
-
         val request = PlaybackRequest.decode(data)
             ?: throw ErrorLoadingException("Données AfterDark invalides")
-
-        val playerRole = AfterDarkRuntime.playerRequestRole(data)
-        val backgroundPreload =
-            request.type == "tv" &&
-                playerRole == AfterDarkPlayerRequestRole.NEXT_PRELOAD
-
-        Log.i(
-            PROVIDER_TAG,
-            "loadLinks ${request.sessionKey}: role=$playerRole " +
-                "backgroundPreload=$backgroundPreload",
-        )
-
-        var session = obtainSession(
-            request = request,
-            backgroundPreload = backgroundPreload,
-        ) ?: return false
-
-        session.resolvedMedia?.let { resolved ->
-            val checked = validateResolvedMedia(resolved)
-            if (checked != null) {
-                val service = session.resolvedService
-                    ?.takeIf { it.isNotBlank() }
-                    ?: "AfterDark"
-
-                callback(
-                    newExtractorLink(
-                        source = service,
-                        name = "AfterDark · $service",
-                        url = checked.url,
-                        type = extractorType(checked),
-                    ) {
-                        referer = checked.referer.orEmpty()
-                        headers = checked.headers
-                    },
-                )
-
-                return true
-            }
-
-            Log.w(
-                PROVIDER_TAG,
-                "Média capturé rejeté par le probe final service=${session.resolvedService.orEmpty()}",
-            )
+        val title = apiObject("/api/watch-title?${GostrmProtocol.targetQuery(request)}")
+        val query = runCatching { GostrmProtocol.streamsQuery(request, title) }.getOrElse {
+            throw ErrorLoadingException("GoStrm a renvoyé un autre titre ou épisode")
         }
+        val response = apiText("/api/streams?$query", request.watchUrl(mainUrl), 60L)
+        // Signed stream URLs are fetched fresh for every playback/preload.
+        val sources = GostrmProtocol.parseStreams(response, mainUrl)
+            .sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
+        if (sources.isEmpty()) return false
 
-        var response = fetchSources(request, session)
-
-        // Proofs are temporary. A real playback request may retry once through
-        // the official WebView flow. Background preload is strictly one-shot:
-        // if it fails, CloudStream will retry normally when the episode is
-        // actually opened.
-        if (response.first == 403) {
-            proofCache.remove(request.sessionKey)
-            if (backgroundPreload) {
-                Log.w(
-                    PROVIDER_TAG,
-                    "Préchargement ${request.sessionKey}: 403, aucun restart en arrière-plan",
-                )
-                return false
-            }
-            session = obtainSession(
-                request = request,
-                backgroundPreload = false,
-            ) ?: return false
-            response = fetchSources(request, session)
+        Log.i(PROVIDER_TAG, "GoStrm ${request.sessionKey}: ${sources.size} sources")
+        val seenSubtitles = HashSet<Pair<String, String>>()
+        suspend fun emitSubtitle(subtitle: ParsedSubtitle) {
+            if (!seenSubtitles.add(subtitle.url to subtitle.language)) return
+            subtitleCallback(newSubtitleFile(subtitle.language, subtitle.url) {
+                headers = subtitle.headers
+            })
         }
-
-        if (response.first !in 200..299) return false
-
-        val parsedSources = parseNdjson(response.second)
-
-        Log.i(
-            PROVIDER_TAG,
-            "Sources officielles reçues ${request.sessionKey}: " +
-                if (parsedSources.isEmpty()) {
-                    "aucune"
-                } else {
-                    parsedSources.joinToString(", ") { parsed ->
-                        val host = AfterDarkMediaProbe.safeHost(parsed.url)
-                            .ifBlank { "sans-host" }
-                        "${parsed.service}@${host}:type=${parsed.type.orEmpty()}"
-                    }
-                },
-        )
-
-        // The verification-only WebView always returns control after capturing
-        // /api/sources, including when the official response has no items.
-        val sources = if (parsedSources.isEmpty()) {
-            fallbackSources(request)
-        } else {
-            parsedSources
+        // The watch page supplements streams without embedded subtitles through
+        // this separate endpoint. A subtitle outage must not prevent playback.
+        title.stringOrNull("imdb")?.let { imdb ->
+            val params = linkedMapOf("type" to request.type, "imdb" to imdb)
+            if (request.type == "tv") {
+                params["season"] = (request.season ?: 1).toString()
+                params["episode"] = (request.episode ?: 1).toString()
+            }
+            try {
+                val subtitles = apiObject("/api/subtitles?${GostrmProtocol.query(params)}", 10L)
+                GostrmProtocol.parseSubtitles(subtitles.optJSONArray("subtitles"), mainUrl)
+                    .forEach { emitSubtitle(it) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Log.w(PROVIDER_TAG, "Sous-titres complémentaires indisponibles")
+            }
         }
 
         var emitted = false
@@ -795,206 +352,200 @@ class AfterDarkProvider : MainAPI() {
             emitted = true
         }
 
-        for (source in sources) {
-            for (subtitle in source.subtitles) {
-                subtitleCallback(
-                    newSubtitleFile(subtitle.language, subtitle.url) {
-                        if (subtitle.headers.isNotEmpty()) {
-                            headers = subtitle.headers
-                        }
-                    },
-                )
-            }
+        // Keep already validated links if a slow embed consumes the remaining
+        // resolution budget. CloudStream must receive the completed result
+        // before its outer loadLinks timeout cancels the entire operation.
+        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+        withTimeoutOrNull((200_000L - elapsedMs).coerceIn(1L, 100_000L)) {
+            for (source in sources) {
+                source.subtitles.forEach { emitSubtitle(it) }
 
-            if (!seen.add(AfterDarkSourcePolicy.sourceKey(source))) continue
+                if (!seen.add(AfterDarkSourcePolicy.sourceKey(source))) continue
 
-            Log.i(
-                PROVIDER_TAG,
-                "Source reçue service=${source.service} " +
-                    "catégorie=${if (AfterDarkSourcePolicy.isEmbed(source)) "Embed" else "Direct"} " +
-                    "label=${displayName(source)} " +
-                    "host=${AfterDarkMediaProbe.safeHost(source.url)} " +
-                    "type=${source.type.orEmpty()} proxied=${source.proxied}",
-            )
-
-            val type = directType(source)
-            val sourceHost = runCatching {
-                java.net.URI(source.url).host.orEmpty().lowercase()
-            }.getOrDefault("")
-            val isEmbed = AfterDarkSourcePolicy.isEmbed(source)
-            val isKnownNativeEmbed = isEmbed && AfterDarkSourcePolicy.isKnownNative(source)
-            val sourceReferer = source.referer ?: "$mainUrl/"
-            val sourceHeaders = LinkedHashMap<String, String>(source.headers)
-            if (sourceHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
-                sourceHeaders["User-Agent"] = session.userAgent
-            }
-
-            if (!isEmbed && (type != null || source.proxied)) {
-                val checked = validateResolvedMedia(
-                    ResolvedWebMedia(
-                        url = source.url,
-                        referer = sourceReferer,
-                        headers = sourceHeaders,
-                        type = mediaHint(type),
-                    ),
+                Log.i(
+                    PROVIDER_TAG,
+                    "Source reçue service=${source.service} " +
+                        "catégorie=${if (AfterDarkSourcePolicy.isEmbed(source)) "Embed" else "Direct"} " +
+                        "label=${displayName(source)} " +
+                        "host=${AfterDarkMediaProbe.safeHost(source.url)} " +
+                        "type=${source.type.orEmpty()} proxied=${source.proxied}",
                 )
 
-                if (checked != null) {
-                    emitMedia(source, checked)
-                    Log.i(
-                        PROVIDER_TAG,
-                        "Source émise service=${source.service} " +
-                            "host=${AfterDarkMediaProbe.safeHost(checked.url)} " +
-                            "type=${checked.type.orEmpty()}",
-                    )
-                } else {
-                    Log.w(
-                        PROVIDER_TAG,
-                        "Source directe rejetée par le probe service=${source.service} " +
-                            "host=${AfterDarkMediaProbe.safeHost(source.url)}",
-                    )
-                }
-                continue
-            }
-
-            val nativePriorityEmbed = isKnownNativeEmbed
-
-            if (isEmbed) {
-                val nativeResolved = runCatching {
-                    AfterDarkNativeEmbedResolver.resolve(
-                        source = source,
-                        referer = sourceReferer,
-                        userAgent = session.userAgent,
-                    )
-                }.onFailure {
-                    if (it is CancellationException) throw it
-                    Log.w(
-                        PROVIDER_TAG,
-                        "Résolution embed native impossible service=${source.service} host=$sourceHost",
-                        it,
-                    )
-                }.getOrNull()
-
-                if (nativeResolved != null) {
-                    emitMedia(source, nativeResolved)
-                    Log.i(
-                        PROVIDER_TAG,
-                        "Source native émise service=${source.service} " +
-                            "host=${AfterDarkMediaProbe.safeHost(nativeResolved.url)} " +
-                            "type=${nativeResolved.type.orEmpty()}",
-                    )
-                    if (source.group == "Secours") return true
-                    continue
+                val type = directType(source)
+                val sourceHost = runCatching {
+                    java.net.URI(source.url).host.orEmpty().lowercase()
+                }.getOrDefault("")
+                val isEmbed = AfterDarkSourcePolicy.isEmbed(source)
+                val isKnownNativeEmbed = isEmbed && AfterDarkSourcePolicy.isKnownNative(source)
+                val sourceReferer = source.referer ?: "$mainUrl/"
+                val sourceHeaders = LinkedHashMap<String, String>(source.headers)
+                if (sourceHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                    sourceHeaders["User-Agent"] = apiHeaders.getValue("User-Agent")
                 }
 
-                // Uqload's built-in CloudStream extractor can currently emit a
-                // malformed pseudo-manifest. Vidzy also needs its current
-                // decoder. For those two families, never fall back to the
-                // generic built-in extractor after native validation failed.
-                if (nativePriorityEmbed) {
-                    Log.w(
-                        PROVIDER_TAG,
-                        "Embed ${source.service} rejeté après validation native host=$sourceHost",
+                if (!isEmbed && (type != null || source.proxied)) {
+                    val checked = validateResolvedMedia(
+                        ResolvedWebMedia(
+                            url = source.url,
+                            referer = sourceReferer,
+                            headers = sourceHeaders,
+                            type = mediaHint(type),
+                        ),
                     )
-                    continue
-                }
-            }
 
-            val extractedLinks = ArrayList<ExtractorLink>()
-
-            runCatching {
-                loadExtractor(
-                    url = source.url,
-                    referer = sourceReferer,
-                    subtitleCallback = subtitleCallback,
-                    callback = { extractedLinks.add(it) },
-                )
-            }.onFailure { if (it is CancellationException) throw it }
-
-            var extractorEmitted = false
-            for (link in extractedLinks) {
-                if (link.url.isBlank()) {
-                    // Only the dedicated playlist link type is allowed to have
-                    // no single URL. Reject any other blank extractor result.
-                    if (link is ExtractorLinkPlayList) {
-                        callback(link)
-                        emitted = true
-                        extractorEmitted = true
+                    if (checked != null) {
+                        emitMedia(source, checked)
+                        Log.i(
+                            PROVIDER_TAG,
+                            "Source émise service=${source.service} " +
+                                "host=${AfterDarkMediaProbe.safeHost(checked.url)} " +
+                                "type=${checked.type.orEmpty()}",
+                        )
                     } else {
-                        Log.w(PROVIDER_TAG, "Lien extracteur vide rejeté service=${source.service}")
+                        Log.w(
+                            PROVIDER_TAG,
+                            "Source directe rejetée par le probe service=${source.service} " +
+                                "host=${AfterDarkMediaProbe.safeHost(source.url)}",
+                        )
                     }
                     continue
                 }
 
-                val checked = validateResolvedMedia(
-                    ResolvedWebMedia(
-                        url = link.url,
-                        referer = link.referer,
-                        headers = link.headers,
-                        type = mediaHint(link.type),
-                    ),
-                )
+                val nativePriorityEmbed = isKnownNativeEmbed
 
-                if (checked == null) {
+                if (isEmbed) {
+                    val nativeResolved = runCatching {
+                        AfterDarkNativeEmbedResolver.resolve(
+                            source = source,
+                            referer = sourceReferer,
+                            userAgent = apiHeaders.getValue("User-Agent"),
+                        )
+                    }.onFailure {
+                        if (it is CancellationException) throw it
+                        Log.w(
+                            PROVIDER_TAG,
+                            "Résolution embed native impossible service=${source.service} host=$sourceHost",
+                            it,
+                        )
+                    }.getOrNull()
+
+                    if (nativeResolved != null) {
+                        emitMedia(source, nativeResolved)
+                        Log.i(
+                            PROVIDER_TAG,
+                            "Source native émise service=${source.service} " +
+                                "host=${AfterDarkMediaProbe.safeHost(nativeResolved.url)} " +
+                                "type=${nativeResolved.type.orEmpty()}",
+                        )
+                        continue
+                    }
+
+                    // Uqload's built-in CloudStream extractor can currently emit a
+                    // malformed pseudo-manifest. Vidzy also needs its current
+                    // decoder. For those two families, never fall back to the
+                    // generic built-in extractor after native validation failed.
+                    if (nativePriorityEmbed) {
+                        Log.w(
+                            PROVIDER_TAG,
+                            "Embed ${source.service} rejeté après validation native host=$sourceHost",
+                        )
+                        continue
+                    }
+                }
+
+                val extractedLinks = ArrayList<ExtractorLink>()
+
+                runCatching {
+                    loadExtractor(
+                        url = source.url,
+                        referer = sourceReferer,
+                        subtitleCallback = subtitleCallback,
+                        callback = { extractedLinks.add(it) },
+                    )
+                }.onFailure { if (it is CancellationException) throw it }
+
+                var extractorEmitted = false
+                for (link in extractedLinks) {
+                    if (link.url.isBlank()) {
+                        // Only the dedicated playlist link type is allowed to have
+                        // no single URL. Reject any other blank extractor result.
+                        if (link is ExtractorLinkPlayList) {
+                            callback(link)
+                            emitted = true
+                            extractorEmitted = true
+                        } else {
+                            Log.w(PROVIDER_TAG, "Lien extracteur vide rejeté service=${source.service}")
+                        }
+                        continue
+                    }
+
+                    val checked = validateResolvedMedia(
+                        ResolvedWebMedia(
+                            url = link.url,
+                            referer = link.referer,
+                            headers = link.headers,
+                            type = mediaHint(link.type),
+                        ),
+                    )
+
+                    if (checked == null) {
+                        Log.w(
+                            PROVIDER_TAG,
+                            "Lien extracteur rejeté service=${source.service} " +
+                                "host=${AfterDarkMediaProbe.safeHost(link.url)} type=${link.type}",
+                        )
+                        continue
+                    }
+
+                    link.type = extractorType(checked)
+                    link.referer = checked.referer.orEmpty()
+                    link.headers = checked.headers
+                    if (emittedMedia.add(AfterDarkSourcePolicy.mediaKey(source, checked))) {
+                        callback(link)
+                        emitted = true
+                    }
+                    extractorEmitted = true
+                }
+
+                if (extractorEmitted) {
+                    continue
+                }
+
+                // Keep playback in CloudStream. Unsupported embed pages must never
+                // be emitted as if they were direct video files.
+                if (isEmbed) {
                     Log.w(
                         PROVIDER_TAG,
-                        "Lien extracteur rejeté service=${source.service} " +
-                            "host=${AfterDarkMediaProbe.safeHost(link.url)} type=${link.type}",
+                        "Embed non résolu nativement, WebView lecteur interdite: " +
+                            "service=${source.service} host=$sourceHost",
                     )
                     continue
                 }
 
-                link.type = extractorType(checked)
-                link.referer = checked.referer.orEmpty()
-                link.headers = checked.headers
-                if (emittedMedia.add(AfterDarkSourcePolicy.mediaKey(source, checked))) {
-                    callback(link)
-                    emitted = true
-                }
-                extractorEmitted = true
-            }
-
-            if (extractorEmitted) {
-                if (source.group == "Secours") return true
-                continue
-            }
-
-            // Verification-only policy: never launch an embed/player WebView
-            // as a fallback. The native resolver above gets first chance for
-            // every embed (including unknown/new services such as "Thais").
-            if (isEmbed) {
-                Log.w(
-                    PROVIDER_TAG,
-                    "Embed non résolu nativement, WebView lecteur interdite: " +
-                        "service=${source.service} host=$sourceHost",
-                )
-                continue
-            }
-
-            // Unknown non-embed URLs only reach the player after the same
-            // final content probe. Never expose an arbitrary HTTP page as VIDEO.
-            if (!isEmbed) {
-                val checked = validateResolvedMedia(
-                    ResolvedWebMedia(
-                        url = source.url,
-                        referer = sourceReferer,
-                        headers = sourceHeaders,
-                        type = null,
-                    ),
-                )
-                if (checked != null) {
-                    emitMedia(source, checked)
-                } else {
-                    Log.w(
-                        PROVIDER_TAG,
-                        "URL non-embed rejetée par le probe service=${source.service} " +
-                            "host=${AfterDarkMediaProbe.safeHost(source.url)}",
+                // Unknown non-embed URLs only reach the player after the same
+                // final content probe. Never expose an arbitrary HTTP page as VIDEO.
+                if (!isEmbed) {
+                    val checked = validateResolvedMedia(
+                        ResolvedWebMedia(
+                            url = source.url,
+                            referer = sourceReferer,
+                            headers = sourceHeaders,
+                            type = null,
+                        ),
                     )
+                    if (checked != null) {
+                        emitMedia(source, checked)
+                    } else {
+                        Log.w(
+                            PROVIDER_TAG,
+                            "URL non-embed rejetée par le probe service=${source.service} " +
+                                "host=${AfterDarkMediaProbe.safeHost(source.url)}",
+                        )
+                    }
                 }
             }
-        }
 
-        if (!emitted) proofCache.remove(request.sessionKey)
+        }
         return emitted
     }
 

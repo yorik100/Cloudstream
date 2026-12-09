@@ -2,6 +2,7 @@ package com.afterdark.cloudstream
 
 import android.util.Log
 import com.lagradost.cloudstream3.app
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.net.URI
@@ -41,7 +42,13 @@ internal class AfterDarkDomainResolver {
                 return@withLock origin
             }
 
-            Log.w(TAG, "KeepLinkAfterDark.txt invalide ou indisponible")
+            // A fresh install must still work when the announcement or GitHub
+            // registry is unavailable. Validate the shipped origin as well.
+            validateWithClassicHttp(DEFAULT_ORIGIN)?.let { origin ->
+                cachedOrigin = origin
+                return@withLock origin
+            }
+            Log.w(TAG, "Aucun domaine GoStrm disponible")
             null
         }
     }
@@ -55,6 +62,7 @@ internal class AfterDarkDomainResolver {
                 timeout = CLASSIC_TIMEOUT_SECONDS,
             )
         }.onFailure { error ->
+            if (error is CancellationException) throw error
             Log.w(TAG, "Échec du registre avec le client HTTP classique", error)
         }.getOrNull() ?: return null
 
@@ -89,6 +97,7 @@ internal class AfterDarkDomainResolver {
                 timeout = KEEP_LINK_TIMEOUT_SECONDS,
             )
         }.onFailure { error ->
+            if (error is CancellationException) throw error
             Log.w(TAG, "Lecture de KeepLinkAfterDark.txt impossible", error)
         }.getOrNull() ?: return null
 
@@ -117,6 +126,7 @@ internal class AfterDarkDomainResolver {
                 timeout = CLASSIC_TIMEOUT_SECONDS,
             )
         }.onFailure { error ->
+            if (error is CancellationException) throw error
             Log.w(TAG, "Validation HTTP classique impossible pour $normalizedCandidate", error)
         }.getOrNull() ?: return null
 
@@ -140,6 +150,7 @@ internal class AfterDarkDomainResolver {
 
     internal companion object {
         const val LEGACY_PREFERENCES_NAME = "afterdark_domains"
+        const val DEFAULT_ORIGIN = "https://gostrm.mom"
         const val SOURCE_ORIGIN = "https://cherishmylove.space"
         const val SOURCE_URL = "$SOURCE_ORIGIN/"
         const val SOURCE_HOST = "cherishmylove.space"
@@ -174,8 +185,8 @@ internal class AfterDarkDomainResolver {
         )
         private val HTML_TAG = Regex("<[^>]+>")
         private val WHITESPACE = Regex("\\s+")
-        private val AFTERDARK_TITLE = Regex(
-            "<title\\b[^>]*>\\s*Afterdark\\b",
+        private val APPLICATION_TITLE = Regex(
+            "<title\\b[^>]*>\\s*(?:Afterdark|Gostrm)\\b",
             RegexOption.IGNORE_CASE,
         )
 
@@ -220,9 +231,10 @@ internal class AfterDarkDomainResolver {
          * This fingerprint matches the real AfterDark SPA, not the registry.
          */
         fun looksLikeAfterDarkApplication(html: String): Boolean {
-            val branding = AFTERDARK_TITLE.containsMatchIn(html) ||
+            val branding = APPLICATION_TITLE.containsMatchIn(html) ||
                 (html.contains("og:site_name", ignoreCase = true) &&
-                    html.contains("content=\"Afterdark\"", ignoreCase = true))
+                    Regex("""content=["'](?:Afterdark|Gostrm)["']""", RegexOption.IGNORE_CASE)
+                        .containsMatchIn(html))
             val frontend = html.contains("/assets/index-", ignoreCase = true) &&
                 html.contains("<script", ignoreCase = true)
             return branding && frontend
