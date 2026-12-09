@@ -1,6 +1,7 @@
 package com.frembed.cloudstream
 
 import android.util.Log
+import com.frembed.cloudstream.FrembedAvailability.flag
 import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
@@ -70,7 +71,7 @@ class FrembedProvider : MainAPI() {
     override var lang = "fr"
 
     override val hasMainPage = true
-    override val usesWebView = false
+    override val usesWebView = true
     override val hasDownloadSupport = true
     override val hasChromecastSupport = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
@@ -122,9 +123,7 @@ class FrembedProvider : MainAPI() {
         return resolved
     }
 
-    internal suspend fun prepareDomain() {
-        ensureFrembedDomain()
-    }
+    internal suspend fun prepareDomain(): String = ensureFrembedDomain()
 
     override val mainPage = mainPageOf(
         "movie" to "Derniers films Frembed",
@@ -505,21 +504,15 @@ class FrembedProvider : MainAPI() {
         val tmdbId = item.optInt("id", 0).takeIf { it > 0 } ?: return false
 
         return when (mediaType) {
-            "movie" -> fetchMovieServers(tmdbId).isNotEmpty()
-
-            "tv" -> {
-                // Search results do not include a selected episode. Checking
-                // S01E01 prevents Frembed from advertising unrelated TMDB
-                // titles while keeping search reasonably lightweight.
-                val request = FrembedPlaybackRequest(
-                    tmdbId = tmdbId,
-                    type = "tv",
-                    season = 1,
-                    episode = 1,
-                )
-                fetchSeriesServers(request).isNotEmpty()
+            "movie" -> {
+                val players = fetchMoviePlayers(tmdbId)
+                players.available || ((players.free == null || players.vip == null) &&
+                    fetchMovieServers(tmdbId).isNotEmpty())
             }
-
+            "tv" -> fetchSeriesAvailability(tmdbId)?.values?.any { season ->
+                season.values.any { it.available }
+            } ?: (fetchVipAvailability(tmdbId, "series") == true ||
+                fetchSeriesServers(FrembedPlaybackRequest(tmdbId, "tv", 1, 1)).isNotEmpty())
             else -> false
         }
     }
@@ -569,12 +562,16 @@ class FrembedProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse {
         ensureFrembedDomain()
 
-        val match = Regex("""/cloudstream/(movie|tv)/(\d+)""").find(url)
-            ?: throw ErrorLoadingException("URL Frembed invalide")
-
-        val type = match.groupValues[1]
-        val tmdbId = match.groupValues[2].toIntOrNull()
-            ?: throw ErrorLoadingException("TMDB ID invalide")
+        val path = runCatching { URI(url).path }.getOrNull().orEmpty()
+        val publicItem = CATALOGUE_ITEM_PATH.matchEntire(path)
+        val legacy = Regex("""/cloudstream/(movie|tv)/(\d+)/?""").matchEntire(path)
+        val type = when {
+            publicItem != null -> if (publicItem.groupValues[1].equals("movies", true)) "movie" else "tv"
+            legacy != null -> legacy.groupValues[1]
+            else -> throw ErrorLoadingException("URL Frembed invalide")
+        }
+        val tmdbId = (publicItem?.groupValues?.get(3) ?: legacy?.groupValues?.get(2))
+            ?.toIntOrNull()?.takeIf { it > 0 } ?: throw ErrorLoadingException("TMDB ID invalide")
 
         val details = tmdbGet("/$type/$tmdbId")
 
@@ -604,6 +601,7 @@ class FrembedProvider : MainAPI() {
             val playback = FrembedPlaybackRequest(
                 tmdbId = tmdbId,
                 type = "movie",
+                players = fetchMoviePlayers(tmdbId),
             )
 
             newMovieLoadResponse(
@@ -630,24 +628,14 @@ class FrembedProvider : MainAPI() {
             val today = todayUtc()
             val episodes = ArrayList<com.lagradost.cloudstream3.Episode>()
             var hasAvailableEpisode = false
-            // The public title page exposes every season and its hasLinks
-            // flags in one response. Keep the older exact API checks only as
-            // a compatibility fallback if Frembed changes that page format.
             val siteAvailability = fetchSeriesAvailability(tmdbId)
-            if (siteAvailability != null) {
-                Log.i(
-                    LOG_TAG,
-                    "Disponibilités fiche unique saisons=${siteAvailability.size} " +
-                        "épisodes=${siteAvailability.values.sumOf { it.size }}",
-                )
-            } else {
-                Log.w(LOG_TAG, "Fiche unique illisible, secours API épisode par épisode")
-            }
 
             for (season in seasons) {
                 val seasonNumber = season.optInt("season_number", 0)
                 val episodeCount = season.optInt("episode_count", 0)
                 val seasonPoster = poster(season.stringOrNull("poster_path"))
+                val seasonAvailability = siteAvailability?.get(seasonNumber) ?:
+                    if (siteAvailability == null) fetchSeasonAvailability(tmdbId, seasonNumber) else emptyMap()
 
                 val seasonDetails = runCatching {
                     tmdbGet("/tv/$tmdbId/season/$seasonNumber")
@@ -663,22 +651,14 @@ class FrembedProvider : MainAPI() {
                     val airDate = metadata?.stringOrNull("air_date")
                     val future = isFutureEpisode(airDate, today)
 
-                    val playback = FrembedPlaybackRequest(
-                        tmdbId = tmdbId,
-                        type = "tv",
-                        season = seasonNumber,
-                        episode = episodeNumber,
-                    )
-
-                    // Frembed itself decides whether this exact episode exists.
-                    // A future TMDB date never blocks an early Frembed release.
-                    val availableOnFrembed = siteAvailability
-                        ?.let { availability ->
-                            availability[seasonNumber]?.contains(episodeNumber) == true
-                        }
-                        ?: runCatching {
-                            fetchSeriesServers(playback).isNotEmpty()
-                        }.getOrDefault(false)
+                    val request = FrembedPlaybackRequest(tmdbId, "tv", seasonNumber, episodeNumber)
+                    val players = if (seasonAvailability != null) {
+                        seasonAvailability[episodeNumber] ?: FrembedPlayers(free = false, vip = false)
+                    } else {
+                        FrembedPlayers(free = fetchSeriesServers(request).isNotEmpty())
+                    }
+                    val playback = request.copy(players = players)
+                    val availableOnFrembed = players.available
 
                     if (availableOnFrembed) {
                         hasAvailableEpisode = true
@@ -705,11 +685,13 @@ class FrembedProvider : MainAPI() {
                     episodes += newEpisode(
                         url = playback.encode(),
                         initializer = {
-                            name = if (availableOnFrembed) {
-                                episodeTitle
-                            } else {
-                                val dateLabel = airDate?.let { " · $it" }.orEmpty()
-                                "⏳ À venir · $episodeTitle$dateLabel"
+                            name = when {
+                                players.vip == true && players.free == false -> "$episodeTitle · VIP"
+                                availableOnFrembed -> episodeTitle
+                                else -> {
+                                    val dateLabel = airDate?.let { " · $it" }.orEmpty()
+                                    "⏳ À venir · $episodeTitle$dateLabel"
+                                }
                             }
                             this.season = seasonNumber
                             episode = episodeNumber
@@ -782,90 +764,39 @@ class FrembedProvider : MainAPI() {
         return "$mainUrl/series?id=${request.tmdbId}&sa=$season&epi=$episode"
     }
 
-    private fun seriesCatalogueUrl(tmdbId: Int): String =
-        "$mainUrl/tv-show/cloudstream/$tmdbId"
-
-    /**
-     * The Next.js title page embeds every season and episode in
-     * `initialSeasons`. Reading it once is much cheaper than querying
-     * /api/series separately for every episode of a long-running show.
-     *
-     * A null result means the page format could not be read and lets the
-     * caller use the exact per-episode API as a compatibility fallback.
-     */
-    private suspend fun fetchSeriesAvailability(
-        tmdbId: Int,
-    ): Map<Int, Set<Int>>? {
+    private suspend fun publicMetadata(path: String): String? {
         val response = runCatching {
             app.get(
-                url = seriesCatalogueUrl(tmdbId),
-                headers = browserHeaders,
-                referer = "$mainUrl/",
+                url = mainUrl + path,
                 cacheTime = SERIES_PAGE_CACHE_SECONDS,
                 timeout = CATALOGUE_TIMEOUT_SECONDS,
             )
         }.getOrNull() ?: return null
-
-        if (response.okhttpResponse.code !in 200..299) return null
-
-        val seasons = extractInitialSeasons(response.text) ?: return null
-        val result = LinkedHashMap<Int, Set<Int>>()
-        for (index in 0 until seasons.length()) {
-            val season = seasons.optJSONObject(index) ?: continue
-            val seasonNumber = season.optInt("sa", -1).takeIf { it >= 0 } ?: continue
-            val availableEpisodes = LinkedHashSet<Int>()
-            val episodeArray = season.optJSONArray("episodes") ?: JSONArray()
-            for (episodeIndex in 0 until episodeArray.length()) {
-                val episode = episodeArray.optJSONObject(episodeIndex) ?: continue
-                val episodeNumber = episode.optInt("epi", 0).takeIf { it > 0 } ?: continue
-                // hasVip can be true while no public player is available.
-                if (episode.optBoolean("hasLinks", false)) {
-                    availableEpisodes += episodeNumber
-                }
-            }
-            result[seasonNumber] = availableEpisodes
-        }
-        return result
+        return if (response.okhttpResponse.isSuccessful) response.text else null
     }
 
-    private fun extractInitialSeasons(html: String): JSONArray? {
-        // Next.js serializes the page props inside an escaped RSC string.
-        val decoded = html.replace("\\\"", "\"")
-        val marker = "\"initialSeasons\":"
-        val markerIndex = decoded.indexOf(marker)
-        if (markerIndex < 0) return null
-        val arrayStart = decoded.indexOf('[', markerIndex + marker.length)
-        if (arrayStart < 0) return null
+    private suspend fun fetchVipAvailability(tmdbId: Int, type: String): Boolean? =
+        publicMetadata("/api/vip/check?tmdb=$tmdbId&type=$type")?.let { body ->
+            runCatching { JSONObject(body).flag("available") }.getOrNull()
+        }
 
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (index in arrayStart until decoded.length) {
-            val character = decoded[index]
-            if (inString) {
-                when {
-                    escaped -> escaped = false
-                    character == '\\' -> escaped = true
-                    character == '\"' -> inString = false
-                }
-                continue
-            }
-
-            when (character) {
-                '\"' -> inString = true
-                '[' -> depth++
-                ']' -> {
-                    depth--
-                    if (depth == 0) {
-                        return runCatching {
-                            JSONArray(decoded.substring(arrayStart, index + 1))
-                        }.getOrNull()
-                    }
-                }
+    private suspend fun fetchMoviePlayers(tmdbId: Int): FrembedPlayers = coroutineScope {
+        val free = async {
+            publicMetadata("/api/public/v1/movies/$tmdbId")?.let { body ->
+                runCatching { FrembedAvailability.inMovieCatalogue(JSONObject(body), tmdbId) }.getOrNull()
             }
         }
-        return null
+        val vip = async { fetchVipAvailability(tmdbId, "movie") }
+        FrembedPlayers(free = free.await(), vip = vip.await())
     }
+
+    private suspend fun fetchSeriesAvailability(tmdbId: Int): Map<Int, Map<Int, FrembedPlayers>>? =
+        publicMetadata(FrembedPlayer.titlePath("tv", tmdbId))?.let(FrembedAvailability::fromTitle)
+
+    private suspend fun fetchSeasonAvailability(tmdbId: Int, season: Int): Map<Int, FrembedPlayers>? =
+        publicMetadata("/api/public/tv-show/$tmdbId/season/$season")?.let { body ->
+            runCatching { FrembedAvailability.episodes(JSONArray(body)) }.getOrNull()
+        }
 
     private fun seriesEmbedUrl(request: FrembedPlaybackRequest): String? {
         val season = request.season ?: return null
@@ -882,7 +813,33 @@ class FrembedProvider : MainAPI() {
         val slug: String,
         val lang: String,
         val url: String,
-    )
+        val hostName: String? = null,
+    ) {
+        fun needsWebPlayer(): Boolean =
+            listOfNotNull(slug, label, hostName).any(FrembedWebOnlyHost::isUqloadName) ||
+                FrembedWebOnlyHost.isUqloadUrl(url)
+    }
+
+    private fun namedServers(root: JSONObject): LinkedHashMap<String, FrembedServer> {
+        val result = LinkedHashMap<String, FrembedServer>()
+        val links = root.optJSONArray("links") ?: return result
+        for (index in 0 until links.length()) {
+            val item = links.optJSONObject(index) ?: continue
+            val url = item.stringOrNull("url")?.let(::streamUrl) ?: continue
+            val host = item.optJSONObject("host")
+            val hostName = host?.stringOrNull("name")
+            val hostSlug = host?.stringOrNull("slug")
+            val label = item.stringOrNull("label") ?: hostName ?: hostSlug ?: "Serveur ${index + 1}"
+            result[url] = FrembedServer(
+                label = label,
+                slug = hostSlug ?: hostName ?: label.lowercase(),
+                lang = item.stringOrNull("lang")?.uppercase() ?: "VF",
+                url = url,
+                hostName = hostName,
+            )
+        }
+        return result
+    }
 
     private suspend fun fetchMovieServers(tmdbId: Int): List<FrembedServer> {
         val response = runCatching {
@@ -899,35 +856,7 @@ class FrembedProvider : MainAPI() {
         val root = runCatching { JSONObject(response.text) }.getOrNull()
             ?: return emptyList()
 
-        val result = LinkedHashMap<String, FrembedServer>()
-
-        // Current Frembed API: links[] is the authoritative server list.
-        val links = root.optJSONArray("links") ?: JSONArray()
-        for (index in 0 until links.length()) {
-            val item = links.optJSONObject(index) ?: continue
-            val rawUrl = item.stringOrNull("url") ?: continue
-            val absoluteUrl = streamUrl(rawUrl) ?: continue
-
-            val host = item.optJSONObject("host")
-            val label = item.stringOrNull("label")
-                ?: host?.stringOrNull("name")
-                ?: host?.stringOrNull("slug")
-                ?: "Serveur ${index + 1}"
-
-            val lang = item.stringOrNull("lang")
-                ?.uppercase()
-                ?: "VF"
-
-            val slug = host?.stringOrNull("slug")
-                ?: label.lowercase()
-
-            result[absoluteUrl] = FrembedServer(
-                label = label,
-                slug = slug,
-                lang = lang,
-                url = absoluteUrl,
-            )
-        }
+        val result = namedServers(root)
 
         // Compatibility fallback for API responses that only expose link1/link2...
         if (result.isEmpty()) {
@@ -976,35 +905,7 @@ class FrembedProvider : MainAPI() {
         val root = runCatching { JSONObject(response.text) }.getOrNull()
             ?: return emptyList()
 
-        val result = LinkedHashMap<String, FrembedServer>()
-
-        // Current Frembed series API: links[] is the authoritative list.
-        val links = root.optJSONArray("links") ?: JSONArray()
-        for (index in 0 until links.length()) {
-            val item = links.optJSONObject(index) ?: continue
-            val rawUrl = item.stringOrNull("url") ?: continue
-            val absoluteUrl = streamUrl(rawUrl) ?: continue
-
-            val host = item.optJSONObject("host")
-            val label = item.stringOrNull("label")
-                ?: host?.stringOrNull("name")
-                ?: host?.stringOrNull("slug")
-                ?: "Serveur ${index + 1}"
-
-            val slug = host?.stringOrNull("slug")
-                ?: label.lowercase()
-
-            val lang = item.stringOrNull("lang")
-                ?.uppercase()
-                ?: "VF"
-
-            result[absoluteUrl] = FrembedServer(
-                label = label,
-                slug = slug,
-                lang = lang,
-                url = absoluteUrl,
-            )
-        }
+        val result = namedServers(root)
 
         // Compatibility fallback for older API responses.
         if (result.isEmpty()) {
@@ -1319,10 +1220,11 @@ class FrembedProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
+        if (server.needsWebPlayer()) return false
         val target = resolveSeriesServerRedirect(server.url, request)
             ?: return false
 
-        if (isFrembedTestVideoUrl(target)) return false
+        if (FrembedWebOnlyHost.isUqloadUrl(target) || isFrembedTestVideoUrl(target)) return false
 
         if (isSubtitle(target)) {
             subtitleCallback(newSubtitleFile("Frembed", target))
@@ -1415,9 +1317,10 @@ class FrembedProvider : MainAPI() {
     ): Boolean {
         // Current Frembed movie flow:
         // film page -> iframe /api/stream?... -> HTTP 302 -> host embed.
-        val filmPage = moviePageUrl(tmdbId)
+        if (server.needsWebPlayer()) return false
         val target = resolveMovieServerRedirect(server.url, tmdbId)
             ?: return false
+        if (FrembedWebOnlyHost.isUqloadUrl(target)) return false
 
         if (isSubtitle(target)) {
             subtitleCallback(newSubtitleFile("${server.lang} · ${server.label}", target))
@@ -1425,11 +1328,11 @@ class FrembedProvider : MainAPI() {
         }
 
         // Frembed answers /api/stream with Referrer-Policy: same-origin.
-        // The 302 target is cross-origin (Uqload/Voe/Dood/etc.), so the browser
+        // The 302 target is cross-origin (Voe/Dood/etc.), so the browser
         // does NOT forward the Frembed film page as Referer to that host.
         if (emitDirect(target, "", callback)) return true
 
-        // Frembed gives us the host slug in links[] (uqload/voe/dood/...).
+        // Frembed gives us the host slug in links[] (voe/dood/...).
         // Dispatch by that host name first, bypassing CloudStream's domain-based
         // selector which can miss current mirror domains.
         if (
@@ -1479,7 +1382,9 @@ class FrembedProvider : MainAPI() {
         return true
     }
 
-    private fun isFrembedTestVideo(link: ExtractorLink): Boolean {
+    private fun rejectNativeLink(link: ExtractorLink): Boolean {
+        if (FrembedWebOnlyHost.isUqloadName(link.source) || FrembedWebOnlyHost.isUqloadName(link.name) ||
+            FrembedWebOnlyHost.isUqloadUrl(link.url) || FrembedWebOnlyHost.isUqloadUrl(link.referer)) return true
         val value = "${link.source} ${link.name} ${link.url}".lowercase()
         return "frembed test-video" in value ||
             "frembed test video" in value ||
@@ -1494,7 +1399,6 @@ class FrembedProvider : MainAPI() {
             ?: return null
 
         return when {
-            "uqload" in host -> "uqload"
             host == "voe.sx" || host.startsWith("voe.") || ".voe." in host -> "voe"
             "dood" in host -> "dood"
             "streamtape" in host -> "streamtape"
@@ -1536,7 +1440,7 @@ class FrembedProvider : MainAPI() {
         if (hostKey.isBlank()) return false
 
         // CloudStream's normal loadExtractor() first matches by extractor.mainUrl.
-        // Frembed already tells us the actual host (uqload/voe/dood/...), so call
+        // Frembed already tells us the actual host (voe/dood/...), so call
         // matching extractors directly and bypass stale/missing domain aliases.
         for (index in extractorApis.lastIndex downTo 0) {
             val extractor = extractorApis[index]
@@ -1557,7 +1461,7 @@ class FrembedProvider : MainAPI() {
                     referer = null,
                     subtitleCallback = subtitleCallback,
                     callback = { link ->
-                        if (!isFrembedTestVideo(link)) {
+                        if (!rejectNativeLink(link)) {
                             emitted = true
                             callback(link)
                         }
@@ -1587,7 +1491,7 @@ class FrembedProvider : MainAPI() {
                 callback = { link ->
                     // Some player pages expose a short placeholder/test asset.
                     // Never forward that asset to CloudStream as a real source.
-                    if (!isFrembedTestVideo(link)) {
+                    if (!rejectNativeLink(link)) {
                         emitted = true
                         callback(link)
                     }
@@ -1606,7 +1510,7 @@ class FrembedProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        if (depth > 3) return false
+        if (depth > 3 || FrembedWebOnlyHost.isUqloadUrl(url)) return false
         if (!visited.add(url)) return false
 
         if (isSubtitle(url)) {
@@ -1649,6 +1553,7 @@ class FrembedProvider : MainAPI() {
             val redirected = resolveLocation(url, response.headers["Location"])
                 ?: return false
 
+            if (FrembedWebOnlyHost.isUqloadUrl(redirected)) return false
             if (emitDirect(redirected, url, callback)) return true
 
             if (
@@ -1725,7 +1630,7 @@ class FrembedProvider : MainAPI() {
         var emitted = false
 
         for (candidate in candidates) {
-            if (candidate == url) continue
+            if (candidate == url || FrembedWebOnlyHost.isUqloadUrl(candidate)) continue
 
             if (isSubtitle(candidate)) {
                 subtitleCallback(newSubtitleFile("Frembed", candidate))
@@ -1783,10 +1688,10 @@ class FrembedProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        ensureFrembedDomain()
-
         val request = FrembedPlaybackRequest.decode(data)
             ?: throw ErrorLoadingException("Données Frembed invalides")
+        if (request.players.free == false) return false
+        ensureFrembedDomain()
 
         if (request.type == "movie") {
             val servers = fetchMovieServers(request.tmdbId)
