@@ -15,8 +15,6 @@ class FrembedPlugin : Plugin() {
     override fun load(context: Context) {
         val provider = FrembedProvider()
         registerMainAPI(provider)
-        registerVideoClickAction(FrembedVipAction(provider))
-        registerVideoClickAction(FrembedFreeAction(provider))
 
         discoveryScope.launch {
             runCatching { provider.prepareDomain() }

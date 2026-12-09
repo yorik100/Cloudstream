@@ -71,7 +71,7 @@ class FrembedProvider : MainAPI() {
     override var lang = "fr"
 
     override val hasMainPage = true
-    override val usesWebView = true
+    override val usesWebView = false
     override val hasDownloadSupport = true
     override val hasChromecastSupport = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
@@ -607,13 +607,13 @@ class FrembedProvider : MainAPI() {
             newMovieLoadResponse(
                 name = title,
                 url = url,
-                type = TvType.CustomMedia,
+                type = TvType.Movie,
                 dataUrl = playback.encode(),
             ) {
                 posterUrl = commonPoster
                 backgroundPosterUrl = backdrop
                 year = releaseYear
-                plot = plotText
+                plot = playback.players.describeNativeAvailability(plotText)
                 this.tags = tags
                 duration = details.optInt("runtime", 0).takeIf { it > 0 }
                 score = scoreValue
@@ -697,7 +697,7 @@ class FrembedProvider : MainAPI() {
                             episode = episodeNumber
                             posterUrl = episodePoster
                             description = if (availableOnFrembed) {
-                                episodeOverview
+                                players.describeNativeAvailability(episodeOverview)
                             } else {
                                 listOfNotNull(
                                     airDate?.let { "Prévu le $it" },
@@ -722,7 +722,7 @@ class FrembedProvider : MainAPI() {
             newTvSeriesLoadResponse(
                 name = title,
                 url = url,
-                type = TvType.CustomMedia,
+                type = TvType.TvSeries,
                 episodes = episodes,
             ) {
                 posterUrl = commonPoster
@@ -791,7 +791,7 @@ class FrembedProvider : MainAPI() {
     }
 
     private suspend fun fetchSeriesAvailability(tmdbId: Int): Map<Int, Map<Int, FrembedPlayers>>? =
-        publicMetadata(FrembedPlayer.titlePath("tv", tmdbId))?.let(FrembedAvailability::fromTitle)
+        publicMetadata("/tv-show/cloudstream/$tmdbId")?.let(FrembedAvailability::fromTitle)
 
     private suspend fun fetchSeasonAvailability(tmdbId: Int, season: Int): Map<Int, FrembedPlayers>? =
         publicMetadata("/api/public/tv-show/$tmdbId/season/$season")?.let { body ->
@@ -1690,11 +1690,6 @@ class FrembedProvider : MainAPI() {
     ): Boolean {
         val request = FrembedPlaybackRequest.decode(data)
             ?: throw ErrorLoadingException("Données Frembed invalides")
-        // The CustomMedia play action calls the provider on the UI thread.
-        // Mirror enumeration, downloads and casts use the native link path.
-        if (!isCasting && FrembedPlayback.isInteractiveCall()) {
-            return FrembedPlayback.open(this, request)
-        }
         if (request.players.free == false) return false
         ensureFrembedDomain()
 

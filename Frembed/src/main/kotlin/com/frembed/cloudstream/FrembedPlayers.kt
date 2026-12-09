@@ -8,26 +8,13 @@ import java.net.URI
 
 data class FrembedPlayers(val free: Boolean? = null, val vip: Boolean? = null) {
     val available: Boolean get() = free == true || vip == true
-}
 
-internal enum class FrembedPlayer {
-    SITE, VIP, FREE;
-
-    fun offered(players: FrembedPlayers): Boolean = when (this) {
-        SITE -> players.free != false || players.vip != false
-        VIP -> players.vip != false
-        FREE -> players.free != false
-    }
-
-    fun url(origin: String, request: FrembedPlaybackRequest): String = when {
-        this != FREE -> origin + titlePath(request.type, request.tmdbId) + "#regarder"
-        request.type == "movie" -> "$origin/embed/movie/${request.tmdbId}"
-        else -> "$origin/embed/serie/${request.tmdbId}?sa=${request.season}&epi=${request.episode}"
-    }
-
-    companion object {
-        fun titlePath(type: String, tmdbId: Int): String =
-            "/${if (type == "movie") "movies" else "tv-show"}/cloudstream/$tmdbId"
+    internal fun describeNativeAvailability(description: String?): String? {
+        if (free != false || vip != true) return description
+        return listOfNotNull(
+            "Lecture native indisponible. Frembed propose uniquement son lecteur web VIP.",
+            description?.takeIf { it.isNotBlank() },
+        ).joinToString("\n\n")
     }
 }
 

@@ -33,10 +33,8 @@ class FrembedPlayersTest {
         val entries = JSONArray("""[{"epi":4,"hasVip":true,"hasLinks":true},
             {"epi":5,"hasVip":false,"hasLinks":true}]""")
         val season = FrembedAvailability.episodes(entries)!!
-        assertTrue(FrembedPlayer.VIP.offered(season.getValue(4)))
-        assertTrue(FrembedPlayer.FREE.offered(season.getValue(4)))
-        assertFalse(FrembedPlayer.VIP.offered(season.getValue(5)))
-        assertFalse(FrembedPlayer.FREE.offered(FrembedPlayers(false, true)))
+        assertEquals(FrembedPlayers(true, true), season[4])
+        assertEquals(FrembedPlayers(true, false), season[5])
     }
 
     @Test fun movieCatalogueConfirmsTheRequestedId() {
@@ -49,32 +47,18 @@ class FrembedPlayersTest {
 
     @Test fun savedEpisodesStillOpenAndNewRequestsRetainChoice() {
         val old = FrembedPlaybackRequest.decode("tmdbId=86031&type=tv&season=3&episode=2")!!
-        assertTrue(FrembedPlayer.VIP.offered(old.players))
-        assertTrue(FrembedPlayer.FREE.offered(old.players))
+        assertEquals(FrembedPlayers(), old.players)
         val current = old.copy(players = FrembedPlayers(false, true))
         assertEquals(current, FrembedPlaybackRequest.decode(current.encode()))
         assertNull(FrembedPlaybackRequest.decode("tmdbId=86031&type=tv&season=3&episode=0"))
         assertNull(FrembedPlaybackRequest.decode("tmdbId=620&type=%"))
     }
 
-    @Test fun officialWebRoutesKeepTheMovieAndEpisodeIds() {
-        val origin = "https://frembed.rest"
-        val movie = FrembedPlaybackRequest(620, "movie")
-        val episode = FrembedPlaybackRequest(86031, "tv", 3, 2)
-        assertEquals("$origin/embed/movie/620", FrembedPlayer.FREE.url(origin, movie))
-        assertEquals("$origin/embed/serie/86031?sa=3&epi=2", FrembedPlayer.FREE.url(origin, episode))
-        assertEquals("$origin/movies/cloudstream/620#regarder", FrembedPlayer.VIP.url(origin, movie))
-        assertEquals("$origin/tv-show/cloudstream/86031#regarder", FrembedPlayer.VIP.url(origin, episode))
-    }
-
-    @Test fun ordinaryPlayUsesThePublicTitleForVipOnlyAndMixedAvailability() {
-        val origin = "https://frembed.rest"
-        val futurama = FrembedPlaybackRequest(615, "tv", 1, 1, FrembedPlayers(true, true))
-        val drStone = FrembedPlaybackRequest(86031, "tv", 3, 2, FrembedPlayers(false, true))
-        val ghostbusters = FrembedPlaybackRequest(620, "movie", players = FrembedPlayers(true, true))
-        assertEquals("$origin/tv-show/cloudstream/615#regarder", FrembedPlayer.SITE.url(origin, futurama))
-        assertEquals("$origin/tv-show/cloudstream/86031#regarder", FrembedPlayer.SITE.url(origin, drStone))
-        assertEquals("$origin/movies/cloudstream/620#regarder", FrembedPlayer.SITE.url(origin, ghostbusters))
+    @Test fun onlyConfirmedVipOnlyTitlesGetAnAvailabilityNote() {
+        assertTrue(FrembedPlayers(false, true).describeNativeAvailability("Résumé")!!.endsWith("\n\nRésumé"))
+        assertTrue(FrembedPlayers(false, true).describeNativeAvailability(null)!!.contains("Lecture native indisponible"))
+        assertEquals("Résumé", FrembedPlayers(true, true).describeNativeAvailability("Résumé"))
+        assertNull(FrembedPlayers(null, true).describeNativeAvailability(null))
     }
 
     @Test fun uqloadLabelsMirrorsAndNamedRedirectsRequireTheWebReader() {
