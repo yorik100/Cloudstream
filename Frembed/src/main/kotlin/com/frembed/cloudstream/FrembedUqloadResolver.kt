@@ -2,6 +2,7 @@ package com.frembed.cloudstream
 
 import android.util.Log
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.JsUnpacker
 import com.lagradost.cloudstream3.app
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
@@ -14,6 +15,7 @@ internal object FrembedUqloadResolver {
     private const val TAG = "FrembedUqload"
     private const val TIMEOUT_SECONDS = 10L
     private const val HTML_LIMIT = 512 * 1024
+    private const val PLAYLIST_LIMIT = 2 * 1024 * 1024
     data class Media(
         val url: String,
         val referer: String,
@@ -63,11 +65,15 @@ internal object FrembedUqloadResolver {
     private suspend fun publicPlaylist(url: String, headers: Map<String, String>): Pair<String, List<String>>? {
         val response = app.get(url, headers = headers, cacheTime = 0, timeout = TIMEOUT_SECONDS)
         if (response.code != 200) {
+            Log.w(TAG, "HLS manifeste refusé host=${host(url)} status=${response.code}")
             response.body.close()
             return null
         }
-        val bytes = readPrefix(response, HTML_LIMIT + 1) ?: return null
-        if (bytes.size > HTML_LIMIT) return null
+        val bytes = readPrefix(response, PLAYLIST_LIMIT + 1) ?: return null
+        if (bytes.size > PLAYLIST_LIMIT) {
+            Log.w(TAG, "HLS manifeste trop volumineux host=${host(url)}")
+            return null
+        }
         val lines = bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
             .lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
         return (response.url to lines).takeIf { lines.firstOrNull() == "#EXTM3U" }
@@ -81,9 +87,10 @@ internal object FrembedUqloadResolver {
             val child = FrembedUqloadMediaPolicy.mediaUrl(base, path) ?: return null
             publicPlaylist(child, headers)?.second ?: return null
         }
-        val duration = FrembedUqloadMediaPolicy.playlistDuration(segments) ?: return null
-        return Media(url, "", headers, ExtractorLinkType.M3U8)
-            .takeIf { FrembedUqloadMediaPolicy.plausibleDuration(duration, expectedMinutes) }
+        val duration = FrembedUqloadMediaPolicy.playlistDuration(segments)
+        val valid = duration != null && FrembedUqloadMediaPolicy.plausibleDuration(duration, expectedMinutes)
+        Log.i(TAG, "HLS host=${host(url)} durationSeconds=${duration?.toLong()} accepted=$valid")
+        return Media(url, "", headers, ExtractorLinkType.M3U8).takeIf { valid }
     }
 
     suspend fun resolve(url: String, requestHeaders: Map<String, String>, expectedMinutes: Int? = null): Media? =
@@ -130,10 +137,23 @@ internal object FrembedUqloadResolver {
                 doc.select("video[src], video source[src]").forEach { node ->
                     FrembedUqloadMediaPolicy.mediaUrl(finalUrl, node.attr("src"))?.let(candidates::add)
                 }
+                var unpackedCount = 0
                 doc.select("script:not([src])").forEach { script ->
-                    candidates += FrembedUqloadMediaPolicy.declaredUrls(finalUrl, script.data())
+                    val raw = script.data().ifBlank { script.html() }
+                    candidates += FrembedUqloadMediaPolicy.declaredUrls(finalUrl, raw)
+                    // Decode ordinary packed JavaScript as text, as AfterDark does.
+                    // Never execute the script or reconstruct authorization tokens.
+                    val unpacked = runCatching {
+                        JsUnpacker(raw).takeIf { it.detect() }?.unpack()
+                    }.getOrNull()
+                    if (!unpacked.isNullOrBlank() && unpacked != raw && unpacked.length <= PLAYLIST_LIMIT) {
+                        unpackedCount++
+                        candidates += FrembedUqloadMediaPolicy.declaredUrls(finalUrl, unpacked)
+                    }
                 }
-                for (candidate in candidates.take(6)) {
+                val ordered = candidates.sortedByDescending(FrembedUqloadMediaPolicy::isHlsUrl)
+                Log.i(TAG, "Uqload candidats=${ordered.size} hls=${ordered.count(FrembedUqloadMediaPolicy::isHlsUrl)} scriptsDépaquetés=$unpackedCount")
+                for (candidate in ordered.take(6)) {
                     val media = Media(candidate, finalUrl, mediaHeaders)
                     val playable = try {
                         if (FrembedUqloadMediaPolicy.isHlsUrl(candidate)) {

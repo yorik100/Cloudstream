@@ -7,6 +7,8 @@ internal object FrembedUqloadMediaPolicy {
     private val sourceArray = Regex("""(?i)\b["']?sources["']?\s*[:=]\s*\[([^\]]{1,32768})\]""")
     private val quoted = Regex("""["']([^"'\r\n]+)["']""")
     private val sourceField = Regex("""(?i)\b["']?(?:file|src)["']?\s*:\s*["']([^"'\r\n]+)["']""")
+    // A player can declare a single HLS file rather than a sources array.
+    private val hlsField = Regex("""(?i)(?:^|[\s{,(;])(?:["']?(?:file|src|source)["']?)\s*[:=]\s*["']([^"'\r\n]+)["']""")
     const val chunkSize = 64 * 1024
 
     fun isUqloadName(name: String): Boolean =
@@ -81,12 +83,16 @@ internal object FrembedUqloadMediaPolicy {
         String(bytes, 4, 4, Charsets.US_ASCII) == "ftyp"
 
     // Only literal sources in the player configuration, not arbitrary URLs in ads/scripts.
-    fun declaredUrls(base: String, script: String): List<String> = sourceArray.findAll(script)
-        .flatMap { match ->
+    fun declaredUrls(base: String, script: String): List<String> {
+        val arrays = sourceArray.findAll(script).flatMap { match ->
             val content = match.groupValues[1].trim()
             if (content.startsWith("{")) sourceField.findAll(content).map { it.groupValues[1] }
             else quoted.findAll(content).map { it.groupValues[1] }
-        }.mapNotNull { mediaUrl(base, it) }.distinct().take(12).toList()
+        }.mapNotNull { mediaUrl(base, it) }
+        val hls = hlsField.findAll(script).mapNotNull { mediaUrl(base, it.groupValues[1]) }
+            .filter(::isHlsUrl)
+        return (hls + arrays).distinct().take(12).toList()
+    }
 
     fun plausibleDuration(seconds: Double, expectedMinutes: Int?): Boolean {
         if (!seconds.isFinite() || seconds <= 0) return false
