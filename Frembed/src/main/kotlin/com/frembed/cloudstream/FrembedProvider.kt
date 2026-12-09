@@ -849,38 +849,16 @@ class FrembedProvider : MainAPI() {
             )
         }.getOrNull() ?: return emptyList()
 
-        if (response.okhttpResponse.code !in 200..299) return emptyList()
+        if (!response.okhttpResponse.isSuccessful) {
+            Log.w(LOG_TAG, "Liste des serveurs inaccessible (HTTP ${response.code})")
+            response.body.close()
+            return emptyList()
+        }
 
         val root = runCatching { JSONObject(response.text) }.getOrNull()
             ?: return emptyList()
 
-        val result = namedServers(root)
-
-        // Compatibility fallback for API responses that only expose link1/link2...
-        if (result.isEmpty()) {
-            val suffixes = listOf(
-                "" to "VF",
-                "vostfr" to "VOSTFR",
-                "vo" to "VO",
-            )
-
-            for ((suffix, lang) in suffixes) {
-                for (serverIndex in 1..7) {
-                    val key = "link$serverIndex$suffix"
-                    val rawUrl = root.stringOrNull(key) ?: continue
-                    val absoluteUrl = streamUrl(rawUrl) ?: continue
-
-                    result[absoluteUrl] = FrembedServer(
-                        label = "Serveur $serverIndex",
-                        slug = "",
-                        lang = lang,
-                        url = absoluteUrl,
-                    )
-                }
-            }
-        }
-
-        return result.values.toList()
+        return parseServers(root)
     }
 
     private suspend fun fetchSeriesServers(
@@ -898,11 +876,19 @@ class FrembedProvider : MainAPI() {
             )
         }.getOrNull() ?: return emptyList()
 
-        if (response.okhttpResponse.code !in 200..299) return emptyList()
+        if (!response.okhttpResponse.isSuccessful) {
+            Log.w(LOG_TAG, "Liste des serveurs inaccessible (HTTP ${response.code})")
+            response.body.close()
+            return emptyList()
+        }
 
         val root = runCatching { JSONObject(response.text) }.getOrNull()
             ?: return emptyList()
 
+        return parseServers(root)
+    }
+
+    private fun parseServers(root: JSONObject): List<FrembedServer> {
         val result = namedServers(root)
 
         // Compatibility fallback for older API responses.
@@ -1368,7 +1354,7 @@ class FrembedProvider : MainAPI() {
             source = "Frembed",
             name = listOf("Frembed", "Uqload", lang).filter { it.isNotBlank() }.joinToString(" · "),
             url = media.url,
-            type = ExtractorLinkType.VIDEO,
+            type = media.type,
         ) {
             referer = media.referer
             headers = media.headers

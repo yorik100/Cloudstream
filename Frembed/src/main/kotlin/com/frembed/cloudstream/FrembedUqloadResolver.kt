@@ -1,6 +1,7 @@
 package com.frembed.cloudstream
 
 import android.util.Log
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.app
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
@@ -13,7 +14,12 @@ internal object FrembedUqloadResolver {
     private const val TAG = "FrembedUqload"
     private const val TIMEOUT_SECONDS = 10L
     private const val HTML_LIMIT = 512 * 1024
-    data class Media(val url: String, val referer: String, val headers: Map<String, String>)
+    data class Media(
+        val url: String,
+        val referer: String,
+        val headers: Map<String, String>,
+        val type: ExtractorLinkType = ExtractorLinkType.VIDEO,
+    )
 
     private fun host(url: String): String = runCatching { URI(url).host.orEmpty() }.getOrDefault("")
 
@@ -52,11 +58,42 @@ internal object FrembedUqloadResolver {
         return valid
     }
 
+    // Direct HLS must also work in the external player. Fetch it without a
+    // website Referer and use the same headers for validation and playback.
+    private suspend fun publicPlaylist(url: String, headers: Map<String, String>): Pair<String, List<String>>? {
+        val response = app.get(url, headers = headers, cacheTime = 0, timeout = TIMEOUT_SECONDS)
+        if (response.code != 200) {
+            response.body.close()
+            return null
+        }
+        val bytes = readPrefix(response, HTML_LIMIT + 1) ?: return null
+        if (bytes.size > HTML_LIMIT) return null
+        val lines = bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
+            .lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+        return (response.url to lines).takeIf { lines.firstOrNull() == "#EXTM3U" }
+    }
+
+    private suspend fun hlsMedia(url: String, headers: Map<String, String>, expectedMinutes: Int?): Media? {
+        val (base, playlist) = publicPlaylist(url, headers) ?: return null
+        val variant = playlist.indexOfFirst { it.startsWith("#EXT-X-STREAM-INF:") }
+        val segments = if (variant < 0) playlist else {
+            val path = playlist.getOrNull(variant + 1)?.takeUnless { it.startsWith("#") } ?: return null
+            val child = FrembedUqloadMediaPolicy.mediaUrl(base, path) ?: return null
+            publicPlaylist(child, headers)?.second ?: return null
+        }
+        val duration = FrembedUqloadMediaPolicy.playlistDuration(segments) ?: return null
+        return Media(url, "", headers, ExtractorLinkType.M3U8)
+            .takeIf { FrembedUqloadMediaPolicy.plausibleDuration(duration, expectedMinutes) }
+    }
+
     suspend fun resolve(url: String, requestHeaders: Map<String, String>, expectedMinutes: Int? = null): Media? =
         withTimeoutOrNull(25_000L) {
             val mediaHeaders = requestHeaders.filterKeys { it.equals("User-Agent", true) }
                 .plus("Accept" to "*/*")
             try {
+                if (FrembedUqloadMediaPolicy.isHlsUrl(url)) {
+                    return@withTimeoutOrNull hlsMedia(url, mediaHeaders, expectedMinutes)
+                }
                 // A direct MP4 explicitly returned by the site is already a candidate.
                 if (FrembedUqloadMediaPolicy.isExplicitMp4(url)) {
                     val media = Media(url, "", mediaHeaders)
@@ -70,6 +107,10 @@ internal object FrembedUqloadResolver {
                 }
                 val finalUrl = page.url
                 val contentType = page.headers["Content-Type"].orEmpty()
+                if (contentType.contains("mpegurl", true)) {
+                    page.body.close()
+                    return@withTimeoutOrNull hlsMedia(finalUrl, mediaHeaders, expectedMinutes)
+                }
                 if (contentType.startsWith("video/mp4", true)) {
                     page.body?.close()
                     val media = Media(url, "", mediaHeaders)
@@ -94,12 +135,20 @@ internal object FrembedUqloadResolver {
                 }
                 for (candidate in candidates.take(6)) {
                     val media = Media(candidate, finalUrl, mediaHeaders)
-                    val valid = try { validMedia(media, expectedMinutes) }
-                        catch (cancelled: CancellationException) { throw cancelled }
-                        catch (_: Exception) { false }
-                    if (valid) return@withTimeoutOrNull media
+                    val playable = try {
+                        if (FrembedUqloadMediaPolicy.isHlsUrl(candidate)) {
+                            hlsMedia(candidate, mediaHeaders, expectedMinutes)
+                        } else {
+                            media.takeIf { validMedia(it, expectedMinutes) }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (playable != null) return@withTimeoutOrNull playable
                 }
-                Log.w(TAG, "Aucun MP4 natif validé host=${host(finalUrl)} candidats=${candidates.size}")
+                Log.w(TAG, "Aucune source native validée host=${host(finalUrl)} candidats=${candidates.size}")
                 null
             } catch (cancelled: CancellationException) {
                 throw cancelled

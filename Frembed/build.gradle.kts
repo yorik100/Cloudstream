@@ -1,4 +1,4 @@
-version = 35
+version = 36
 
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
@@ -6,6 +6,7 @@ val publishedIconBase =
         "/refs/heads/main/icons"
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     // CloudStream already provides coroutines at runtime.
     compileOnly("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
 }

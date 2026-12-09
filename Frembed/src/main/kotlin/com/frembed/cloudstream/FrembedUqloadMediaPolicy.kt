@@ -51,6 +51,32 @@ internal object FrembedUqloadMediaPolicy {
         URI(url).path.orEmpty().endsWith(".mp4", true)
     }.getOrDefault(false)
 
+    fun isHlsUrl(url: String): Boolean = runCatching {
+        URI(url).path.orEmpty().endsWith(".m3u8", true)
+    }.getOrDefault(false)
+
+    /** Check segment durations on a complete media playlist. A master playlist
+     * has no duration of its own and must be checked through its first variant. */
+    fun playlistDuration(lines: List<String>): Double? {
+        if (lines.firstOrNull() != "#EXTM3U" || "#EXT-X-ENDLIST" !in lines) return null
+        var total = 0.0
+        var segment: Double? = null
+        for (line in lines) {
+            when {
+                line.startsWith("#EXTINF:") -> {
+                    if (segment != null) return null
+                    segment = line.substringAfter(':').substringBefore(',').toDoubleOrNull()
+                        ?.takeIf { it.isFinite() && it >= 0 } ?: return null
+                }
+                line.isNotEmpty() && !line.startsWith("#") -> {
+                    total += segment ?: return null
+                    segment = null
+                }
+            }
+        }
+        return total.takeIf { segment == null && it.isFinite() }
+    }
+
     fun hasFtyp(bytes: ByteArray): Boolean = bytes.size >= 8 &&
         String(bytes, 4, 4, Charsets.US_ASCII) == "ftyp"
 
