@@ -107,11 +107,11 @@ internal class FrembedPlayerWindow(
 
             override fun onPageFinished(view: WebView, url: String) {
                 val page = Uri.parse(url)
-                if (view === reader && player == FrembedPlayer.VIP && page.scheme == "https" &&
+                if (view === reader && player != FrembedPlayer.FREE && page.scheme == "https" &&
                     page.authority == start.authority && page.pathSegments.size == 3 &&
                     page.pathSegments.first() == start.pathSegments.first() &&
                     page.lastPathSegment == request.tmdbId.toString()) {
-                    view.evaluateJavascript(vipSelectionScript(request), null)
+                    view.evaluateJavascript(titleSelectionScript(request, player), null)
                 }
             }
         }

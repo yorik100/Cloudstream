@@ -1,7 +1,7 @@
 package com.frembed.cloudstream
 
 /** Selects the public title controls. The site's advertising and playback controls stay interactive. */
-internal fun vipSelectionScript(request: FrembedPlaybackRequest): String = """
+internal fun titleSelectionScript(request: FrembedPlaybackRequest, player: FrembedPlayer): String = """
     (function () {
         var season = ${request.season}, episode = ${request.episode};
         var remaining = 60, timer;
@@ -50,9 +50,19 @@ internal fun vipSelectionScript(request: FrembedPlaybackRequest): String = """
                 if (!find(root.querySelectorAll('span'), function (s) { return label(s) === badge; })) return;
             }
             var vip = find(buttons, function (b) { return label(b) === 'Lecteur VIP'; });
-            if (!vip || vip.disabled) return;
-            if (vip.getAttribute('aria-pressed') === 'true') { stop(); return; }
-            vip.click();
+            var free = find(buttons, function (b) { return label(b).toLowerCase() === 'lecteur gratuit'; });
+            var target = vip;
+            if (${player == FrembedPlayer.SITE}) {
+                if (vip && free && !vip.disabled && !free.disabled) {
+                    root.scrollIntoView({block: 'start'});
+                    stop();
+                    return;
+                }
+                target = vip && !vip.disabled ? vip : free;
+            }
+            if (!target || target.disabled) return;
+            if (target.getAttribute('aria-pressed') === 'true') { stop(); return; }
+            target.click();
         }
         document.addEventListener('pointerdown', stop, true);
         document.addEventListener('keydown', stop, true);

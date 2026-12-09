@@ -11,15 +11,16 @@ data class FrembedPlayers(val free: Boolean? = null, val vip: Boolean? = null) {
 }
 
 internal enum class FrembedPlayer {
-    VIP, FREE;
+    SITE, VIP, FREE;
 
     fun offered(players: FrembedPlayers): Boolean = when (this) {
+        SITE -> players.free != false || players.vip != false
         VIP -> players.vip != false
         FREE -> players.free != false
     }
 
     fun url(origin: String, request: FrembedPlaybackRequest): String = when {
-        this == VIP -> origin + titlePath(request.type, request.tmdbId) + "#regarder"
+        this != FREE -> origin + titlePath(request.type, request.tmdbId) + "#regarder"
         request.type == "movie" -> "$origin/embed/movie/${request.tmdbId}"
         else -> "$origin/embed/serie/${request.tmdbId}?sa=${request.season}&epi=${request.episode}"
     }

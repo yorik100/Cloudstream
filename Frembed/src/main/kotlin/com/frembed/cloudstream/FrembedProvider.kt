@@ -607,7 +607,7 @@ class FrembedProvider : MainAPI() {
             newMovieLoadResponse(
                 name = title,
                 url = url,
-                type = TvType.Movie,
+                type = TvType.CustomMedia,
                 dataUrl = playback.encode(),
             ) {
                 posterUrl = commonPoster
@@ -634,8 +634,9 @@ class FrembedProvider : MainAPI() {
                 val seasonNumber = season.optInt("season_number", 0)
                 val episodeCount = season.optInt("episode_count", 0)
                 val seasonPoster = poster(season.stringOrNull("poster_path"))
-                val seasonAvailability = siteAvailability?.get(seasonNumber) ?:
-                    if (siteAvailability == null) fetchSeasonAvailability(tmdbId, seasonNumber) else emptyMap()
+                val seasonAvailability = siteAvailability?.get(seasonNumber)
+                    ?: fetchSeasonAvailability(tmdbId, seasonNumber)
+                    ?: if (siteAvailability != null) emptyMap() else null
 
                 val seasonDetails = runCatching {
                     tmdbGet("/tv/$tmdbId/season/$seasonNumber")
@@ -686,7 +687,6 @@ class FrembedProvider : MainAPI() {
                         url = playback.encode(),
                         initializer = {
                             name = when {
-                                players.vip == true && players.free == false -> "$episodeTitle · VIP"
                                 availableOnFrembed -> episodeTitle
                                 else -> {
                                     val dateLabel = airDate?.let { " · $it" }.orEmpty()
@@ -722,7 +722,7 @@ class FrembedProvider : MainAPI() {
             newTvSeriesLoadResponse(
                 name = title,
                 url = url,
-                type = TvType.TvSeries,
+                type = TvType.CustomMedia,
                 episodes = episodes,
             ) {
                 posterUrl = commonPoster
@@ -1690,6 +1690,11 @@ class FrembedProvider : MainAPI() {
     ): Boolean {
         val request = FrembedPlaybackRequest.decode(data)
             ?: throw ErrorLoadingException("Données Frembed invalides")
+        // The CustomMedia play action calls the provider on the UI thread.
+        // Mirror enumeration, downloads and casts use the native link path.
+        if (!isCasting && FrembedPlayback.isInteractiveCall()) {
+            return FrembedPlayback.open(this, request)
+        }
         if (request.players.free == false) return false
         ensureFrembedDomain()
 

@@ -67,6 +67,16 @@ class FrembedPlayersTest {
         assertEquals("$origin/tv-show/cloudstream/86031#regarder", FrembedPlayer.VIP.url(origin, episode))
     }
 
+    @Test fun ordinaryPlayUsesThePublicTitleForVipOnlyAndMixedAvailability() {
+        val origin = "https://frembed.rest"
+        val futurama = FrembedPlaybackRequest(615, "tv", 1, 1, FrembedPlayers(true, true))
+        val drStone = FrembedPlaybackRequest(86031, "tv", 3, 2, FrembedPlayers(false, true))
+        val ghostbusters = FrembedPlaybackRequest(620, "movie", players = FrembedPlayers(true, true))
+        assertEquals("$origin/tv-show/cloudstream/615#regarder", FrembedPlayer.SITE.url(origin, futurama))
+        assertEquals("$origin/tv-show/cloudstream/86031#regarder", FrembedPlayer.SITE.url(origin, drStone))
+        assertEquals("$origin/movies/cloudstream/620#regarder", FrembedPlayer.SITE.url(origin, ghostbusters))
+    }
+
     @Test fun uqloadLabelsMirrorsAndNamedRedirectsRequireTheWebReader() {
         assertTrue(FrembedWebOnlyHost.isUqloadName("VF · UqLoad"))
         assertTrue(FrembedWebOnlyHost.isUqloadName("UQ-load HD"))
