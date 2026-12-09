@@ -815,9 +815,7 @@ class FrembedProvider : MainAPI() {
         val url: String,
         val hostName: String? = null,
     ) {
-        fun needsWebPlayer(): Boolean =
-            listOfNotNull(slug, label, hostName).any(FrembedWebOnlyHost::isUqloadName) ||
-                FrembedWebOnlyHost.isUqloadUrl(url)
+        fun isUqload(): Boolean = FrembedUqloadMediaPolicy.isUqload(url, slug, label, hostName)
     }
 
     private fun namedServers(root: JSONObject): LinkedHashMap<String, FrembedServer> {
@@ -1220,11 +1218,14 @@ class FrembedProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        if (server.needsWebPlayer()) return false
-        val target = resolveSeriesServerRedirect(server.url, request)
+        val target = FrembedUqloadMediaPolicy.directTarget(server.url, mainUrl, server.isUqload())
+            ?: resolveSeriesServerRedirect(server.url, request)
             ?: return false
 
-        if (FrembedWebOnlyHost.isUqloadUrl(target) || isFrembedTestVideoUrl(target)) return false
+        if (isFrembedTestVideoUrl(target)) return false
+        if (server.isUqload() || FrembedUqloadMediaPolicy.isUqloadUrl(target)) {
+            return emitNativeUqload(target, server.lang, callback)
+        }
 
         if (isSubtitle(target)) {
             subtitleCallback(newSubtitleFile("Frembed", target))
@@ -1317,10 +1318,12 @@ class FrembedProvider : MainAPI() {
     ): Boolean {
         // Current Frembed movie flow:
         // film page -> iframe /api/stream?... -> HTTP 302 -> host embed.
-        if (server.needsWebPlayer()) return false
-        val target = resolveMovieServerRedirect(server.url, tmdbId)
+        val target = FrembedUqloadMediaPolicy.directTarget(server.url, mainUrl, server.isUqload())
+            ?: resolveMovieServerRedirect(server.url, tmdbId)
             ?: return false
-        if (FrembedWebOnlyHost.isUqloadUrl(target)) return false
+        if (server.isUqload() || FrembedUqloadMediaPolicy.isUqloadUrl(target)) {
+            return emitNativeUqload(target, server.lang, callback)
+        }
 
         if (isSubtitle(target)) {
             subtitleCallback(newSubtitleFile("${server.lang} · ${server.label}", target))
@@ -1353,6 +1356,27 @@ class FrembedProvider : MainAPI() {
         )
     }
 
+    private suspend fun emitNativeUqload(
+        url: String,
+        lang: String,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        if (isFrembedTestVideoUrl(url)) return false
+        Log.i(LOG_TAG, "Résolution native Uqload host=${hostName(url)}")
+        val media = FrembedUqloadResolver.resolve(url, browserHeaders) ?: return false
+        callback(newExtractorLink(
+            source = "Frembed",
+            name = listOf("Frembed", "Uqload", lang).filter { it.isNotBlank() }.joinToString(" · "),
+            url = media.url,
+            type = ExtractorLinkType.VIDEO,
+        ) {
+            referer = media.referer
+            headers = media.headers
+            quality = getQualityFromName(qualityName(media.url))
+        })
+        return true
+    }
+
     private fun qualityName(url: String): String? =
         Regex("""(?i)(2160|1440|1080|720|480|360)p?""")
             .find(url)
@@ -1383,8 +1407,10 @@ class FrembedProvider : MainAPI() {
     }
 
     private fun rejectNativeLink(link: ExtractorLink): Boolean {
-        if (FrembedWebOnlyHost.isUqloadName(link.source) || FrembedWebOnlyHost.isUqloadName(link.name) ||
-            FrembedWebOnlyHost.isUqloadUrl(link.url) || FrembedWebOnlyHost.isUqloadUrl(link.referer)) return true
+        // Only reject unvalidated Uqload links returned by generic extractors.
+        // The dedicated resolver emits validated media directly.
+        if (FrembedUqloadMediaPolicy.isUqloadName(link.source) || FrembedUqloadMediaPolicy.isUqloadName(link.name) ||
+            FrembedUqloadMediaPolicy.isUqloadUrl(link.url) || FrembedUqloadMediaPolicy.isUqloadUrl(link.referer)) return true
         val value = "${link.source} ${link.name} ${link.url}".lowercase()
         return "frembed test-video" in value ||
             "frembed test video" in value ||
@@ -1413,6 +1439,9 @@ class FrembedProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
+        if (FrembedUqloadMediaPolicy.isUqloadHost(url)) {
+            return emitNativeUqload(url, "", callback)
+        }
         val slug = knownHostSlug(url) ?: return false
 
         return tryNamedHostExtractors(
@@ -1434,6 +1463,9 @@ class FrembedProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
+        if (server.isUqload() || FrembedUqloadMediaPolicy.isUqloadUrl(url)) {
+            return emitNativeUqload(url, server.lang, callback)
+        }
         val hostKey = normalizeExtractorName(server.slug)
             .ifBlank { normalizeExtractorName(server.label) }
 
@@ -1481,6 +1513,7 @@ class FrembedProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
+        if (FrembedUqloadMediaPolicy.isUqloadUrl(url)) return false
         var emitted = false
 
         runCatching {
@@ -1510,8 +1543,8 @@ class FrembedProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        if (depth > 3 || FrembedWebOnlyHost.isUqloadUrl(url)) return false
-        if (!visited.add(url)) return false
+        if (depth > 3 || !visited.add(url)) return false
+        if (FrembedUqloadMediaPolicy.isUqloadHost(url)) return emitNativeUqload(url, "", callback)
 
         if (isSubtitle(url)) {
             subtitleCallback(newSubtitleFile("Frembed", url))
@@ -1553,7 +1586,7 @@ class FrembedProvider : MainAPI() {
             val redirected = resolveLocation(url, response.headers["Location"])
                 ?: return false
 
-            if (FrembedWebOnlyHost.isUqloadUrl(redirected)) return false
+            if (FrembedUqloadMediaPolicy.isUqloadHost(redirected)) return emitNativeUqload(redirected, "", callback)
             if (emitDirect(redirected, url, callback)) return true
 
             if (
@@ -1630,7 +1663,11 @@ class FrembedProvider : MainAPI() {
         var emitted = false
 
         for (candidate in candidates) {
-            if (candidate == url || FrembedWebOnlyHost.isUqloadUrl(candidate)) continue
+            if (candidate == url) continue
+            if (FrembedUqloadMediaPolicy.isUqloadHost(candidate)) {
+                emitted = emitNativeUqload(candidate, "", callback) || emitted
+                continue
+            }
 
             if (isSubtitle(candidate)) {
                 subtitleCallback(newSubtitleFile("Frembed", candidate))
@@ -1690,7 +1727,11 @@ class FrembedProvider : MainAPI() {
     ): Boolean {
         val request = FrembedPlaybackRequest.decode(data)
             ?: throw ErrorLoadingException("Données Frembed invalides")
-        if (request.players.free == false) return false
+        // Availability metadata may be stale (including saved favorites).
+        // Actual free sources from the current API remain authoritative.
+        if (request.players.free == false) {
+            Log.i(LOG_TAG, "Disponibilité gratuite mémorisée négative : vérification des sources actuelles")
+        }
         ensureFrembedDomain()
 
         if (request.type == "movie") {

@@ -4,7 +4,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import org.jsoup.Jsoup
-import java.net.URI
 
 data class FrembedPlayers(val free: Boolean? = null, val vip: Boolean? = null) {
     val available: Boolean get() = free == true || vip == true
@@ -66,18 +65,4 @@ internal object FrembedAvailability {
     }
 
     fun JSONObject.flag(key: String): Boolean? = if (isNull(key)) null else optBoolean(key)
-}
-
-internal object FrembedWebOnlyHost {
-    fun isUqloadName(name: String): Boolean =
-        name.lowercase().filter(Char::isLetterOrDigit).contains("uqload")
-
-    fun isUqloadUrl(url: String): Boolean {
-        val uri = runCatching { URI(url) }.getOrNull() ?: return false
-        if (uri.host?.let(::isUqloadName) == true) return true
-        return uri.query.orEmpty().split('&').any { part ->
-            part.substringBefore('=') in listOf("host", "server") &&
-                isUqloadName(part.substringAfter('=', ""))
-        }
-    }
 }

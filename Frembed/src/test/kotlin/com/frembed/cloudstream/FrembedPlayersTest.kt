@@ -61,12 +61,12 @@ class FrembedPlayersTest {
         assertNull(FrembedPlayers(null, true).describeNativeAvailability(null))
     }
 
-    @Test fun uqloadLabelsMirrorsAndNamedRedirectsRequireTheWebReader() {
-        assertTrue(FrembedWebOnlyHost.isUqloadName("VF · UqLoad"))
-        assertTrue(FrembedWebOnlyHost.isUqloadName("UQ-load HD"))
-        assertTrue(FrembedWebOnlyHost.isUqloadUrl("https://cdn.uqload.cx/embed-abc.html"))
-        assertTrue(FrembedWebOnlyHost.isUqloadUrl("https://frembed.rest/stream?server=UqLoad"))
-        assertFalse(FrembedWebOnlyHost.isUqloadUrl("https://voe.sx/embed/abc"))
-        assertFalse(FrembedWebOnlyHost.isUqloadUrl("https://example.org/poster/uqload.jpg"))
+    @Test fun uqloadLabelsMirrorsAndNamedRedirectsUseNativeResolver() {
+        assertTrue(FrembedUqloadMediaPolicy.isUqloadName("VF · UqLoad"))
+        assertTrue(FrembedUqloadMediaPolicy.isUqloadName("UQ-load HD"))
+        assertTrue(FrembedUqloadMediaPolicy.isUqloadUrl("https://cdn.uqload.cx/embed-abc.html"))
+        assertTrue(FrembedUqloadMediaPolicy.isUqloadUrl("https://frembed.rest/stream?server=UqLoad"))
+        assertFalse(FrembedUqloadMediaPolicy.isUqloadUrl("https://voe.sx/embed/abc"))
+        assertFalse(FrembedUqloadMediaPolicy.isUqloadUrl("https://example.org/poster/uqload.jpg"))
     }
 }
