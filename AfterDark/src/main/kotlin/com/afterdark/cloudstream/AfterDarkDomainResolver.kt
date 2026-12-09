@@ -28,13 +28,13 @@ internal class AfterDarkDomainResolver {
 
             resolveWithClassicHttp()?.let { origin ->
                 cachedOrigin = origin
-                Log.i(TAG, "Domaine AfterDark obtenu depuis cherishmylove.space : $origin")
+                Log.i(TAG, "Domaine AfterDark obtenu depuis topsitestreaming.club : $origin")
                 return@withLock origin
             }
 
             Log.w(
                 TAG,
-                "cherishmylove.space invalide ou indisponible, essai de KeepLinkAfterDark.txt",
+                "topsitestreaming.club invalide ou indisponible, essai de KeepLinkAfterDark.txt",
             )
             resolveFromKeepLink()?.let { origin ->
                 cachedOrigin = origin
@@ -71,10 +71,9 @@ internal class AfterDarkDomainResolver {
             return null
         }
 
-        // The announcement page can also contain Telegram, social links and
-        // advertisements. Exactly ONE link is authoritative: the primary
-        // "Ouvrir le site" (or "Ouvrir le lien") button. If it is broken,
-        // resolve() must fall back to GitHub, never another announcement link.
+        // Only the directory's "Voir le site" button may publish an origin.
+        // Read data-url, never data-smartlink, href or any other link.
+        // An invalid or ambiguous target must fall back to GitHub.
         val publishedOrigin = extractCurrentOrigins(source.text).singleOrNull()
             ?: return null
         return validateWithClassicHttp(publishedOrigin)
@@ -151,9 +150,9 @@ internal class AfterDarkDomainResolver {
     internal companion object {
         const val LEGACY_PREFERENCES_NAME = "afterdark_domains"
         const val DEFAULT_ORIGIN = "https://gostrm.mom"
-        const val SOURCE_ORIGIN = "https://cherishmylove.space"
-        const val SOURCE_URL = "$SOURCE_ORIGIN/"
-        const val SOURCE_HOST = "cherishmylove.space"
+        const val SOURCE_ORIGIN = "https://topsitestreaming.club"
+        const val SOURCE_URL = "$SOURCE_ORIGIN/sites/afterdark/"
+        const val SOURCE_HOST = "topsitestreaming.club"
         const val KEEP_LINK_ORIGIN = "https://raw.githubusercontent.com"
         const val KEEP_LINK_URL =
             "$KEEP_LINK_ORIGIN/yorik100/Cloudstream/refs/heads/main/KeepLinkAfterDark.txt"
@@ -170,17 +169,21 @@ internal class AfterDarkDomainResolver {
             "Accept-Language" to "fr-FR,fr;q=0.9,en;q=0.7",
         )
 
-        val ANCHOR_TAG = Regex(
-            "<a\\b[^>]*>.*?</a>",
+        private val BUTTON_TAG = Regex(
+            """(<button\b(?:[^>"']|"[^"]*"|'[^']*')*>)(.*?)</button\s*>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
         )
-        val HREF = Regex(
-            "\\bhref\\s*=\\s*([\"'])(.*?)\\1",
+        // Consume full attributes, including unrelated quoted values, so text
+        // resembling data-url inside another attribute cannot become a target.
+        private val ATTRIBUTE = Regex(
+            """\s+([^\s=<>/"']+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""",
+        )
+        private val NON_CONTENT = Regex(
+            """<!--.*?-->|<(script|style|template)\b[^>]*>.*?</\1\s*>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
         )
-
-        private val CLASS_ATTRIBUTE = Regex(
-            "\\bclass\\s*=\\s*([\"'])(.*?)\\1",
+        private val SVG = Regex(
+            """<svg\b[^>]*>.*?</svg\s*>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
         )
         private val HTML_TAG = Regex("<[^>]+>")
@@ -191,37 +194,35 @@ internal class AfterDarkDomainResolver {
         )
 
         /**
-         * Extract the ONE published origin from the primary CTA only.
-         * In particular, this does not maintain a Telegram blocklist: links
-         * other than that button are never candidates in the first place.
+         * Extract only the explicit directory CTA, without visiting sponsored
+         * links. Repeated equivalent buttons are fine; conflicting or invalid
+         * matching buttons force the independent GitHub fallback.
          */
         fun extractCurrentOrigins(html: String): List<String> {
-            val primaryButton = ANCHOR_TAG.findAll(html).firstOrNull { match ->
-                val anchor = match.value
-                val opening = anchor.substringBefore('>')
-                val classes = CLASS_ATTRIBUTE.find(opening)
-                    ?.groupValues?.getOrNull(2)
-                    ?.split(WHITESPACE)
-                    ?.map { it.lowercase() }
-                    .orEmpty()
-                if ("btn" !in classes || "primary" !in classes) return@firstOrNull false
+            val candidates = mutableSetOf<String>()
+            for (match in BUTTON_TAG.findAll(NON_CONTENT.replace(html, ""))) {
+                val attributes = ATTRIBUTE.findAll(match.groupValues[1])
+                    .groupBy { it.groupValues[1].lowercase() }
+                fun attribute(name: String): String? = attributes[name]
+                    ?.singleOrNull()
+                    ?.let { attr -> (2..4).firstNotNullOfOrNull { attr.groups[it]?.value } }
 
-                val label = HTML_TAG.replace(anchor.substringAfter('>'), " ")
+                val classes = attribute("class")?.split(WHITESPACE)
+                    ?.map { it.lowercase() }.orEmpty()
+                if ("src" !in classes || "visit" !in classes) continue
+
+                val label = HTML_TAG.replace(SVG.replace(match.groupValues[2], ""), " ")
                     .replace("&nbsp;", " ", ignoreCase = true)
                     .replace("&#160;", " ", ignoreCase = true)
                     .trim()
                     .replace(WHITESPACE, " ")
-                label.equals("Ouvrir le site", ignoreCase = true) ||
-                    label.equals("Ouvrir le lien", ignoreCase = true)
-            } ?: return emptyList()
+                if (!label.equals("Voir le site", ignoreCase = true)) continue
 
-            // Never try another anchor, even when this CTA is malformed.
-            // A bad primary target means: try the independent GitHub fallback.
-            val selected = HREF.find(primaryButton.value.substringBefore('>'))
-                ?.groupValues?.getOrNull(2)
-                ?.let(::normalizeOrigin)
-                ?.takeUnless(::isSourceOrigin)
-            return listOfNotNull(selected)
+                val origin = attribute("data-url")?.let(::normalizeOrigin)
+                    ?.takeUnless(::isSourceOrigin) ?: return emptyList()
+                candidates.add(origin)
+            }
+            return candidates.singleOrNull()?.let { listOf(it) }.orEmpty()
         }
 
         /**
