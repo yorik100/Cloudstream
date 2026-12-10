@@ -53,10 +53,10 @@ internal object FrembedVipWebView {
     // Check at 50 ms intervals so short click/retry delays can actually apply.
     private const val POLL_MS = 50L
     private const val FIRST_POLL_MS = 50L
-    // Different button: 50 ms after previous tap. Same button: retry after 100 ms.
-    private const val NEW_CONTROL_DELAY_MS = 50L
-    private const val RETRY_EPISODE_MS = 100L
-    private const val RETRY_VIP_MS = 100L
+    // Different button: 5 ms after previous tap. Same button: retry after 250 ms.
+    private const val NEW_CONTROL_DELAY_MS = 5L
+    private const val RETRY_EPISODE_MS = 250L
+    private const val RETRY_VIP_MS = 250L
     private const val MANIFEST_CONFIRM_MS = 2_000L
     private val sessionMutex = Mutex()
     private var contextRef: WeakReference<Context>? = null
@@ -247,6 +247,8 @@ internal object FrembedVipWebView {
                             var lastTapControlId = ""
                             var stepAttempts = 0
                             var seenVipControl = false
+                            var pollInFlight = false
+                            var pollStartedAt = 0L
                             val claimed = AtomicBoolean(false)
                             val vipActivated = AtomicBoolean(false)
                             // Never return a manifest for episode 1 when episode 2 was requested.
@@ -389,11 +391,14 @@ internal object FrembedVipWebView {
                                         tmdb:Number(u.searchParams.get('tmdb'))};
                                     } catch(_) { return null; }
                                   }).filter(Boolean);
+                                  // No stale, mismatched player iframe can be accepted as a match.
                                   const iframeState = expectedEpisode<=0 ? 'movie' :
-                                    iframeStates.some(s=>s.sa===expectedSeason && s.ep===expectedEpisode &&
+                                    iframeStates.length && iframeStates.every(s=>
+                                      s.sa===expectedSeason && s.ep===expectedEpisode &&
                                       s.tmdb===expectedTmdb) ? 'match' :
                                     iframeStates.length ? 'mismatch' : 'none';
-                                  const reply = x => JSON.stringify({...x,iframeState});
+                                  let playingEpisode = null;
+                                  const reply = x => JSON.stringify({...x,iframeState,playingEpisode});
                                   // A newly rendered control is distinct even if its text and step
                                   // match the previous one (both link buttons can share a label).
                                   const buttonIds = window.__frembedVipIds ||
@@ -415,6 +420,29 @@ internal object FrembedVipWebView {
                                     return reply({found:true,step,controlId:key,...extra,
                                       x:r.left+r.width/2,y:r.top+r.height/2,
                                       vw:window.innerWidth,vh:window.innerHeight});
+                                  };
+                                  // Unlike coordinate-based Android touches, DOM click always
+                                  // targets the specific episode/season element we matched.
+                                  // React's click handler receives the event directly. No
+                                  // WebView-to-CSS pixel scaling, zoom or scroll race.
+                                  const clickPrecise = (e,kind,step,extra={}) => {
+                                    const key=String(step)+':'+expectedSeason+':'+expectedEpisode+':'+controlId(e);
+                                    const times=window.__frembedVipPreciseClicks ||
+                                      (window.__frembedVipPreciseClicks = Object.create(null));
+                                    const now=Date.now();
+                                    if(times[key] && now-times[key]<250){
+                                      return reply({found:true,step:-5,domStep:step,
+                                        reason:'dom_click_pending',...extra});
+                                    }
+                                    times[key]=now;
+                                    try {
+                                      if(step===4)window.__frembedVipSeasonTap=expectedSeason;
+                                      e.click();
+                                      return reply({found:true,step:-3,domStep:step,
+                                        reason:'dom_click_'+kind,controlId:controlId(e),...extra});
+                                    } catch(_) {
+                                      return reply({found:false,reason:'dom_click_failed',domStep:step,...extra});
+                                    }
                                   };
                                   const allButtons = [...document.querySelectorAll(
                                     'button,[role="button"],[role="tab"],[role="option"],a,input[type="button"],input[type="submit"],[role="combobox"]')];
@@ -456,14 +484,14 @@ internal object FrembedVipWebView {
                                       } else if (target){
                                         if (!window.__frembedVipSeasonTap ||
                                             window.__frembedVipSeasonTap!==expectedSeason){
-                                          return coords(target,4,{reason:'select_season',season:expectedSeason});
+                                          return clickPrecise(target,'season',4,{season:expectedSeason});
                                         }
                                         // A custom season control may not expose selected state.
                                         // Continue provisionally, but the iframe sa/ep check below
                                         // MUST succeed before the HLS can be returned.
                                         seasonReady=true;
                                       } else if(combo){
-                                        return coords(combo,5,{reason:'open_season_selector',season:expectedSeason});
+                                        return clickPrecise(combo,'season_menu',5,{season:expectedSeason});
                                       } else if(expectedSeason===1){
                                         // Only season 1 may be the implicit default.
                                         // The player iframe will still be checked before transfer.
@@ -477,6 +505,9 @@ internal object FrembedVipWebView {
                                   const episodeButtons = buttons.map(e=>({e,t:label(e)}))
                                     .map(x=>({...x,m:x.t.match(/^e\s*0*(\d+)(?=\s|$)/)}))
                                     .filter(x=>x.m);
+                                  const currentlyPlaying=episodeButtons.find(x=>
+                                    /\ben lecture\b/.test(x.t) || active(x.e));
+                                  if(currentlyPlaying)playingEpisode=Number(currentlyPlaying.m[1]);
                                   let episodeReady = expectedEpisode<=0;
                                   if (expectedEpisode>0){
                                     const target=episodeButtons.find(x=>Number(x.m[1])===expectedEpisode);
@@ -487,7 +518,7 @@ internal object FrembedVipWebView {
                                     if(!episodeReady){
                                       if(!seasonReady)return reply({found:false,reason:'season_not_ready',
                                         requestedSeason:expectedSeason});
-                                      return coords(target.e,3,{reason:'select_episode',
+                                      return clickPrecise(target.e,'episode',3,{
                                         requested:expectedEpisode,season:expectedSeason,episodeReady:false});
                                     }
                                   }
@@ -521,6 +552,8 @@ internal object FrembedVipWebView {
                                 stepAttempts = 0
                                 pageSince = SystemClock.uptimeMillis()
                                 lastTapAt = 0L
+                                pollInFlight = false
+                                pollStartedAt = 0L
                                 info.text = "Frembed VIP · recherche du lecteur (${pageIndex + 1}/${pages.size})"
                                 view.loadUrl(pages[pageIndex])
                             }
@@ -554,8 +587,16 @@ internal object FrembedVipWebView {
                             val polling = object : Runnable {
                                 override fun run() {
                                     if (ended.get()) return
+                                    val startedAt = SystemClock.uptimeMillis()
+                                    // Never overlap evaluateJavascript callbacks. A WebView DOM
+                                    // mutation may be in flight while an earlier scan is pending.
+                                    if (pollInFlight && startedAt - pollStartedAt < 1_500L) return
+                                    pollInFlight = true
+                                    pollStartedAt = startedAt
                                     view.evaluateJavascript(script) { result ->
                                         if (ended.get()) return@evaluateJavascript
+                                        if (pollStartedAt != startedAt) return@evaluateJavascript
+                                        pollInFlight = false
                                         val now = SystemClock.uptimeMillis()
                                         val json = runCatching {
                                             JSONObject(JSONTokener(result).nextValue() as String)
@@ -563,6 +604,7 @@ internal object FrembedVipWebView {
                                         if (request.type == "tv") {
                                             when (json?.optString("iframeState")) {
                                                 "match" -> iframeConfirmed.set(true)
+                                                "none" -> iframeConfirmed.set(false)
                                                 "mismatch" -> {
                                                     iframeConfirmed.set(false)
                                                     val signature = "${request.season}x${request.episode}"
@@ -587,7 +629,10 @@ internal object FrembedVipWebView {
                                                 json.optBoolean("seasonReady") && !episodeConfirmed.getAndSet(true)) {
                                                 Log.i(TAG, "Saison/épisode sélectionnés : ${request.season}x${request.episode}")
                                             }
-                                            if (step == 3 || step == 4 || step == 5 || step == -2) {
+                                            if (step == -3 || step == -2 || step == 3 || step == 4 || step == 5) {
+                                                // Any episode/season change invalidates the previously
+                                                // observed HLS, even when React has not rerendered yet.
+                                                if (request.type == "tv") vipActivated.set(false)
                                                 episodeConfirmed.set(false)
                                                 iframeConfirmed.set(false)
                                                 firstManifest.set(null)
@@ -595,17 +640,26 @@ internal object FrembedVipWebView {
                                                 firstManifestAt.set(0L)
                                                 segmentObserved.set(false)
                                             }
+                                            if (step == -3) {
+                                                seenVipControl = true
+                                                val target = json.optInt("domStep", -1)
+                                                val actual = json.optInt("playingEpisode", -1)
+                                                info.text = "Frembed VIP · ${describeStep(target)}" +
+                                                    if (actual > 0) " (actuel E$actual)" else ""
+                                                Log.i(TAG, "Clic DOM précis étape=$target " +
+                                                    "saison=${request.season} épisode=${request.episode} sélectionActuelle=$actual")
+                                            }
                                             if (step >= 0) seenVipControl = true
-                                            if (step in 0..5) {
-                                                // Distinct controls use the 50 ms tap spacing.
-                                                // A control that persists gets one retry after 100 ms.
-                                                // Keep the existing limit of two attempts per control.
+                                            // Coordinates are exclusively used for the last VIP access
+                                            // buttons. Episode and season controls are clicked in DOM.
+                                            if (step in 0..2) {
+                                                // VIP controls keep their native click behavior.
+                                                // Episode/season controls never reach this coordinate path.
                                                 val controlId = json.optString("controlId", "")
                                                 val sameControl = step == lastTapStep &&
                                                     controlId == lastTapControlId
                                                 if (!sameControl) stepAttempts = 0
                                                 val delay = if (!sameControl) NEW_CONTROL_DELAY_MS
-                                                    else if (step in 3..5) RETRY_EPISODE_MS
                                                     else RETRY_VIP_MS
                                                 if (stepAttempts < 2 && now - lastTapAt >= delay) {
                                                     val vw = json.optDouble("vw", 0.0)
@@ -622,12 +676,6 @@ internal object FrembedVipWebView {
                                                             info.text = "Frembed VIP · ${describeStep(step)}"
                                                             Log.i(TAG, "Clic natif VIP étape=$step essai=$stepAttempts")
                                                             dispatchTap(x, y)
-                                                            if (step == 4) {
-                                                                // Mark an attempted season switch only after a real tap,
-                                                                // not when the control was merely scrolled into view.
-                                                                view.evaluateJavascript(
-                                                                    "window.__frembedVipSeasonTap = ${request.season ?: 0};", null)
-                                                            }
                                                         }
                                                     }
                                                 }
@@ -648,8 +696,8 @@ internal object FrembedVipWebView {
                                                 finish(null)
                                             }
                                         }
+                                        if (!ended.get()) handler.postDelayed(this, POLL_MS)
                                     }
-                                    handler.postDelayed(this, POLL_MS)
                                 }
                             }
                             poll = polling
