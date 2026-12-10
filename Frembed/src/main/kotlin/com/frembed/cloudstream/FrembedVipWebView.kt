@@ -53,10 +53,10 @@ internal object FrembedVipWebView {
     // Check at 50 ms intervals so short click/retry delays can actually apply.
     private const val POLL_MS = 50L
     private const val FIRST_POLL_MS = 50L
-    // Different button: 50 ms after previous tap. Same button: retry after 100 ms.
-    private const val NEW_CONTROL_DELAY_MS = 50L
-    private const val RETRY_EPISODE_MS = 100L
-    private const val RETRY_VIP_MS = 100L
+    // Different button: 5 ms after previous tap. Same button: retry after 250 ms.
+    private const val NEW_CONTROL_DELAY_MS = 5L
+    private const val RETRY_EPISODE_MS = 250L
+    private const val RETRY_VIP_MS = 250L
     private const val MANIFEST_CONFIRM_MS = 2_000L
     private val sessionMutex = Mutex()
     private var contextRef: WeakReference<Context>? = null
