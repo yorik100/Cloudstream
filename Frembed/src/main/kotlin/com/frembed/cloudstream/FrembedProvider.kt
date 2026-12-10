@@ -26,9 +26,12 @@ import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.extractorApis
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
@@ -38,6 +41,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicBoolean
 
 class FrembedProvider : MainAPI() {
     private companion object {
@@ -1762,11 +1766,29 @@ class FrembedProvider : MainAPI() {
             ?: throw ErrorLoadingException("Données Frembed invalides")
         ensureFrembedDomain()
 
-        // Resolve the VIP in parallel with free servers. Crucially, a verified
-        // VIP source must be offered even if Voe/Uqload already returned a link.
-        // A missing/false VIP flag is never enough to open a WebView by default:
-        // query the precise movie or series episode's public availability once.
-        val vipDeferred = async {
+        // CloudStream consumes each callback while loadLinks is still running.
+        // Never delay an already resolved VIP behind failing free extractors.
+        val emittedAny = AtomicBoolean(false)
+        val callbackLock = Any()
+        val emittedUrls = HashSet<String>()
+        val liveLinkCallback: (ExtractorLink) -> Unit = { link ->
+            synchronized(callbackLock) {
+                // The same server can be reached through several free routes.
+                val key = "${link.url}|${link.name}|${link.type}"
+                if (emittedUrls.add(key)) {
+                    callback(link)
+                    emittedAny.set(true)
+                    Log.i(LOG_TAG, "Source transmise immédiatement : ${link.name} host=${hostName(link.url)}")
+                }
+            }
+        }
+        val liveSubtitleCallback: (SubtitleFile) -> Unit = { subtitle ->
+            synchronized(callbackLock) { subtitleCallback(subtitle) }
+        }
+
+        // The VIP job PUBLISHES its result itself, instead of awaiting the
+        // entire free loop before calling CloudStream's callback (v53 bug).
+        val vipJob = async {
             val vipAvailable = when (request.players.vip) {
                 true -> true
                 false -> false
@@ -1781,76 +1803,79 @@ class FrembedProvider : MainAPI() {
             }
             if (!vipAvailable) {
                 Log.i(LOG_TAG, "Lecteur VIP indisponible pour l'élément sélectionné")
-                null
+                false
             } else {
-                Log.i(LOG_TAG, "Recherche VIP en WebView invisible pour S${request.season}E${request.episode}")
-                runCatching { FrembedVipWebView.resolve(mainUrl, request) }
-                    .onFailure { error -> Log.w(LOG_TAG, "Résolution VIP en arrière-plan échouée", error) }
-                    .getOrNull()
+                Log.i(LOG_TAG, "Recherche VIP indépendante S${request.season}E${request.episode}")
+                val vip = try {
+                    FrembedVipWebView.resolve(mainUrl, request)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w(LOG_TAG, "Résolution VIP en arrière-plan échouée", error)
+                    null
+                }
+                if (vip != null) {
+                    liveLinkCallback(newExtractorLink(
+                        source = "Frembed VIP",
+                        name = "Frembed · VIP",
+                        url = vip.url,
+                        type = vip.type,
+                    ) {
+                        referer = vip.referer
+                        headers = vip.headers
+                    })
+                    true
+                } else false
             }
         }
 
-        // For TV never trust a stale per-episode free=false flag:
-        // probe the server list, as Voe can exist despite stale metadata.
-        var found = false
-        if (request.players.free == false && request.type == "movie") {
-            Log.i(LOG_TAG, "Lecteur gratuit film absent: recherche ignorée pour tmdb=${request.tmdbId}")
-        } else if (request.type == "movie") {
-            val servers = runCatching { fetchMovieServers(request.tmdbId) }
-                .getOrElse { error ->
-                    Log.w(LOG_TAG, "Recherche gratuite film échouée", error)
+        // Fetch the free server list while the VIP WebView is already active.
+        // Each free server is independent, too: a dead host must not hold back
+        // a working host that has completed its own resolution.
+        val freeJob = async {
+            if (request.players.free == false && request.type == "movie") {
+                Log.i(LOG_TAG, "Lecteur gratuit film absent: recherche ignorée pour tmdb=${request.tmdbId}")
+            } else {
+                val servers = try {
+                    if (request.type == "movie") fetchMovieServers(request.tmdbId)
+                    else fetchSeriesServers(request)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w(LOG_TAG, "Recherche des serveurs gratuits échouée", error)
                     emptyList()
                 }
-            for (server in servers) {
-                val emitted = runCatching {
-                    emitMovieServer(server, request.tmdbId, subtitleCallback, callback)
-                }.getOrElse { error ->
-                    Log.w(LOG_TAG, "Extraction gratuite film échouée", error)
-                    false
-                }
-                found = emitted || found
-            }
-        } else {
-            val servers = runCatching { fetchSeriesServers(request) }
-                .getOrElse { error ->
-                    Log.w(LOG_TAG, "Recherche gratuite série échouée", error)
-                    emptyList()
-                }
-            Log.i(LOG_TAG, "Gratuit série tmdb=${request.tmdbId} " +
-                "S${request.season}E${request.episode}: ${servers.size} serveur(s), freeFlag=${request.players.free}")
-            for (server in servers) {
-                val emitted = runCatching {
-                    emitSeriesServer(server, request, subtitleCallback, callback)
-                }.getOrElse { error ->
-                    Log.w(LOG_TAG, "Extraction gratuite série échouée", error)
-                    false
-                }
-                Log.i(LOG_TAG, "Gratuit série serveur=${server.label.take(35)} " +
-                    "hôte=${hostName(server.url)} sourceÉmise=$emitted")
-                found = emitted || found
+                Log.i(LOG_TAG, "Gratuit tmdb=${request.tmdbId} " +
+                    "S${request.season}E${request.episode}: ${servers.size} serveur(s)")
+                // Bound concurrency so dozens of invalid links do not exhaust
+                // connections or interfere with the VIP browser.
+                val slots = Semaphore(4)
+                servers.map { server ->
+                    async {
+                        slots.withPermit {
+                            try {
+                                if (request.type == "movie") {
+                                    emitMovieServer(server, request.tmdbId, liveSubtitleCallback, liveLinkCallback)
+                                } else {
+                                    emitSeriesServer(server, request, liveSubtitleCallback, liveLinkCallback)
+                                }
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (error: Exception) {
+                                Log.w(LOG_TAG, "Lecteur gratuit échoué : ${server.label}", error)
+                                false
+                            }
+                        }
+                    }
+                }.awaitAll()
             }
         }
 
-        if (found) Log.i(LOG_TAG, "Sources gratuites transmises; attente éventuelle du VIP invisible")
-
-        // Keep the entire coroutine scope alive until the background WebView
-        // resolves or times out. This ensures CloudStream receives the callback
-        // while loadLinks is still active, without an untracked background job.
-        val vip = vipDeferred.await()
-        if (vip != null) {
-            callback(
-                newExtractorLink(
-                    source = "Frembed VIP",
-                    name = "Frembed · VIP",
-                    url = vip.url,
-                    type = ExtractorLinkType.M3U8,
-                ) {
-                    referer = vip.referer
-                    headers = vip.headers
-                },
-            )
-            found = true
-        }
-        found
+        // Keep both jobs attached to the caller, not detached background work.
+        // The source callbacks fire WHEN each result arrives, regardless of
+        // which job finishes first; cancellation closes the WebView as before.
+        vipJob.await()
+        freeJob.await()
+        emittedAny.get()
     }
 }
