@@ -1401,9 +1401,21 @@ class FrembedProvider : MainAPI() {
         if (isFrembedTestVideoUrl(url)) return false
         Log.i(LOG_TAG, "Résolution native Uqload host=${hostName(url)}")
         val media = FrembedUqloadResolver.resolve(url, browserHeaders) ?: return false
+        // CloudStream favourites are keyed by ExtractorLink.source, NOT its
+        // display name. Different full video files for VF and VO cannot be
+        // passed as alternate *audio-only* tracks. Keep an unambiguous default:
+        // favourite "Uqload" always means explicitly tagged VF, regardless
+        // of which concurrent resolver finishes first.
+        val language = lang.trim().uppercase()
+        val source = when (language) {
+            "VF", "VFF", "VFQ" -> "Uqload"
+            "VO" -> "Uqload VO"
+            "VOSTFR" -> "Uqload VOSTFR"
+            else -> "Uqload langue inconnue"
+        }
         callback(newExtractorLink(
-            source = "Frembed",
-            name = listOf("Frembed", "Uqload", lang).filter { it.isNotBlank() }.joinToString(" · "),
+            source = source,
+            name = "Uqload · ${language.ifBlank { "Langue inconnue" }}",
             url = media.url,
             type = media.type,
         ) {
@@ -1789,17 +1801,23 @@ class FrembedProvider : MainAPI() {
         // The VIP job PUBLISHES its result itself, instead of awaiting the
         // entire free loop before calling CloudStream's callback (v53 bug).
         val vipJob = async {
-            val vipAvailable = when (request.players.vip) {
-                true -> true
-                false -> false
-                null -> if (request.type == "movie") {
-                    fetchVipAvailability(request.tmdbId, "movie") == true
+            val vipAvailable = if (request.players.vip == true) true else {
+                // Older cached metadata can incorrectly say VIP=false even
+                // when the title page has a working VIP button. Recheck only
+                // this title/episode; free extractors continue independently.
+                val fresh = if (request.type == "movie") {
+                    fetchVipAvailability(request.tmdbId, "movie")
                 } else {
                     val season = request.season
                     val episode = request.episode
-                    season != null && episode != null &&
-                        fetchSeasonAvailability(request.tmdbId, season)?.get(episode)?.vip == true
+                    if (season != null && episode != null)
+                        fetchSeasonAvailability(request.tmdbId, season)?.get(episode)?.vip
+                    else null
                 }
+                if (fresh == true && request.players.vip == false) {
+                    Log.i(LOG_TAG, "VIP présent malgré l'ancien indicateur false, tmdb=${request.tmdbId}")
+                }
+                fresh == true
             }
             if (!vipAvailable) {
                 Log.i(LOG_TAG, "Lecteur VIP indisponible pour l'élément sélectionné")

@@ -63,12 +63,16 @@ internal object FrembedVipWebView {
     private const val NEW_CONTROL_DELAY_MS = 5L
     private const val RETRY_EPISODE_MS = 250L
     private const val RETRY_VIP_MS = 250L
+    // Previously 15 clicks exhausted in a few seconds, but the code then
+    // waited silently until the 30s stage deadline. Recover the WebView
+    // promptly if none of those clicks changed the site state.
+    private const val RETRY_AFTER_EXHAUSTED_CLICKS_MS = 1_500L
     private const val MANIFEST_CONFIRM_MS = 2_000L
     private const val SCAN_TIMEOUT_MS = 6_000L
 
     private enum class Stage(val waitMs: Long) {
-        OPENING(20_000), EPISODE_LIST(20_000), EPISODE_SELECTED(20_000),
-        VIP(30_000), LINK(30_000), PLAY(35_000), PLAYER(35_000), PLAYING(20_000)
+        OPENING(14_000), EPISODE_LIST(20_000), EPISODE_SELECTED(16_000),
+        VIP(14_000), LINK(14_000), PLAY(18_000), PLAYER(18_000), PLAYING(14_000)
     }
 
     /** Main-thread timing state for one page, using SystemClock.uptimeMillis(). */
@@ -1067,6 +1071,18 @@ internal object FrembedVipWebView {
                                         }
                                         if (maybeFinishPlayback(player)) return@evaluateScan
                                         val nextConfirmed = json.optBoolean("nextConfirmed")
+                                        // Clicking a VIP button is not a transition. If the
+                                        // maximum tries produced no next control, do not sit
+                                        // on a stale button for another 20-30 seconds. Restart
+                                        // the page while keeping the required phase order.
+                                        val maxCurrentTaps = if (vipPhase == 2) 3 else 15
+                                        if (!nextConfirmed && player?.optBoolean("playing") != true &&
+                                            awaitingPhase == vipPhase && vipPhase in 0..2 &&
+                                            phaseAttemptCount >= maxCurrentTaps &&
+                                            now - lastTapAt >= RETRY_AFTER_EXHAUSTED_CLICKS_MS) {
+                                            stalled("étape $vipPhase inchangée après $phaseAttemptCount clics")
+                                            return@evaluateScan
+                                        }
                                         if (nextConfirmed && awaitingPhase == vipPhase && vipPhase in 0..1 &&
                                             episodeLocked && episodeConfirmed.get()) {
                                             val done = vipPhase
