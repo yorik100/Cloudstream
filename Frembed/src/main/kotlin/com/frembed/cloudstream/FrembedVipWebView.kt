@@ -23,6 +23,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.TextView
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,6 +60,53 @@ internal object FrembedVipWebView {
     private const val RETRY_EPISODE_MS = 250L
     private const val RETRY_VIP_MS = 250L
     private const val MANIFEST_CONFIRM_MS = 2_000L
+
+    // Fallback for WebView implementations without the native per-WebView mute API.
+    // Installed before loading when DOCUMENT_START_SCRIPT is supported, including
+    // in child frames. No app-wide stream volume or CloudStream player audio change.
+    private val muteMediaScript = """
+        (() => {
+          if (window.__frembedVipSilentInstalled) return;
+          window.__frembedVipSilentInstalled = true;
+          const mute = element => {
+            try {
+              if (!element.muted) element.muted = true;
+              if (element.volume !== 0) element.volume = 0;
+              if (!element.defaultMuted) element.defaultMuted = true;
+            } catch (_) {}
+          };
+          const scan = root => {
+            try {
+              if (root instanceof HTMLMediaElement) mute(root);
+              if (root.querySelectorAll) root.querySelectorAll('video,audio').forEach(mute);
+            } catch (_) {}
+          };
+          document.addEventListener('play', event => {
+            if (event.target instanceof HTMLMediaElement) mute(event.target);
+          }, true);
+          document.addEventListener('volumechange', event => {
+            if (event.target instanceof HTMLMediaElement) mute(event.target);
+          }, true);
+          const watch = () => {
+            scan(document);
+            if (!document.documentElement) return;
+            new MutationObserver(changes => {
+              for (const change of changes) {
+                if (change.type === 'attributes') scan(change.target);
+                for (const node of change.addedNodes) scan(node);
+              }
+            }).observe(document.documentElement, {
+              subtree: true, childList: true, attributes: true,
+              attributeFilter: ['src', 'autoplay', 'muted']
+            });
+            // Some players explicitly unmute after each ad/player transition.
+            setInterval(() => scan(document), 250);
+          };
+          if (document.readyState === 'loading')
+            document.addEventListener('DOMContentLoaded', watch, { once: true });
+          else watch();
+        })();
+    """.trimIndent()
     private val sessionMutex = Mutex()
     private var contextRef: WeakReference<Context>? = null
     private var foregroundActivity: WeakReference<Activity>? = null
@@ -251,6 +300,33 @@ internal object FrembedVipWebView {
                                 setSupportMultipleWindows(true)
                                 cacheMode = WebSettings.LOAD_DEFAULT
                             }
+                            // Native audio muting is scoped to THIS WebView and covers
+                            // subframes / WebAudio too. Apply it before any title loads.
+                            // Falling back to JS does not alter STREAM_MUSIC volume or
+                            // the CloudStream player's sound.
+                            val nativeAudioMuted = runCatching {
+                                if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
+                                    WebViewCompat.setAudioMuted(view, true)
+                                    WebViewCompat.isAudioMuted(view)
+                                } else false
+                            }.onFailure { Log.w(TAG, "Coupure audio native VIP indisponible", it) }
+                                .getOrDefault(false)
+                            var silentDocumentStart = false
+                            if (!nativeAudioMuted) {
+                                silentDocumentStart = runCatching {
+                                    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                                        WebViewCompat.addDocumentStartJavaScript(
+                                            view, muteMediaScript, setOf("*"))
+                                        true
+                                    } else false
+                                }.onFailure { Log.w(TAG, "Injection audio silencieux précoce impossible", it) }
+                                    .getOrDefault(false)
+                                Log.w(TAG, if (silentDocumentStart)
+                                    "VIP silencieux par JavaScript document-start (mute natif non disponible)"
+                                else "VIP: mute natif et document-start indisponibles, injection JS après chargement")
+                            } else {
+                                Log.i(TAG, "WebView VIP: audio coupé nativement et vérifié")
+                            }
                             CookieManager.getInstance().apply {
                                 setAcceptCookie(true)
                                 setAcceptThirdPartyCookies(view, true)
@@ -368,6 +444,11 @@ internal object FrembedVipWebView {
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
+                                    // On legacy WebView without native mute, reinforce the
+                                    // HTML media fallback after each navigation as well.
+                                    if (!nativeAudioMuted) {
+                                        view?.evaluateJavascript(muteMediaScript, null)
+                                    }
                                     Log.i(TAG, "Page VIP chargée host=${runCatching { Uri.parse(url).host }.getOrNull()}")
                                     // Do not wait for the next periodic tick after navigation.
                                     // The first page may finish before the poller is installed.

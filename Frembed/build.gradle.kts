@@ -1,4 +1,4 @@
-version = 54
+version = 55
 
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
@@ -8,6 +8,8 @@ val publishedIconBase =
 dependencies {
     // CloudStream already provides coroutines at runtime.
     compileOnly("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    // Per-WebView audio mute, never the app-wide audio stream (WebView 1.11+).
+    implementation("androidx.webkit:webkit:1.11.0")
 }
 
 cloudstream {
