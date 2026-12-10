@@ -3,27 +3,24 @@ package com.frembed.cloudstream
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
-import android.app.Dialog
 import android.content.Context
 import android.content.ContextWrapper
-import android.graphics.Color
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
 import android.util.Log
-import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
-import android.widget.LinearLayout
 import android.widget.TextView
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
@@ -40,9 +37,10 @@ import org.json.JSONObject
 import kotlin.coroutines.resume
 
 /**
- * A visible, disposable browser, similar to the legacy AfterDark flow.
- * It visits the normal title page, lets the website run its real click
- * handlers, and observes actual HLS requests made by the embedded player.
+ * An attached, invisible WebView, based on the verified v51 VIP click flow.
+ * It stays below CloudStream's actual player/content hierarchy rather than
+ * opening a Dialog. It visits the title page, performs the original click
+ * handlers, and observes HLS requests made by the embedded player.
  * It does not construct signed URLs, skip timers or replay advertising calls.
  */
 internal object FrembedVipWebView {
@@ -151,24 +149,29 @@ internal object FrembedVipWebView {
                     suspendCancellableCoroutine { continuation ->
                         val handler = Handler(Looper.getMainLooper())
                         val ended = AtomicBoolean(false)
-                        var dialog: Dialog? = null
                         var browser: WebView? = null
                         var poll: Runnable? = null
+                        // Do not install a Dialog, overlay, or a separately focusable window.
+                        // A full-size but transparent WebView is attached behind the actual
+                        // CloudStream content so the site still has a nonzero viewport.
+                        fun disposeBrowser() {
+                            poll?.let(handler::removeCallbacks)
+                            val oldView = browser
+                            browser = null
+                            runCatching {
+                                if (oldView != null) {
+                                    oldView.stopLoading()
+                                    (oldView.parent as? ViewGroup)?.removeView(oldView)
+                                    oldView.removeAllViews()
+                                    oldView.destroy()
+                                }
+                            }.onFailure { Log.w(TAG, "Nettoyage WebView VIP", it) }
+                        }
 
                         fun finish(media: Media?) {
                             if (!ended.compareAndSet(false, true)) return
                             handler.post {
-                                poll?.let(handler::removeCallbacks)
-                                dialog?.setOnCancelListener(null)
-                                runCatching { dialog?.dismiss() }
-                                runCatching {
-                                    browser?.stopLoading()
-                                    browser?.loadUrl("about:blank")
-                                    browser?.removeAllViews()
-                                    browser?.destroy()
-                                }
-                                dialog = null
-                                browser = null
+                                disposeBrowser()
                                 if (continuation.isActive) continuation.resume(media)
                             }
                         }
@@ -176,15 +179,7 @@ internal object FrembedVipWebView {
                         continuation.invokeOnCancellation {
                             if (ended.compareAndSet(false, true)) {
                                 handler.post {
-                                    poll?.let(handler::removeCallbacks)
-                                    dialog?.setOnCancelListener(null)
-                                    runCatching { dialog?.dismiss() }
-                                    runCatching {
-                                        browser?.stopLoading()
-                                        browser?.loadUrl("about:blank")
-                                        browser?.removeAllViews()
-                                        browser?.destroy()
-                                    }
+                                    disposeBrowser()
                                 }
                             }
                         }
@@ -203,29 +198,24 @@ internal object FrembedVipWebView {
                                 return@suspendCancellableCoroutine
                             }
 
-                            val root = LinearLayout(activity).apply {
-                                orientation = LinearLayout.VERTICAL
-                                setBackgroundColor(Color.BLACK)
+                            val parent = activity.findViewById<FrameLayout>(android.R.id.content)
+                            if (parent == null || !parent.isAttachedToWindow) {
+                                Log.w(TAG, "Conteneur CloudStream non disponible pour le VIP invisible")
+                                finish(null)
+                                return@suspendCancellableCoroutine
                             }
-                            val info = TextView(activity).apply {
-                                text = "Frembed VIP · ouverture du lecteur…"
-                                setTextColor(Color.WHITE)
-                                textSize = 14f
-                                gravity = Gravity.CENTER_VERTICAL
-                                setPadding(22, 14, 22, 14)
-                            }
-                            val cancel = Button(activity).apply {
-                                text = "Annuler"
-                                setOnClickListener { finish(null) }
-                            }
-                            val bar = LinearLayout(activity).apply {
-                                orientation = LinearLayout.HORIZONTAL
-                                addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                                addView(cancel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-                            }
+                            // Used only for internal progress messages. No visible status bar
+                            // is ever attached above CloudStream's source selection/player.
+                            val info = TextView(activity)
                             val view = WebView(activity)
                             browser = view
-                            view.setBackgroundColor(Color.BLACK)
+                            view.apply {
+                                alpha = 0.0f
+                                visibility = View.VISIBLE
+                                isFocusable = false
+                                isFocusableInTouchMode = false
+                                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                            }
                             view.settings.apply {
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
@@ -360,16 +350,15 @@ internal object FrembedVipWebView {
                                     return false
                                 }
                             }
-                            root.addView(bar)
-                            root.addView(view, LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+                            // Insert at index 0: the existing app views, buttons and
+                            // foreground player remain ABOVE the transparent WebView.
+                            // Do not use GONE/INVISIBLE or 1x1: WebView needs layout,
+                            // scripting and an actual viewport for the original clicker.
+                            parent.addView(view, 0, FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
                             ))
-                            dialog = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
-                                setContentView(root)
-                                setCancelable(true)
-                                setOnCancelListener { finish(null) }
-                                show()
-                            }
+                            Log.i(TAG, "WebView VIP attachée en arrière-plan, alpha=0.0")
 
                             // WebView.evaluateJavascript runs only in the main document.
                             // Cross-origin/sandboxed player media is captured by

@@ -1757,15 +1757,41 @@ class FrembedProvider : MainAPI() {
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
-    ): Boolean {
+    ): Boolean = coroutineScope {
         val request = FrembedPlaybackRequest.decode(data)
             ?: throw ErrorLoadingException("Données Frembed invalides")
         ensureFrembedDomain()
 
-        // Free sources have priority. A visible VIP WebView must never pop up
-        // just to collect an optional additional source after a free one succeeded.
-        // For TV, never trust a possibly stale per-episode free=false flag:
-        // probe the actual server list (Voe can exist even if metadata says no).
+        // Resolve the VIP in parallel with free servers. Crucially, a verified
+        // VIP source must be offered even if Voe/Uqload already returned a link.
+        // A missing/false VIP flag is never enough to open a WebView by default:
+        // query the precise movie or series episode's public availability once.
+        val vipDeferred = async {
+            val vipAvailable = when (request.players.vip) {
+                true -> true
+                false -> false
+                null -> if (request.type == "movie") {
+                    fetchVipAvailability(request.tmdbId, "movie") == true
+                } else {
+                    val season = request.season
+                    val episode = request.episode
+                    season != null && episode != null &&
+                        fetchSeasonAvailability(request.tmdbId, season)?.get(episode)?.vip == true
+                }
+            }
+            if (!vipAvailable) {
+                Log.i(LOG_TAG, "Lecteur VIP indisponible pour l'élément sélectionné")
+                null
+            } else {
+                Log.i(LOG_TAG, "Recherche VIP en WebView invisible pour S${request.season}E${request.episode}")
+                runCatching { FrembedVipWebView.resolve(mainUrl, request) }
+                    .onFailure { error -> Log.w(LOG_TAG, "Résolution VIP en arrière-plan échouée", error) }
+                    .getOrNull()
+            }
+        }
+
+        // For TV never trust a stale per-episode free=false flag:
+        // probe the server list, as Voe can exist despite stale metadata.
         var found = false
         if (request.players.free == false && request.type == "movie") {
             Log.i(LOG_TAG, "Lecteur gratuit film absent: recherche ignorée pour tmdb=${request.tmdbId}")
@@ -1805,31 +1831,26 @@ class FrembedProvider : MainAPI() {
             }
         }
 
-        if (found) Log.i(LOG_TAG, "Source gratuite trouvée: navigateur VIP non démarré")
+        if (found) Log.i(LOG_TAG, "Sources gratuites transmises; attente éventuelle du VIP invisible")
 
-        // VIP is a fallback, not an unconditional second player. In particular,
-        // do not open a browser for Dr. Stone S4 when Voe has emitted a link.
-        // Metadata can be missing or stale, so unknown VIP is allowed.
-        if (!found && request.players.vip != false) {
-            val vip = runCatching { FrembedVipWebView.resolve(mainUrl, request) }
-                .onFailure { error ->
-                    Log.w(LOG_TAG, "Résolution VIP navigateur échouée", error)
-                }.getOrNull()
-            if (vip != null) {
-                callback(
-                    newExtractorLink(
-                        source = "Frembed VIP",
-                        name = "Frembed · VIP",
-                        url = vip.url,
-                        type = ExtractorLinkType.M3U8,
-                    ) {
-                        referer = vip.referer
-                        headers = vip.headers
-                    },
-                )
-                found = true
-            }
+        // Keep the entire coroutine scope alive until the background WebView
+        // resolves or times out. This ensures CloudStream receives the callback
+        // while loadLinks is still active, without an untracked background job.
+        val vip = vipDeferred.await()
+        if (vip != null) {
+            callback(
+                newExtractorLink(
+                    source = "Frembed VIP",
+                    name = "Frembed · VIP",
+                    url = vip.url,
+                    type = ExtractorLinkType.M3U8,
+                ) {
+                    referer = vip.referer
+                    headers = vip.headers
+                },
+            )
+            found = true
         }
-        return found
+        found
     }
 }
