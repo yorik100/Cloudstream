@@ -283,6 +283,7 @@ internal object FrembedVipWebView {
                                 3 -> "Sélection de l’épisode ${request.episode}"
                                 4 -> "Sélection de la saison ${request.season}"
                                 5 -> "Ouverture du sélecteur de saison"
+                                6 -> "Affichage des épisodes"
                                 else -> "Chargement de la saison"
                             }
 
@@ -494,7 +495,38 @@ internal object FrembedVipWebView {
                                         if(menu) return preciseClick(menu,5,'open_season_selector');
                                         return reply({found:false,reason:'season_not_confirmed'});
                                       }
-                                      if(!targetEpisode) return reply({found:false,reason:'episode_not_listed'});
+                                      if(!targetEpisode) {
+                                        // The site initially renders only some episode cards.
+                                        // Expand by semantic label, not a hardcoded total such as 20.
+                                        // Examples: "Voir les 18 épisodes", "Voir les 30 épisodes",
+                                        // "Afficher tous les épisodes", "Voir plus d'épisodes".
+                                        const expandPattern = /^(?:voir|afficher|montrer|deplier)\s+(?:(?:tous?\s+)?(?:les?\s+)?(?:\d+\s+)?episodes?|(?:plus|davantage)\s+d[' ]?episodes?)\b/;
+                                        const expander = buttons.find(e => expandPattern.test(label(e)));
+                                        if(expander) {
+                                          // If the control is already expanded, wait for the lazy
+                                          // cards instead of clicking a toggle that could collapse them.
+                                          if(expander.getAttribute('aria-expanded')==='true' ||
+                                             expander.getAttribute('data-state')==='open')
+                                            return reply({found:false,reason:'episode_list_expanding',
+                                              requested:expectedEpisode,alreadyExpanded:true});
+                                          // An expansion is a toggle. Never click it in a tight loop:
+                                          // wait for React to render the additional episode cards.
+                                          const state = window.__frembedVipExpand ||
+                                            (window.__frembedVipExpand = {last:0,attempts:0});
+                                          const now=Date.now();
+                                          if(state.last && now-state.last < 1200)
+                                            return reply({found:false,reason:'episode_list_expanding',
+                                              requested:expectedEpisode,attempts:state.attempts});
+                                          if(state.attempts >= 3)
+                                            return reply({found:false,reason:'episode_expansion_unconfirmed',
+                                              requested:expectedEpisode,attempts:state.attempts});
+                                          const outcome=JSON.parse(preciseClick(expander,6,'expand_episode_list'));
+                                          if(outcome.step===-3){state.last=now;state.attempts++;}
+                                          return JSON.stringify({...outcome,expandAttempts:state.attempts});
+                                        }
+                                        return reply({found:false,reason:'episode_not_listed',
+                                          requested:expectedEpisode});
+                                      }
                                       const episodeReady = selectedEpisodes.length===1 && selectedEpisodeNum===expectedEpisode &&
                                         (!playerBadge || (playerBadge.season===expectedSeason && playerBadge.episode===expectedEpisode));
                                       if(!episodeReady) return preciseClick(targetEpisode.e,3,'select_episode');
@@ -747,6 +779,10 @@ internal object FrembedVipWebView {
                                         } else if (json?.optString("reason") == "season_not_confirmed" ||
                                             json?.optString("reason") == "episode_not_listed") {
                                             info.text = "Frembed VIP · sélection de l’épisode ${request.episode}"
+                                        } else if (json?.optString("reason") == "episode_list_expanding") {
+                                            info.text = "Frembed VIP · affichage des épisodes…"
+                                        } else if (json?.optString("reason") == "episode_expansion_unconfirmed") {
+                                            info.text = "Frembed VIP · liste étendue non confirmée"
                                         }
                                         if (!seenVipControl && !episodeLocked && now - pageSince > 9_000L && pageIndex + 1 < pages.size) {
                                             pageIndex++
