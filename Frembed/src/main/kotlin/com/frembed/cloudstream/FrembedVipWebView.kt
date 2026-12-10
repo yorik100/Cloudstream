@@ -48,7 +48,16 @@ import kotlin.coroutines.resume
 internal object FrembedVipWebView {
     private const val TAG = "FrembedVIP"
     private const val TIMEOUT_MS = 110_000L
-    private const val POLL_MS = 900L
+    // Short UI polling while the temporary WebView is active. The website still
+    // controls when each button becomes available; no server waits are skipped.
+    // Check at 50 ms intervals so short click/retry delays can actually apply.
+    private const val POLL_MS = 50L
+    private const val FIRST_POLL_MS = 50L
+    // Different button: 50 ms after previous tap. Same button: retry after 100 ms.
+    private const val NEW_CONTROL_DELAY_MS = 50L
+    private const val RETRY_EPISODE_MS = 100L
+    private const val RETRY_VIP_MS = 100L
+    private const val MANIFEST_CONFIRM_MS = 2_000L
     private val sessionMutex = Mutex()
     private var contextRef: WeakReference<Context>? = null
     private var foregroundActivity: WeakReference<Activity>? = null
@@ -235,6 +244,7 @@ internal object FrembedVipWebView {
                             var pageSince = SystemClock.uptimeMillis()
                             var lastTapAt = 0L
                             var lastTapStep = -1
+                            var lastTapControlId = ""
                             var stepAttempts = 0
                             var seenVipControl = false
                             val claimed = AtomicBoolean(false)
@@ -312,6 +322,14 @@ internal object FrembedVipWebView {
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
                                     Log.i(TAG, "Page VIP chargée host=${runCatching { Uri.parse(url).host }.getOrNull()}")
+                                    // Do not wait for the next periodic tick after navigation.
+                                    // The first page may finish before the poller is installed.
+                                    handler.post {
+                                        if (!ended.get()) poll?.let { current ->
+                                            handler.removeCallbacks(current)
+                                            handler.post(current)
+                                        }
+                                    }
                                 }
                             }
                             view.webChromeClient = object : WebChromeClient() {
@@ -376,13 +394,25 @@ internal object FrembedVipWebView {
                                       s.tmdb===expectedTmdb) ? 'match' :
                                     iframeStates.length ? 'mismatch' : 'none';
                                   const reply = x => JSON.stringify({...x,iframeState});
+                                  // A newly rendered control is distinct even if its text and step
+                                  // match the previous one (both link buttons can share a label).
+                                  const buttonIds = window.__frembedVipIds ||
+                                    (window.__frembedVipIds = new WeakMap());
+                                  const controlId = e => {
+                                    if (!buttonIds.has(e)) {
+                                      window.__frembedVipNextId = (window.__frembedVipNextId || 0) + 1;
+                                      buttonIds.set(e, String(window.__frembedVipNextId));
+                                    }
+                                    return buttonIds.get(e);
+                                  };
                                   const coords = (e,step,extra={}) => {
+                                    const key=controlId(e);
                                     const r=e.getBoundingClientRect();
                                     if(r.bottom<0 || r.top>window.innerHeight){
                                       e.scrollIntoView({block:'center',behavior:'instant'});
-                                      return reply({found:true,step:-1,reason:'scroll',...extra});
+                                      return reply({found:true,step:-1,reason:'scroll',controlId:key,...extra});
                                     }
-                                    return reply({found:true,step,...extra,
+                                    return reply({found:true,step,controlId:key,...extra,
                                       x:r.left+r.width/2,y:r.top+r.height/2,
                                       vw:window.innerWidth,vh:window.innerHeight});
                                   };
@@ -487,6 +517,7 @@ internal object FrembedVipWebView {
                                 lastIframeMismatch = ""
                                 claimed.set(false)
                                 lastTapStep = -1
+                                lastTapControlId = ""
                                 stepAttempts = 0
                                 pageSince = SystemClock.uptimeMillis()
                                 lastTapAt = 0L
@@ -512,7 +543,7 @@ internal object FrembedVipWebView {
                                     !episodeConfirmed.get() || !iframeConfirmed.get()) return
                                 val selected = masterManifest.get() ?: firstManifest.get() ?: return
                                 val elapsed = SystemClock.uptimeMillis() - firstManifestAt.get()
-                                if (segmentObserved.get() || elapsed >= 7_000L) {
+                                if (segmentObserved.get() || elapsed >= MANIFEST_CONFIRM_MS) {
                                     if (claimed.compareAndSet(false, true)) {
                                         Log.i(TAG, "HLS VIP confirmé pour saison=${request.season} episode=${request.episode}")
                                         finish(selected)
@@ -523,9 +554,9 @@ internal object FrembedVipWebView {
                             val polling = object : Runnable {
                                 override fun run() {
                                     if (ended.get()) return
-                                    val now = SystemClock.uptimeMillis()
                                     view.evaluateJavascript(script) { result ->
                                         if (ended.get()) return@evaluateJavascript
+                                        val now = SystemClock.uptimeMillis()
                                         val json = runCatching {
                                             JSONObject(JSONTokener(result).nextValue() as String)
                                         }.getOrNull()
@@ -566,10 +597,17 @@ internal object FrembedVipWebView {
                                             }
                                             if (step >= 0) seenVipControl = true
                                             if (step in 0..5) {
-                                                // Avoid repeated ad clicks / duplicate navigations.
-                                                if (step != lastTapStep) stepAttempts = 0
-                                                val delay = if (step == lastTapStep) 12_000L else 1_000L
-                                                if (stepAttempts < 2 && now - lastTapAt > delay) {
+                                                // Distinct controls use the 50 ms tap spacing.
+                                                // A control that persists gets one retry after 100 ms.
+                                                // Keep the existing limit of two attempts per control.
+                                                val controlId = json.optString("controlId", "")
+                                                val sameControl = step == lastTapStep &&
+                                                    controlId == lastTapControlId
+                                                if (!sameControl) stepAttempts = 0
+                                                val delay = if (!sameControl) NEW_CONTROL_DELAY_MS
+                                                    else if (step in 3..5) RETRY_EPISODE_MS
+                                                    else RETRY_VIP_MS
+                                                if (stepAttempts < 2 && now - lastTapAt >= delay) {
                                                     val vw = json.optDouble("vw", 0.0)
                                                     val vh = json.optDouble("vh", 0.0)
                                                     if (vw > 0 && vh > 0 && view.width > 0 && view.height > 0) {
@@ -578,6 +616,7 @@ internal object FrembedVipWebView {
                                                         if (x >= 0 && y >= 0 && x < view.width && y < view.height) {
                                                             lastTapAt = now
                                                             lastTapStep = step
+                                                            lastTapControlId = controlId
                                                             if (step == 0) vipActivated.set(true)
                                                             stepAttempts++
                                                             info.text = "Frembed VIP · ${describeStep(step)}"
@@ -593,7 +632,7 @@ internal object FrembedVipWebView {
                                                     }
                                                 }
                                             }
-                                        } else if (!seenVipControl && now - pageSince > 13_000L && pageIndex + 1 < pages.size) {
+                                        } else if (!seenVipControl && now - pageSince > 9_000L && pageIndex + 1 < pages.size) {
                                             pageIndex++
                                             startPage()
                                         }
@@ -615,7 +654,7 @@ internal object FrembedVipWebView {
                             }
                             poll = polling
                             startPage()
-                            handler.postDelayed(polling, 1_000L)
+                            handler.postDelayed(polling, FIRST_POLL_MS)
                         } catch (error: Exception) {
                             Log.e(TAG, "Impossible de lancer le navigateur VIP", error)
                             finish(null)
