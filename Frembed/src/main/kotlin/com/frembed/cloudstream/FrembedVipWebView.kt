@@ -27,6 +27,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -242,13 +243,21 @@ internal object FrembedVipWebView {
                             val episodeConfirmed = AtomicBoolean(request.type == "movie")
                             val firstManifest = AtomicReference<Media?>(null)
                             val masterManifest = AtomicReference<Media?>(null)
-                            var selectionScheduled = false
+                            // An episode is valid only when both the season and episode
+                            // are selected, and the actual player iframe confirms sa/ep.
+                            val iframeConfirmed = AtomicBoolean(request.type == "movie")
+                            val firstManifestAt = AtomicLong(0L)
+                            val segmentObserved = AtomicBoolean(false)
+                            var lastIframeMismatch = ""
 
                             fun describeStep(step: Int): String = when (step) {
                                 0 -> "Lecteur VIP"
                                 1 -> "Voir une publicité / Clique pour le lien"
                                 2 -> "Lancer la vidéo / Clique pour le lien"
-                                else -> "Sélection de l’épisode ${request.episode}"
+                                3 -> "Sélection de l’épisode ${request.episode}"
+                                4 -> "Sélection de la saison ${request.season}"
+                                5 -> "Ouverture du sélecteur de saison"
+                                else -> "Chargement de la saison"
                             }
 
                             fun makeMedia(req: WebResourceRequest): Media {
@@ -288,30 +297,12 @@ internal object FrembedVipWebView {
                                             val media = makeMedia(request)
                                             firstManifest.compareAndSet(null, media)
                                             if (path.endsWith("master.m3u8")) masterManifest.compareAndSet(null, media)
-                                            handler.post {
-                                                if (!selectionScheduled) {
-                                                    selectionScheduled = true
-                                                    // Give the browser time to request a media segment.
-                                                    handler.postDelayed({
-                                                        val selected = masterManifest.get() ?: firstManifest.get()
-                                                        if (!ended.get() && selected != null && claimed.compareAndSet(false, true)) {
-                                                            Log.i(TAG, "HLS VIP détecté, transfert au lecteur natif")
-                                                            finish(selected)
-                                                        }
-                                                    }, 7_000L)
-                                                }
-                                            }
+                                            firstManifestAt.compareAndSet(0L, SystemClock.uptimeMillis())
+                                            // Wait for the iframe's sa/ep to be confirmed on the UI
+                                            // thread. Manifest requests can arrive before that check.
                                         } else if (firstManifest.get() != null &&
                                             (path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".aac"))) {
-                                            val selected = masterManifest.get() ?: firstManifest.get()
-                                            if (selected != null && claimed.compareAndSet(false, true)) {
-                                                handler.post {
-                                                    if (!ended.get()) {
-                                                        Log.i(TAG, "HLS VIP et segments détectés hôte=${uri.host}")
-                                                        finish(selected)
-                                                    }
-                                                }
-                                            }
+                                            segmentObserved.set(true)
                                         }
                                     }
                                     // Passive observation: WebView performs the original request.
@@ -352,72 +343,134 @@ internal object FrembedVipWebView {
                                   const normalize = s => String(s || '').normalize('NFD')
                                     .replace(/[\u0300-\u036f]/g, '').toLowerCase().trim()
                                     .replace(/\s+/g,' ');
-                                  const buttons = [...document.querySelectorAll(
-                                    'button,[role="button"],a,input[type="button"],input[type="submit"]')];
+                                  const label = e => normalize(e.innerText || e.textContent || e.value ||
+                                    e.getAttribute('aria-label') || '');
                                   const visible = e => {
                                     const r=e.getBoundingClientRect();
                                     const st=getComputedStyle(e);
                                     return r.width>4 && r.height>4 && st.display!=='none' &&
-                                        st.visibility!=='hidden' && !e.disabled &&
-                                        e.getAttribute('aria-disabled')!=='true';
+                                      st.visibility!=='hidden' && !e.disabled &&
+                                      e.getAttribute('aria-disabled')!=='true';
                                   };
+                                  const active = e => e.getAttribute('aria-current')==='true' ||
+                                    e.getAttribute('aria-selected')==='true' ||
+                                    e.getAttribute('aria-pressed')==='true' ||
+                                    e.getAttribute('data-state')==='active' ||
+                                    e.getAttribute('data-state')==='checked' ||
+                                    e.getAttribute('data-selected')==='true' ||
+                                    e.classList.contains('active') || e.classList.contains('selected');
                                   const expectedEpisode = ${request.episode ?: 0};
                                   const expectedSeason = ${request.season ?: 0};
-                                  // Site episodes are buttons like "E02 E02 VIP Épisode 2";
-                                  // the selected button includes "EN LECTURE".
-                                  // Do not assume ?epi=2 changes the player: it doesn't.
-                                  const episodeButtons = buttons.map(e=>({e,t:normalize(
-                                    e.innerText||e.textContent||e.value||e.getAttribute('aria-label'))}))
-                                    .filter(x=>visible(x.e))
-                                    .map(x=>({...x,m:x.t.match(/^e\s*0*(\d+)(?=\s|$)/)}))
-                                    .filter(x=>x.m);
-                                  if (expectedEpisode>0) {
-                                    const target=episodeButtons.find(x=>Number(x.m[1])===expectedEpisode);
-                                    if (!target) return JSON.stringify({found:false,reason:'episode_missing',
-                                      requested:expectedEpisode,season:expectedSeason,
-                                      listed:episodeButtons.slice(0,40).map(x=>Number(x.m[1]))});
-                                    const active=/\ben lecture\b/.test(target.t)||
-                                      target.e.getAttribute('aria-current')==='true'||
-                                      target.e.getAttribute('aria-selected')==='true'||
-                                      target.e.getAttribute('data-state')==='active';
-                                    if (!active) {
-                                      const r=target.e.getBoundingClientRect();
-                                      if (r.bottom<0 || r.top>window.innerHeight) {
-                                        target.e.scrollIntoView({block:'center',behavior:'instant'});
-                                        return JSON.stringify({found:true,step:-1,reason:'scroll_episode'});
+                                  const expectedTmdb = ${request.tmdbId};
+                                  const iframeStates = [...document.querySelectorAll('iframe[src]')].map(e=>{
+                                    try {
+                                      const u = new URL(e.getAttribute('src'), location.href);
+                                      if (!u.searchParams.has('sa') || !u.searchParams.has('ep')) return null;
+                                      return {sa:Number(u.searchParams.get('sa')),
+                                        ep:Number(u.searchParams.get('ep')),
+                                        tmdb:Number(u.searchParams.get('tmdb'))};
+                                    } catch(_) { return null; }
+                                  }).filter(Boolean);
+                                  const iframeState = expectedEpisode<=0 ? 'movie' :
+                                    iframeStates.some(s=>s.sa===expectedSeason && s.ep===expectedEpisode &&
+                                      s.tmdb===expectedTmdb) ? 'match' :
+                                    iframeStates.length ? 'mismatch' : 'none';
+                                  const reply = x => JSON.stringify({...x,iframeState});
+                                  const coords = (e,step,extra={}) => {
+                                    const r=e.getBoundingClientRect();
+                                    if(r.bottom<0 || r.top>window.innerHeight){
+                                      e.scrollIntoView({block:'center',behavior:'instant'});
+                                      return reply({found:true,step:-1,reason:'scroll',...extra});
+                                    }
+                                    return reply({found:true,step,...extra,
+                                      x:r.left+r.width/2,y:r.top+r.height/2,
+                                      vw:window.innerWidth,vh:window.innerHeight});
+                                  };
+                                  const allButtons = [...document.querySelectorAll(
+                                    'button,[role="button"],[role="tab"],[role="option"],a,input[type="button"],input[type="submit"],[role="combobox"]')];
+                                  const buttons = allButtons.filter(visible);
+                                  let seasonReady = expectedSeason<=0;
+                                  if (expectedSeason>0){
+                                    // Native HTML <select>: trigger its normal change handlers.
+                                    const selects = [...document.querySelectorAll('select')];
+                                    const seasonSelect = selects.find(e=>[...e.options].some(o=>
+                                      /^saison\s*0*${request.season ?: 0}(?:\b|$)/.test(normalize(o.textContent))));
+                                    if (seasonSelect){
+                                      const option = [...seasonSelect.options].find(o=>
+                                        /^saison\s*0*${request.season ?: 0}(?:\b|$)/.test(normalize(o.textContent)));
+                                      if (seasonSelect.value!==option.value){
+                                        seasonSelect.value=option.value;
+                                        seasonSelect.dispatchEvent(new Event('input',{bubbles:true}));
+                                        seasonSelect.dispatchEvent(new Event('change',{bubbles:true}));
+                                        return reply({found:true,step:-2,reason:'season_select',season:expectedSeason});
                                       }
-                                      return JSON.stringify({found:true,step:3,
-                                        requested:expectedEpisode,season:expectedSeason,
-                                        x:r.left+r.width/2,y:r.top+r.height/2,
-                                        vw:window.innerWidth,vh:window.innerHeight});
+                                      seasonReady=true;
+                                    } else {
+                                      // Support tabs, regular buttons and custom listbox controls.
+                                      const seasonNumber = s => {
+                                        const m=s.match(/^saison\s*0*(\d+)(?:\b|$)/);
+                                        return m ? Number(m[1]) : null;
+                                      };
+                                      const seasonControls = buttons.filter(e=>
+                                        label(e).length<65 && seasonNumber(label(e))!==null);
+                                      const target=seasonControls.find(e=>seasonNumber(label(e))===expectedSeason);
+                                      const selected=seasonControls.find(active);
+                                      const combo=buttons.find(e=>
+                                        (e.getAttribute('role')==='combobox' ||
+                                         e.getAttribute('aria-haspopup')==='listbox') &&
+                                         seasonNumber(label(e))!==null);
+                                      if (selected && seasonNumber(label(selected))===expectedSeason){
+                                        seasonReady=true;
+                                      } else if (combo && seasonNumber(label(combo))===expectedSeason){
+                                        seasonReady=true;
+                                      } else if (target){
+                                        if (!window.__frembedVipSeasonTap ||
+                                            window.__frembedVipSeasonTap!==expectedSeason){
+                                          return coords(target,4,{reason:'select_season',season:expectedSeason});
+                                        }
+                                        // A custom season control may not expose selected state.
+                                        // Continue provisionally, but the iframe sa/ep check below
+                                        // MUST succeed before the HLS can be returned.
+                                        seasonReady=true;
+                                      } else if(combo){
+                                        return coords(combo,5,{reason:'open_season_selector',season:expectedSeason});
+                                      } else if(expectedSeason===1){
+                                        // Only season 1 may be the implicit default.
+                                        // The player iframe will still be checked before transfer.
+                                        seasonReady=true;
+                                      } else {
+                                        return reply({found:false,reason:'season_controls_missing',
+                                          requestedSeason:expectedSeason});
+                                      }
                                     }
                                   }
-                                  const patterns = [
-                                    /^(lecteur vip|vip)$/,
-                                    /^(voir une publicite|clique pour le lien|continuer pour le lien)$/,
-                                    /^(lancer la video|clique pour le lien|regarder la video)$/
-                                  ];
-                                  const candidates = buttons.map(e=>({e,t:normalize(
-                                    e.innerText||e.textContent||e.value||e.getAttribute('aria-label'))}))
-                                    .filter(x=>visible(x.e));
-                                  let found=null;
-                                  // Last step has priority only when its distinctive label is present.
-                                  found=candidates.find(x=>/^(lancer la video|regarder la video)$/.test(x.t));
+                                  const episodeButtons = buttons.map(e=>({e,t:label(e)}))
+                                    .map(x=>({...x,m:x.t.match(/^e\s*0*(\d+)(?=\s|$)/)}))
+                                    .filter(x=>x.m);
+                                  let episodeReady = expectedEpisode<=0;
+                                  if (expectedEpisode>0){
+                                    const target=episodeButtons.find(x=>Number(x.m[1])===expectedEpisode);
+                                    if (!target)return reply({found:false,reason:'episode_missing',
+                                      requested:expectedEpisode,season:expectedSeason,
+                                      listed:episodeButtons.slice(0,40).map(x=>Number(x.m[1]))});
+                                    episodeReady = seasonReady && (/\ben lecture\b/.test(target.t) || active(target.e));
+                                    if(!episodeReady){
+                                      if(!seasonReady)return reply({found:false,reason:'season_not_ready',
+                                        requestedSeason:expectedSeason});
+                                      return coords(target.e,3,{reason:'select_episode',
+                                        requested:expectedEpisode,season:expectedSeason,episodeReady:false});
+                                    }
+                                  }
+                                  const candidates = buttons.map(e=>({e,t:label(e)}));
+                                  let found=candidates.find(x=>/^(lancer la video|regarder la video)$/.test(x.t));
                                   let stage=2;
                                   if(!found){found=candidates.find(x=>/^(voir une publicite|continuer pour le lien)$/.test(x.t));stage=1;}
-                                  if(!found){found=candidates.find(x=>patterns[0].test(x.t));stage=0;}
+                                  if(!found){found=candidates.find(x=>/^(lecteur vip|vip)$/.test(x.t));stage=0;}
                                   if(!found){found=candidates.find(x=>x.t==='clique pour le lien');stage=1;}
-                                  if(!found)return JSON.stringify({found:false,vip:candidates.some(x=>x.t.includes('vip'))});
-                                  const r=found.e.getBoundingClientRect();
-                                  if (r.bottom<0 || r.top>window.innerHeight) {
-                                    found.e.scrollIntoView({block:'center',behavior:'instant'});
-                                    return JSON.stringify({found:true,step:-1});
-                                  }
-                                  return JSON.stringify({found:true,step:stage,
-                                    episodeReady:expectedEpisode>0,
-                                    requested:expectedEpisode,
-                                    x:r.left+r.width/2,y:r.top+r.height/2,
-                                    vw:window.innerWidth,vh:window.innerHeight});
+                                  if(!found)return reply({found:false,reason:'vip_button_absent',
+                                    episodeReady,seasonReady});
+                                  return coords(found.e,stage,{episodeReady,seasonReady,
+                                    requested:expectedEpisode,requestedSeason:expectedSeason});
                                 })();
                             """.trimIndent()
 
@@ -428,7 +481,10 @@ internal object FrembedVipWebView {
                                 episodeConfirmed.set(request.type == "movie")
                                 firstManifest.set(null)
                                 masterManifest.set(null)
-                                selectionScheduled = false
+                                iframeConfirmed.set(request.type == "movie")
+                                firstManifestAt.set(0L)
+                                segmentObserved.set(false)
+                                lastIframeMismatch = ""
                                 claimed.set(false)
                                 lastTapStep = -1
                                 stepAttempts = 0
@@ -451,6 +507,19 @@ internal object FrembedVipWebView {
                                 }
                             }
 
+                            fun maybeFinishPlayback() {
+                                if (ended.get() || claimed.get() || !vipActivated.get() ||
+                                    !episodeConfirmed.get() || !iframeConfirmed.get()) return
+                                val selected = masterManifest.get() ?: firstManifest.get() ?: return
+                                val elapsed = SystemClock.uptimeMillis() - firstManifestAt.get()
+                                if (segmentObserved.get() || elapsed >= 7_000L) {
+                                    if (claimed.compareAndSet(false, true)) {
+                                        Log.i(TAG, "HLS VIP confirmé pour saison=${request.season} episode=${request.episode}")
+                                        finish(selected)
+                                    }
+                                }
+                            }
+
                             val polling = object : Runnable {
                                 override fun run() {
                                     if (ended.get()) return
@@ -460,15 +529,43 @@ internal object FrembedVipWebView {
                                         val json = runCatching {
                                             JSONObject(JSONTokener(result).nextValue() as String)
                                         }.getOrNull()
+                                        if (request.type == "tv") {
+                                            when (json?.optString("iframeState")) {
+                                                "match" -> iframeConfirmed.set(true)
+                                                "mismatch" -> {
+                                                    iframeConfirmed.set(false)
+                                                    val signature = "${request.season}x${request.episode}"
+                                                    if (signature != lastIframeMismatch) {
+                                                        Log.w(TAG, "Iframe VIP sur un autre épisode : attendu=$signature")
+                                                        lastIframeMismatch = signature
+                                                    }
+                                                    // A media URL observed on a wrong episode must never
+                                                    // leak into the final CloudStream link.
+                                                    firstManifest.set(null)
+                                                    masterManifest.set(null)
+                                                    firstManifestAt.set(0L)
+                                                    segmentObserved.set(false)
+                                                }
+                                            }
+                                        }
                                         if (json?.optBoolean("found") == true) {
                                             val step = json.optInt("step", -1)
-                                            if (json.optBoolean("episodeReady") && !episodeConfirmed.getAndSet(true)) {
-                                                Log.i(TAG, "Épisode VIP sélectionné : saison=${request.season} épisode=${request.episode}")
+                                            // In v41 episodeReady was true on every VIP button,
+                                            // even when the episode/season was not actually selected.
+                                            if (request.type == "tv" && json.optBoolean("episodeReady") &&
+                                                json.optBoolean("seasonReady") && !episodeConfirmed.getAndSet(true)) {
+                                                Log.i(TAG, "Saison/épisode sélectionnés : ${request.season}x${request.episode}")
                                             }
-                                            // Selecting a numbered episode must happen before any VIP click.
-                                            if (step == 3) episodeConfirmed.set(false)
-                                            if (step != 3 && step >= 0) seenVipControl = true
-                                            if (step in 0..3) {
+                                            if (step == 3 || step == 4 || step == 5 || step == -2) {
+                                                episodeConfirmed.set(false)
+                                                iframeConfirmed.set(false)
+                                                firstManifest.set(null)
+                                                masterManifest.set(null)
+                                                firstManifestAt.set(0L)
+                                                segmentObserved.set(false)
+                                            }
+                                            if (step >= 0) seenVipControl = true
+                                            if (step in 0..5) {
                                                 // Avoid repeated ad clicks / duplicate navigations.
                                                 if (step != lastTapStep) stepAttempts = 0
                                                 val delay = if (step == lastTapStep) 12_000L else 1_000L
@@ -486,6 +583,12 @@ internal object FrembedVipWebView {
                                                             info.text = "Frembed VIP · ${describeStep(step)}"
                                                             Log.i(TAG, "Clic natif VIP étape=$step essai=$stepAttempts")
                                                             dispatchTap(x, y)
+                                                            if (step == 4) {
+                                                                // Mark an attempted season switch only after a real tap,
+                                                                // not when the control was merely scrolled into view.
+                                                                view.evaluateJavascript(
+                                                                    "window.__frembedVipSeasonTap = ${request.season ?: 0};", null)
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -494,6 +597,7 @@ internal object FrembedVipWebView {
                                             pageIndex++
                                             startPage()
                                         }
+                                        maybeFinishPlayback()
                                         // A missing/unselectable episode must not fall through to episode 1.
                                         if (!ended.get() && request.type == "tv" &&
                                             !episodeConfirmed.get() && now - pageSince > 28_000L) {

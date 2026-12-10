@@ -8,13 +8,7 @@ import org.jsoup.Jsoup
 data class FrembedPlayers(val free: Boolean? = null, val vip: Boolean? = null) {
     val available: Boolean get() = free == true || vip == true
 
-    internal fun describeNativeAvailability(description: String?): String? {
-        if (free != false || vip != true) return description
-        return listOfNotNull(
-            "La source VIP nécessite l’ouverture temporaire du lecteur intégré.",
-            description?.takeIf { it.isNotBlank() },
-        ).joinToString("\n\n")
-    }
+
 }
 
 internal object FrembedAvailability {

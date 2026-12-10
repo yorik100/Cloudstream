@@ -623,7 +623,7 @@ class FrembedProvider : MainAPI() {
                 posterUrl = commonPoster
                 backgroundPosterUrl = backdrop
                 year = releaseYear
-                plot = playback.players.describeNativeAvailability(plotText)
+                plot = plotText
                 this.tags = tags
                 duration = details.optInt("runtime", 0).takeIf { it > 0 }
                 score = scoreValue
@@ -711,7 +711,7 @@ class FrembedProvider : MainAPI() {
                             episode = episodeNumber
                             posterUrl = episodePoster
                             description = if (availableOnFrembed) {
-                                players.describeNativeAvailability(episodeOverview)
+                                episodeOverview
                             } else {
                                 listOfNotNull(
                                     airDate?.let { "Prévu le $it" },
