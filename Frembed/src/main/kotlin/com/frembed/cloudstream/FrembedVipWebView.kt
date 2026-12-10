@@ -249,7 +249,15 @@ internal object FrembedVipWebView {
                             // Progress is monotonic within a title page: VIP -> link -> play -> HLS.
                             // Once episode selection is confirmed, do not reselect it just because
                             // its button disappears when React switches into the player view.
+                            // vipPhase is the NEXT REQUIRED action, never an inferred later UI.
+                            // awaitingPhase is set only when that action was actually clicked.
+                            // The phase changes only when the following UI is observed.
                             var vipPhase = 0
+                            var awaitingPhase = -1
+                            var phaseAttemptCount = 0
+                            // Snapshot of the following control before a click. A button already
+                            // present before the click is not proof that this click succeeded.
+                            var pendingNextSignature = ""
                             var episodeLocked = request.type == "movie"
                             var previousLinkControlId = ""
                             var seenVipControl = false
@@ -367,219 +375,164 @@ internal object FrembedVipWebView {
                             val script = """
                                 (function(){
                                   const normalize = s => String(s || '').normalize('NFD')
-                                    .replace(/[\u0300-\u036f]/g, '').toLowerCase().trim()
-                                    .replace(/\s+/g,' ');
-                                  const label = e => normalize(e.innerText || e.textContent || e.value ||
-                                    e.getAttribute('aria-label') || '');
+                                    .replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/\s+/g,' ');
+                                  const label = e => normalize(e.innerText || e.textContent || e.value || e.getAttribute('aria-label') || '');
                                   const visible = e => {
-                                    const r=e.getBoundingClientRect();
-                                    const st=getComputedStyle(e);
+                                    const r=e.getBoundingClientRect(), st=getComputedStyle(e);
                                     return r.width>4 && r.height>4 && st.display!=='none' &&
-                                      st.visibility!=='hidden' && !e.disabled &&
-                                      e.getAttribute('aria-disabled')!=='true';
+                                      st.visibility!=='hidden' && !e.disabled && e.getAttribute('aria-disabled')!=='true';
                                   };
                                   const active = e => e.getAttribute('aria-current')==='true' ||
-                                    e.getAttribute('aria-selected')==='true' ||
-                                    e.getAttribute('aria-pressed')==='true' ||
-                                    e.getAttribute('data-state')==='active' ||
-                                    e.getAttribute('data-state')==='checked' ||
+                                    e.getAttribute('aria-selected')==='true' || e.getAttribute('aria-pressed')==='true' ||
+                                    e.getAttribute('data-state')==='active' || e.getAttribute('data-state')==='checked' ||
                                     e.getAttribute('data-selected')==='true' ||
                                     e.classList.contains('active') || e.classList.contains('selected');
-                                  const expectedEpisode = ${request.episode ?: 0};
-                                  const expectedSeason = ${request.season ?: 0};
-                                  const expectedTmdb = ${request.tmdbId};
-                                  const phase = Math.max(0, Number(window.__frembedVipPhase) || 0);
-                                  const episodeLocked = window.__frembedVipEpisodeLocked === true;
+                                  const expectedSeason = ${request.season ?: 0}, expectedEpisode = ${request.episode ?: 0}, expectedTmdb = ${request.tmdbId};
+                                  const phase = Math.max(0, Number(window.__frembedVipPhase) || 0), awaiting = Number(window.__frembedVipAwaiting), previouslyVerified = window.__frembedVipEpisodeLocked===true;
                                   const previousLinkId = String(window.__frembedVipPreviousLinkId || '');
-                                  const iframeStates = [...document.querySelectorAll('iframe[src]')].map(e=>{
-                                    try {
-                                      const u = new URL(e.getAttribute('src'), location.href);
-                                      if (!u.searchParams.has('sa') || !u.searchParams.has('ep')) return null;
-                                      return {sa:Number(u.searchParams.get('sa')),
-                                        ep:Number(u.searchParams.get('ep')),
-                                        tmdb:Number(u.searchParams.get('tmdb'))};
-                                    } catch(_) { return null; }
-                                  }).filter(Boolean);
-                                  // No stale, mismatched player iframe can be accepted as a match.
-                                  const iframeState = expectedEpisode<=0 ? 'movie' :
-                                    iframeStates.length && iframeStates.every(s=>
-                                      s.sa===expectedSeason && s.ep===expectedEpisode &&
-                                      s.tmdb===expectedTmdb) ? 'match' :
-                                    iframeStates.length ? 'mismatch' : 'none';
-                                  let playingEpisode = null;
-                                  const reply = x => JSON.stringify({...x,iframeState,playingEpisode});
-                                  // A newly rendered control is distinct even if its text and step
-                                  // match the previous one (both link buttons can share a label).
-                                  const buttonIds = window.__frembedVipIds ||
-                                    (window.__frembedVipIds = new WeakMap());
-                                  const controlId = e => {
-                                    if (!buttonIds.has(e)) {
-                                      window.__frembedVipNextId = (window.__frembedVipNextId || 0) + 1;
-                                      buttonIds.set(e, String(window.__frembedVipNextId));
-                                    }
-                                    return buttonIds.get(e);
-                                  };
-                                  const coords = (e,step,extra={}) => {
-                                    const key=controlId(e);
-                                    const r=e.getBoundingClientRect();
-                                    if(r.bottom<0 || r.top>window.innerHeight){
-                                      e.scrollIntoView({block:'center',behavior:'instant'});
-                                      return reply({found:true,step:-1,reason:'scroll',controlId:key,...extra});
-                                    }
-                                    return reply({found:true,step,controlId:key,...extra,
-                                      x:r.left+r.width/2,y:r.top+r.height/2,
-                                      vw:window.innerWidth,vh:window.innerHeight});
-                                  };
-                                  // Unlike coordinate-based Android touches, DOM click always
-                                  // targets the specific episode/season element we matched.
-                                  // React's click handler receives the event directly. No
-                                  // WebView-to-CSS pixel scaling, zoom or scroll race.
-                                  const clickPrecise = (e,kind,step,extra={}) => {
-                                    // Key retries by the requested season/episode, not by an element
-                                    // reference: React can recreate a button on every render.
-                                    const key=String(step)+':'+expectedSeason+':'+expectedEpisode;
-                                    const attempts=window.__frembedVipPreciseAttempts ||
-                                      (window.__frembedVipPreciseAttempts = Object.create(null));
-                                    const state=attempts[key] || (attempts[key]={last:0,count:0});
-                                    const now=Date.now();
-                                    if(state.count>=3) return reply({found:false,
-                                      reason:'dom_selection_attempts_exhausted',domStep:step,...extra});
-                                    if(state.last && now-state.last<250){
-                                      return reply({found:true,step:-5,domStep:step,
-                                        reason:'dom_click_pending',...extra});
-                                    }
-                                    state.last=now;
-                                    state.count++;
-                                    try {
-                                      if(step===4)window.__frembedVipSeasonTap=expectedSeason;
-                                      e.click();
-                                      return reply({found:true,step:-3,domStep:step,
-                                        reason:'dom_click_'+kind,controlId:controlId(e),...extra});
-                                    } catch(_) {
-                                      return reply({found:false,reason:'dom_click_failed',domStep:step,...extra});
-                                    }
-                                  };
                                   const allButtons = [...document.querySelectorAll(
                                     'button,[role="button"],[role="tab"],[role="option"],a,input[type="button"],input[type="submit"],[role="combobox"]')];
                                   const buttons = allButtons.filter(visible);
-                                  let seasonReady = expectedSeason<=0 || episodeLocked;
-                                  if (!episodeLocked && expectedSeason>0){
-                                    // Native HTML <select>: trigger its normal change handlers.
-                                    const selects = [...document.querySelectorAll('select')];
-                                    const seasonSelect = selects.find(e=>[...e.options].some(o=>
-                                      /^saison\s*0*${request.season ?: 0}(?:\b|$)/.test(normalize(o.textContent))));
-                                    if (seasonSelect){
-                                      const option = [...seasonSelect.options].find(o=>
-                                        /^saison\s*0*${request.season ?: 0}(?:\b|$)/.test(normalize(o.textContent)));
-                                      if (seasonSelect.value!==option.value){
-                                        seasonSelect.value=option.value;
-                                        seasonSelect.dispatchEvent(new Event('input',{bubbles:true}));
-                                        seasonSelect.dispatchEvent(new Event('change',{bubbles:true}));
-                                        return reply({found:true,step:-2,reason:'season_select',season:expectedSeason});
-                                      }
-                                      seasonReady=true;
-                                    } else {
-                                      // Support tabs, regular buttons and custom listbox controls.
-                                      const seasonNumber = s => {
-                                        const m=s.match(/^saison\s*0*(\d+)(?:\b|$)/);
-                                        return m ? Number(m[1]) : null;
-                                      };
-                                      const seasonControls = buttons.filter(e=>
-                                        label(e).length<65 && seasonNumber(label(e))!==null);
-                                      const target=seasonControls.find(e=>seasonNumber(label(e))===expectedSeason);
-                                      const selected=seasonControls.find(active);
-                                      const combo=buttons.find(e=>
-                                        (e.getAttribute('role')==='combobox' ||
-                                         e.getAttribute('aria-haspopup')==='listbox') &&
-                                         seasonNumber(label(e))!==null);
-                                      if (selected && seasonNumber(label(selected))===expectedSeason){
-                                        seasonReady=true;
-                                      } else if (combo && seasonNumber(label(combo))===expectedSeason){
-                                        seasonReady=true;
-                                      } else if (target){
-                                        if (!window.__frembedVipSeasonTap ||
-                                            window.__frembedVipSeasonTap!==expectedSeason){
-                                          return clickPrecise(target,'season',4,{season:expectedSeason});
+                                  const ids = window.__frembedVipIds || (window.__frembedVipIds = new WeakMap());
+                                  const controlId = e => {
+                                    if (!ids.has(e)) {
+                                      window.__frembedVipNextId = (window.__frembedVipNextId || 0)+1;
+                                      ids.set(e,String(window.__frembedVipNextId));
+                                    }
+                                    return ids.get(e);
+                                  };
+                                  const iframeStates = [...document.querySelectorAll('iframe[src]')].map(e=>{
+                                    try {
+                                      const u = new URL(e.getAttribute('src'),location.href);
+                                      if(!u.searchParams.has('sa') || !u.searchParams.has('ep'))return null;
+                                      return {season:Number(u.searchParams.get('sa')),episode:Number(u.searchParams.get('ep')),
+                                        tmdb:Number(u.searchParams.get('tmdb'))};
+                                    } catch(_) { return null; }
+                                  }).filter(Boolean);
+                                  const iframeState = expectedEpisode<=0 ? 'movie' :
+                                    iframeStates.length && iframeStates.every(s=>s.season===expectedSeason &&
+                                      s.episode===expectedEpisode && s.tmdb===expectedTmdb) ? 'match' :
+                                    iframeStates.length ? 'mismatch' : 'none';
+                                  // The actual player title (S01 · E03) is stronger evidence than a previously
+                                  // selected card. Never allow a stale "episodeLocked" flag to hide a mismatch.
+                                  const playerBadges = [...document.querySelectorAll('span,small,strong,p,div')]
+                                    .map(e=>({e,t:normalize(e.textContent)}))
+                                    // Avoid repeated layout calculations on large React containers.
+                                    .filter(x=>x.t.length<=32 && /^s\s*0*\d+\s*[·:|\/\-]\s*e\s*0*\d+$/i.test(x.t))
+                                    .filter(x=>visible(x.e))
+                                    .map(x=>x.t.match(/^s\s*0*(\d+)\s*[·:|\/\-]\s*e\s*0*(\d+)$/i))
+                                    .filter(Boolean).map(m=>({season:Number(m[1]),episode:Number(m[2])}));
+                                  const playerBadge=playerBadges.length ? playerBadges[playerBadges.length-1] : null;
+                                  const seasonNumber=t=>{const m=t.match(/^saison\s*0*(\d+)(?:\b|$)/);return m?Number(m[1]):null;};
+                                  const seasonControls=buttons.filter(e=>label(e).length<65 && seasonNumber(label(e))!==null);
+                                  const selectedSeason=seasonControls.find(active);
+                                  const selectedSeasonNum=selectedSeason ? seasonNumber(label(selectedSeason)) : null;
+                                  const episodeControls=buttons.map(e=>({e,t:label(e)}))
+                                    .map(x=>({...x,m:x.t.match(/^e\s*0*(\d+)(?=\s|$)/)})).filter(x=>x.m);
+                                  const selectedEpisodes=episodeControls.filter(x=>/\ben lecture\b/.test(x.t)||active(x.e));
+                                  const selectedEpisodeNum=selectedEpisodes.length ? Number(selectedEpisodes[0].m[1]) : null;
+                                  const targetEpisode = episodeControls.find(x=>Number(x.m[1])===expectedEpisode);
+                                  const mismatch = expectedEpisode>0 && (
+                                    (playerBadge && (playerBadge.season!==expectedSeason || playerBadge.episode!==expectedEpisode)) ||
+                                    (selectedEpisodeNum!==null && selectedEpisodeNum!==expectedEpisode) ||
+                                    (selectedSeasonNum!==null && selectedSeasonNum!==expectedSeason) ||
+                                    iframeState==='mismatch');
+                                  let selectionConfirmed=expectedEpisode<=0;
+                                  const details = {iframeState,playingEpisode: playerBadge?.episode??selectedEpisodeNum,
+                                    playingSeason:playerBadge?.season??selectedSeasonNum, mismatched:Boolean(mismatch)};
+                                  const reply=x=>JSON.stringify({...details,episodeReady:selectionConfirmed,...x});
+                                  const preciseClick=(e,step,reason)=>{
+                                    const key=String(step)+':'+expectedSeason+':'+expectedEpisode;
+                                    const attempts=window.__frembedVipClicks||(window.__frembedVipClicks=Object.create(null));
+                                    const state=attempts[key]||(attempts[key]={last:0,count:0});
+                                    const now=Date.now();
+                                    if(state.last && now-state.last < 250) return reply({found:false,step:-5,reason:'selection_pending',domStep:step});
+                                    state.last=now;state.count++;
+                                    try { e.click(); return reply({found:true,step:-3,reason,domStep:step,attempt:state.count}); }
+                                    catch(_){return reply({found:false,reason:'selection_click_failed',domStep:step});}
+                                  };
+                                  const coords=(e,step,extra={})=>{
+                                    const r=e.getBoundingClientRect();
+                                    if(r.bottom<0 || r.top>window.innerHeight) {
+                                      e.scrollIntoView({block:'center',behavior:'instant'});
+                                      return reply({found:false,reason:'scroll_to_control',step:-1});
+                                    }
+                                    return reply({found:true,step,controlId:controlId(e),
+                                      x:r.left+r.width/2,y:r.top+r.height/2,
+                                      vw:window.innerWidth,vh:window.innerHeight,...extra});
+                                  };
+                                  if(expectedEpisode>0) {
+                                    // During initial selection we require current evidence, not historical state.
+                                    // Once VIP has been entered, missing badges are acceptable; conflicting
+                                    // badges, tabs, cards or iframes always terminate the session.
+                                    if (phase>0 && mismatch)
+                                      return reply({found:false,reason:'selection_lost_after_vip',integrityFailure:true});
+                                    if(phase===0) {
+                                      const seasonSelect=[...document.querySelectorAll('select')].find(e=>
+                                        [...e.options].some(o=>seasonNumber(normalize(o.textContent))===expectedSeason));
+                                      let seasonReady=false;
+                                      if(seasonSelect) {
+                                        const opt=[...seasonSelect.options].find(o=>seasonNumber(normalize(o.textContent))===expectedSeason);
+                                        if(seasonSelect.value!==opt.value){
+                                          seasonSelect.value=opt.value;
+                                          seasonSelect.dispatchEvent(new Event('input',{bubbles:true}));
+                                          seasonSelect.dispatchEvent(new Event('change',{bubbles:true}));
+                                          return reply({found:false,reason:'select_season',step:-2});
                                         }
-                                        // A custom season control may not expose selected state.
-                                        // Continue provisionally, but the iframe sa/ep check below
-                                        // MUST succeed before the HLS can be returned.
                                         seasonReady=true;
-                                      } else if(combo){
-                                        return clickPrecise(combo,'season_menu',5,{season:expectedSeason});
-                                      } else if(expectedSeason===1){
-                                        // Only season 1 may be the implicit default.
-                                        // The player iframe will still be checked before transfer.
+                                      } else if (playerBadge && playerBadge.season===expectedSeason) {
                                         seasonReady=true;
-                                      } else {
-                                        return reply({found:false,reason:'season_controls_missing',
-                                          requestedSeason:expectedSeason});
+                                      } else if (selectedSeasonNum!==null) {
+                                        seasonReady=selectedSeasonNum===expectedSeason;
+                                      } else if (expectedSeason===1 && seasonControls.length===0) {
+                                        seasonReady=true; // No other season evidence; episode must still be verified.
                                       }
+                                      if(!seasonReady){
+                                        const target=seasonControls.find(e=>seasonNumber(label(e))===expectedSeason);
+                                        if(target) return preciseClick(target,4,'select_season');
+                                        const menu=buttons.find(e=>e.getAttribute('role')==='combobox' || e.getAttribute('aria-haspopup')==='listbox');
+                                        if(menu) return preciseClick(menu,5,'open_season_selector');
+                                        return reply({found:false,reason:'season_not_confirmed'});
+                                      }
+                                      if(!targetEpisode) return reply({found:false,reason:'episode_not_listed'});
+                                      const episodeReady = selectedEpisodes.length===1 && selectedEpisodeNum===expectedEpisode &&
+                                        (!playerBadge || (playerBadge.season===expectedSeason && playerBadge.episode===expectedEpisode));
+                                      if(!episodeReady) return preciseClick(targetEpisode.e,3,'select_episode');
+                                      // A selected E06 and the matching S01 E06 header are independently
+                                      // checked whenever both are available. No latch bypasses this condition.
+                                      selectionConfirmed=true;
+                                    } else if (!previouslyVerified) {
+                                      return reply({found:false,reason:'episode_not_confirmed_before_vip',integrityFailure:true});
+                                    } else {
+                                      selectionConfirmed=true;
                                     }
                                   }
-                                  const episodeButtons = buttons.map(e=>({e,t:label(e)}))
-                                    .map(x=>({...x,m:x.t.match(/^e\s*0*(\d+)(?=\s|$)/)}))
-                                    .filter(x=>x.m);
-                                  const currentlyPlaying=episodeButtons.find(x=>
-                                    /\ben lecture\b/.test(x.t) || active(x.e));
-                                  if(currentlyPlaying)playingEpisode=Number(currentlyPlaying.m[1]);
-                                  let episodeReady = expectedEpisode<=0 || episodeLocked;
-                                  if (!episodeLocked && expectedEpisode>0){
-                                    const target=episodeButtons.find(x=>Number(x.m[1])===expectedEpisode);
-                                    if (!target)return reply({found:false,reason:'episode_missing',
-                                      requested:expectedEpisode,season:expectedSeason,
-                                      listed:episodeButtons.slice(0,40).map(x=>Number(x.m[1]))});
-                                    episodeReady = seasonReady && (/\ben lecture\b/.test(target.t) || active(target.e));
-                                    if(!episodeReady){
-                                      if(!seasonReady)return reply({found:false,reason:'season_not_ready',
-                                        requestedSeason:expectedSeason});
-                                      return clickPrecise(target.e,'episode',3,{
-                                        requested:expectedEpisode,season:expectedSeason,episodeReady:false});
-                                    }
-                                  }
-                                  // VIP stages cannot be replayed after reaching a later stage.
-                                  // Avoid revisiting the persistent "Lecteur VIP" tab or the first
-                                  // "Clique pour le lien" while a subsequent step is loading.
-                                  if (phase>=3) return reply({found:false,reason:'awaiting_hls',
-                                    episodeReady,seasonReady});
-                                  // A known different episode may remain visible briefly while
-                                  // React commits the selection. Never start that wrong player.
-                                  if (episodeLocked && expectedEpisode>0 && playingEpisode!==null &&
-                                      playingEpisode!==expectedEpisode) {
-                                    return reply({found:false,reason:'wrong_selected_episode',
-                                      playingEpisode,episodeReady,seasonReady});
-                                  }
-                                  const candidates = buttons.map(e=>({e,t:label(e)}));
-                                  let found=null;
-                                  let stage=-1;
-                                  if (phase<=2){
-                                    found=candidates.find(x=>/^(lancer la video|regarder la video)$/.test(x.t));
-                                    if(found)stage=2;
-                                  }
-                                  if (!found && phase<=1){
-                                    found=candidates.find(x=>/^(voir une publicite|continuer pour le lien)$/.test(x.t));
-                                    if(found)stage=1;
-                                  }
-                                  if (!found && phase<=1){
-                                    // The first link button may need a retry while phase 1
-                                    // has not yet reached the final play button.
-                                    found=candidates.find(x=>x.t==='clique pour le lien');
-                                    if(found)stage=1;
-                                  }
-                                  if (!found && phase===2){
-                                    found=candidates.find(x=>x.t==='clique pour le lien' &&
-                                      controlId(x.e)!==previousLinkId);
-                                    if(found)stage=2;
-                                  }
-                                  if (!found && phase===0){
-                                    found=candidates.find(x=>/^(lecteur vip|vip)$/.test(x.t));
-                                    if(found)stage=0;
-                                  }
-                                  if(!found)return reply({found:false,reason:'awaiting_next_vip_stage',
-                                    phase,episodeReady,seasonReady});
-                                  return coords(found.e,stage,{episodeReady,seasonReady,
-                                    requested:expectedEpisode,requestedSeason:expectedSeason});
-                                })();
+                                  const candidates=buttons.map(e=>({e,t:label(e)}));
+                                  const findVip=()=>candidates.find(x=>/^(lecteur vip|vip)$/.test(x.t));
+                                  const findInter=()=>candidates.find(x=>x.t==='clique pour le lien' && controlId(x.e)!==previousLinkId) ||
+                                    candidates.find(x=>/^(voir une publicite|continuer pour le lien)$/.test(x.t)) ||
+                                    candidates.find(x=>x.t==='clique pour le lien');
+                                  // Two different "Clique pour le lien" controls are a DOM
+                                  // transition, not proof merely because we already clicked.
+                                  const findFinal=()=>candidates.find(x=>/^(lancer la video|regarder la video)$/.test(x.t)) ||
+                                    (phase===2 || (phase===1 && awaiting===1) ?
+                                      candidates.find(x=>x.t==='clique pour le lien' &&
+                                        controlId(x.e)!==previousLinkId) : null);
+                                  // The next phase must be OBSERVED in the DOM before Kotlin can advance.
+                                  // Detecting a later button never authorizes skipping the current stage.
+                                  const nextControl = phase===0 ? findInter() : phase===1 ? findFinal() : null;
+                                  const nextVisible = Boolean(nextControl);
+                                  const nextSignature = nextControl ? controlId(nextControl.e)+':'+nextControl.t : '';
+                                  const previousNextSignature = String(window.__frembedVipNextBeforeClick || '');
+                                  if(awaiting===phase && nextVisible && nextSignature!==previousNextSignature)
+                                    return reply({found:false,reason:'phase_confirmed',nextConfirmed:true,
+                                      nextSignature});
+                                  if(phase>=3) return reply({found:false,reason:'awaiting_hls'});
+                                  const element=phase===0 ? findVip() : phase===1 ? findInter() : findFinal();
+                                  if(!element) return reply({found:false,reason:'awaiting_phase_control',phase,nextVisible:false});
+                                  return coords(element.e,phase,{reason:'current_phase_only',nextVisible,
+                                    nextSignature});
+                                })()
                             """.trimIndent()
 
                             fun startPage() {
@@ -595,6 +548,9 @@ internal object FrembedVipWebView {
                                 lastIframeMismatch = ""
                                 claimed.set(false)
                                 vipPhase = 0
+                                awaitingPhase = -1
+                                phaseAttemptCount = 0
+                                pendingNextSignature = ""
                                 episodeLocked = request.type == "movie"
                                 previousLinkControlId = ""
                                 lastTapStep = -1
@@ -623,12 +579,13 @@ internal object FrembedVipWebView {
 
                             fun maybeFinishPlayback() {
                                 if (ended.get() || claimed.get() || !vipActivated.get() ||
-                                    !episodeConfirmed.get() || !iframeConfirmed.get()) return
+                                    !episodeConfirmed.get() || !iframeConfirmed.get() || vipPhase != 2 || awaitingPhase != 2) return
                                 val selected = masterManifest.get() ?: firstManifest.get() ?: return
                                 val elapsed = SystemClock.uptimeMillis() - firstManifestAt.get()
                                 if (segmentObserved.get() || elapsed >= MANIFEST_CONFIRM_MS) {
                                     if (claimed.compareAndSet(false, true)) {
                                         Log.i(TAG, "HLS VIP confirmé pour saison=${request.season} episode=${request.episode}")
+                                        vipPhase = 3
                                         finish(selected)
                                     }
                                 }
@@ -646,7 +603,9 @@ internal object FrembedVipWebView {
                                     // Pass the current progression in the SAME JS evaluation as
                                     // the scan, so no asynchronous injected-state race is possible.
                                     val statefulScript = "window.__frembedVipPhase = $vipPhase; " +
+                                        "window.__frembedVipAwaiting = $awaitingPhase; " +
                                         "window.__frembedVipEpisodeLocked = $episodeLocked; " +
+                                        "window.__frembedVipNextBeforeClick = ${JSONObject.quote(pendingNextSignature)}; " +
                                         "window.__frembedVipPreviousLinkId = '$previousLinkControlId';\n" + script
                                     view.evaluateJavascript(statefulScript) { result ->
                                         if (ended.get()) return@evaluateJavascript
@@ -656,6 +615,11 @@ internal object FrembedVipWebView {
                                         val json = runCatching {
                                             JSONObject(JSONTokener(result).nextValue() as String)
                                         }.getOrNull()
+                                        if (json == null) {
+                                            Log.w(TAG, "Réponse de la vérification DOM illisible: aucune progression")
+                                            if (!ended.get()) handler.postDelayed(this, POLL_MS)
+                                            return@evaluateJavascript
+                                        }
                                         if (request.type == "tv") {
                                             when (json?.optString("iframeState")) {
                                                 "match" -> iframeConfirmed.set(true)
@@ -676,89 +640,120 @@ internal object FrembedVipWebView {
                                                 }
                                             }
                                         }
-                                        if (json?.optBoolean("found") == true) {
-                                            val step = json.optInt("step", -1)
-                                            // In v41 episodeReady was true on every VIP button,
-                                            // even when the episode/season was not actually selected.
-                                            if (request.type == "tv" && json.optBoolean("episodeReady") &&
-                                                json.optBoolean("seasonReady")) {
-                                                if (!episodeLocked) {
-                                                    episodeLocked = true
-                                                    episodeConfirmed.set(true)
-                                                    Log.i(TAG, "Sélection verrouillée : ${request.season}x${request.episode}")
-                                                }
-                                            }
-                                            if (!episodeLocked &&
-                                                (step == -3 || step == -2 || step == 3 || step == 4 || step == 5)) {
-                                                // Any episode/season change invalidates the previously
-                                                // observed HLS, even when React has not rerendered yet.
-                                                if (request.type == "tv") vipActivated.set(false)
+                                        if (json?.optBoolean("integrityFailure") == true) {
+                                            Log.w(TAG, "Sélection perdue après le début du VIP: demandé " +
+                                                "S${request.season} E${request.episode}, observé " +
+                                                "S${json.optInt("playingSeason", -1)} " +
+                                                "E${json.optInt("playingEpisode", -1)}")
+                                            finish(null)
+                                            return@evaluateJavascript
+                                        }
+                                        // Never latch episodeReady from a prior scan. The DOM is
+                                        // explicitly verified BEFORE allowing any VIP stage.
+                                        if (vipPhase == 0 && request.type == "tv") {
+                                            val ready = json?.optBoolean("episodeReady") == true &&
+                                                json.optBoolean("mismatched") == false
+                                            if (ready && !episodeLocked) {
+                                                episodeLocked = true
+                                                episodeConfirmed.set(true)
+                                                Log.i(TAG, "Sélection HTML confirmée : " +
+                                                    "S${request.season} E${request.episode}")
+                                            } else if (!ready) {
+                                                episodeLocked = false
                                                 episodeConfirmed.set(false)
-                                                iframeConfirmed.set(false)
+                                                vipActivated.set(false)
                                                 firstManifest.set(null)
                                                 masterManifest.set(null)
                                                 firstManifestAt.set(0L)
                                                 segmentObserved.set(false)
                                             }
-                                            if (step == -3) {
-                                                seenVipControl = true
-                                                val target = json.optInt("domStep", -1)
-                                                val actual = json.optInt("playingEpisode", -1)
-                                                info.text = "Frembed VIP · ${describeStep(target)}" +
-                                                    if (actual > 0) " (actuel E$actual)" else ""
-                                                Log.i(TAG, "Clic DOM précis étape=$target " +
-                                                    "saison=${request.season} épisode=${request.episode} sélectionActuelle=$actual")
+                                        }
+                                        if (json?.optBoolean("found") == true) seenVipControl = true
+                                        if (json?.optBoolean("found") == true &&
+                                            json.optInt("step", -1) == -3) {
+                                            val target = json.optInt("domStep", -1)
+                                            info.text = "Frembed VIP · ${describeStep(target)}"
+                                            Log.i(TAG, "Sélection DOM demandée : étape $target " +
+                                                "S${request.season} E${request.episode}, " +
+                                                "actuel E${json.optInt("playingEpisode", -1)}")
+                                        }
+                                        val nextConfirmed = json?.optBoolean("nextConfirmed") == true
+                                        if (nextConfirmed && awaitingPhase == vipPhase && vipPhase in 0..1 &&
+                                            episodeLocked && episodeConfirmed.get()) {
+                                            val done = vipPhase
+                                            if (done == 1) {
+                                                // No media captured before the final button may
+                                                // count as the result of the confirmed final stage.
+                                                firstManifest.set(null)
+                                                masterManifest.set(null)
+                                                firstManifestAt.set(0L)
+                                                segmentObserved.set(false)
                                             }
-                                            if (step >= 0) seenVipControl = true
-                                            // Coordinates are exclusively used for the last VIP access
-                                            // buttons. Episode and season controls are clicked in DOM.
-                                            if (step in 0..2 && episodeLocked && step >= vipPhase) {
-                                                // Ignore obsolete buttons, even if React still displays them.
-                                                // Phase progression only moves forward on this page.
-                                                if (step > vipPhase) {
-                                                    Log.i(TAG, "Progression VIP : étape $vipPhase -> $step")
-                                                    vipPhase = step
-                                                    lastTapStep = -1
-                                                    stepAttempts = 0
-                                                }
-                                                val controlId = json.optString("controlId", "")
-                                                val sameControl = step == lastTapStep &&
-                                                    controlId == lastTapControlId
-                                                if (!sameControl) stepAttempts = 0
-                                                val delay = if (!sameControl) NEW_CONTROL_DELAY_MS
-                                                    else RETRY_VIP_MS
-                                                if (stepAttempts < 2 && now - lastTapAt >= delay) {
-                                                    val vw = json.optDouble("vw", 0.0)
-                                                    val vh = json.optDouble("vh", 0.0)
-                                                    if (vw > 0 && vh > 0 && view.width > 0 && view.height > 0) {
-                                                        val x = (json.getDouble("x") * view.width / vw).toFloat()
-                                                        val y = (json.getDouble("y") * view.height / vh).toFloat()
-                                                        if (x >= 0 && y >= 0 && x < view.width && y < view.height) {
-                                                            lastTapAt = now
-                                                            lastTapStep = step
-                                                            lastTapControlId = controlId
-                                                            // If the web page is already at a later VIP step,
-                                                            // any accepted step activates passive HLS capture.
-                                                            vipActivated.set(true)
-                                                            if (step == 1) previousLinkControlId = controlId
-                                                            stepAttempts++
-                                                            info.text = "Frembed VIP · ${describeStep(step)}"
-                                                            Log.i(TAG, "Clic natif VIP étape=$step essai=$stepAttempts")
-                                                            dispatchTap(x, y)
+                                            vipPhase += 1
+                                            awaitingPhase = -1
+                                            phaseAttemptCount = 0
+                                            pendingNextSignature = ""
+                                            lastTapControlId = ""
+                                            lastTapStep = -1
+                                            Log.i(TAG, "VIP étape $done confirmée par le DOM -> étape $vipPhase")
+                                        } else if (json?.optBoolean("found") == true && episodeLocked &&
+                                            episodeConfirmed.get() && json.optInt("step", -1) == vipPhase &&
+                                            vipPhase in 0..2) {
+                                            val step = vipPhase
+                                            val controlId = json.optString("controlId", "")
+                                            val delay = if (phaseAttemptCount == 0) NEW_CONTROL_DELAY_MS else
+                                                if (step == 2) 1_500L else RETRY_VIP_MS
+                                            val maxAttempts = if (step == 2) 3 else 15
+                                            if (phaseAttemptCount >= maxAttempts && now - lastTapAt > 2_500L) {
+                                                Log.w(TAG, "VIP étape $step non confirmée après $phaseAttemptCount essais")
+                                                info.text = "Frembed VIP · étape $step non confirmée"
+                                                finish(null)
+                                                return@evaluateJavascript
+                                            }
+                                            if (phaseAttemptCount < maxAttempts && now - lastTapAt >= delay) {
+                                                val vw = json.optDouble("vw", 0.0)
+                                                val vh = json.optDouble("vh", 0.0)
+                                                if (vw > 0 && vh > 0 && view.width > 0 && view.height > 0) {
+                                                    val x = (json.getDouble("x") * view.width / vw).toFloat()
+                                                    val y = (json.getDouble("y") * view.height / vh).toFloat()
+                                                    if (x >= 0 && y >= 0 && x < view.width && y < view.height) {
+                                                        lastTapAt = now
+                                                        lastTapStep = step
+                                                        lastTapControlId = controlId
+                                                        if (awaitingPhase != step) {
+                                                            pendingNextSignature = json.optString("nextSignature", "")
+                                                            if (step == 2) {
+                                                                // Never reuse a manifest preloaded before the
+                                                                // final "Lancer la vidéo" click.
+                                                                firstManifest.set(null)
+                                                                masterManifest.set(null)
+                                                                firstManifestAt.set(0L)
+                                                                segmentObserved.set(false)
+                                                            }
                                                         }
+                                                        awaitingPhase = step
+                                                        phaseAttemptCount++
+                                                        // Capture begins after a verified selection and
+                                                        // a real VIP click, but playback requires all stages.
+                                                        vipActivated.set(true)
+                                                        if (step == 1) previousLinkControlId = controlId
+                                                        info.text = "Frembed VIP · ${describeStep(step)}"
+                                                        Log.i(TAG, "VIP clic étape=$step tentative=$phaseAttemptCount " +
+                                                            "en attente de confirmation")
+                                                        dispatchTap(x, y)
                                                     }
                                                 }
                                             }
-                                        } else if (!seenVipControl && now - pageSince > 9_000L && pageIndex + 1 < pages.size) {
+                                        } else if (json?.optString("reason") == "season_not_confirmed" ||
+                                            json?.optString("reason") == "episode_not_listed") {
+                                            info.text = "Frembed VIP · sélection de l’épisode ${request.episode}"
+                                        }
+                                        if (!seenVipControl && !episodeLocked && now - pageSince > 9_000L && pageIndex + 1 < pages.size) {
                                             pageIndex++
                                             startPage()
                                         }
-                                        // Once playback starts, all button clicks are permanently
-                                        // disabled for this attempt; only HLS confirmation remains.
-                                        if (firstManifest.get() != null && vipPhase < 3) {
-                                            Log.i(TAG, "Progression VIP : attente du HLS")
-                                            vipPhase = 3
-                                        }
+                                        // Neither seeing a manifest nor a later button can advance
+                                        // the stage. Only its explicit acknowledgement may do so.
                                         maybeFinishPlayback()
                                         // A missing/unselectable episode must not fall through to episode 1.
                                         if (!ended.get() && request.type == "tv" &&
