@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -51,6 +52,8 @@ import kotlin.coroutines.resume
 internal object FrembedVipWebView {
     private const val TAG = "FrembedVIP"
     private const val TIMEOUT_MS = 110_000L
+    private const val MAX_ATTEMPTS = 5
+    private const val FIRST_RETRY_DELAY_MS = 500L
     // Short UI polling while the temporary WebView is active. The website still
     // controls when each button becomes available; no server waits are skipped.
     // Check at 50 ms intervals so short click/retry delays can actually apply.
@@ -61,6 +64,40 @@ internal object FrembedVipWebView {
     private const val RETRY_EPISODE_MS = 250L
     private const val RETRY_VIP_MS = 250L
     private const val MANIFEST_CONFIRM_MS = 2_000L
+    private const val SCAN_TIMEOUT_MS = 6_000L
+
+    private enum class Stage(val waitMs: Long) {
+        OPENING(20_000), EPISODE_LIST(20_000), EPISODE_SELECTED(20_000),
+        VIP(30_000), LINK(30_000), PLAY(35_000), PLAYER(35_000), PLAYING(20_000)
+    }
+
+    /** Main-thread timing state for one page, using SystemClock.uptimeMillis(). */
+    private class VipDeadline(now: Long) {
+        private var stage = Stage.OPENING
+        private var stageDeadline = now + stage.waitMs
+        private var scanDeadline = Long.MAX_VALUE
+
+        fun advance(next: Stage, now: Long) {
+            if (next > stage) {
+                stage = next
+                stageDeadline = now + next.waitMs
+            }
+        }
+
+        fun beginScan(now: Long): Boolean {
+            if (scanDeadline != Long.MAX_VALUE) return false
+            scanDeadline = now + SCAN_TIMEOUT_MS
+            return true
+        }
+
+        fun endScan() {
+            scanDeadline = Long.MAX_VALUE
+        }
+
+        fun remainingMs(now: Long): Long = minOf(stageDeadline, scanDeadline) - now
+
+        fun waitingFor(now: Long): String = if (now >= scanDeadline) "réponse JavaScript" else stage.name
+    }
 
     // Fallback for WebView implementations without the native per-WebView mute API.
     // Installed before loading when DOCUMENT_START_SCRIPT is supported, including
@@ -179,6 +216,138 @@ internal object FrembedVipWebView {
         return null
     }
 
+    /** Runs in the site's own player document. Only reports media after its video starts playing. */
+    private fun vipPlayerProbe(origin: String, request: FrembedPlaybackRequest): String = """
+        (function inspectPlayer(w) {
+          try {
+            const page = new URL(w.location.href);
+            const params = page.searchParams;
+            if (page.origin !== ${JSONObject.quote(origin)} || page.pathname !== '/streaming/player' ||
+                params.get('tmdb') !== '${request.tmdbId}')
+              return null;
+            const movie = ${request.type == "movie"};
+            if (movie ? params.get('type') !== 'movie' :
+                params.get('sa') !== '${request.season}' || params.get('ep') !== '${request.episode}')
+              return null;
+            if (w.__frembedReadPlayback) return w.__frembedReadPlayback();
+
+            const httpUrl = raw => {
+              if (!raw) return null;
+              try {
+                const u = new URL(raw, w.document.baseURI);
+                if (!/^https?:$/.test(u.protocol) || u.username || u.password ||
+                    /test[-_]video/i.test(u.href)) return null;
+                u.hash = '';
+                return u.href;
+              } catch (_) { return null; }
+            };
+            let playlist = null, master = null;
+            const remember = (url, mime, body, fromGet = true) => {
+              if (!url) return;
+              let prefix = '';
+              if (typeof body === 'string') prefix = body.slice(0, 16384);
+              else if (body instanceof w.ArrayBuffer && body.byteLength) {
+                const bytes = new w.Uint8Array(body, 0, Math.min(body.byteLength, 16384));
+                // Text playlist signatures begin with #, <, a BOM or whitespace.
+                if ([35, 60, 239, 32, 9, 10, 13].includes(bytes[0]))
+                  prefix = new w.TextDecoder().decode(bytes);
+              }
+              prefix = prefix.trimStart();
+              const path = new URL(url).pathname.toLowerCase();
+              const contentType = (mime || '').split(';')[0].trim().toLowerCase();
+              const hls = /^#EXTM3U(?:\r?\n|$)/.test(prefix);
+              const dash = /^(?:<\?xml[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*<MPD(?:\s|>)/.test(prefix);
+              let type;
+              if (hls) type = 'hls';
+              else if (dash) type = 'dash';
+              else if (prefix || /^(text\/html|application\/json)$/.test(contentType)) return;
+              else if (/^(audio|application)\/(?:vnd\.apple\.|x-)?mpegurl$/.test(contentType)) type = 'hls';
+              else if (contentType === 'application/dash+xml') type = 'dash';
+              else if (path.endsWith('.m3u8')) type = 'hls';
+              else if (path.endsWith('.mpd')) type = 'dash';
+              else return;
+              const media = {url, type, fromGet};
+              const better = old => !old || (!old.fromGet && fromGet) || (old.url === url && (hls || dash));
+              if (better(playlist)) playlist = media;
+              if (better(master) && (dash || /^#EXT-X-STREAM-INF:/m.test(prefix) || path.endsWith('/master.m3u8')))
+                master = media;
+            };
+
+            let lastTimingScan = -Infinity;
+            w.__frembedReadPlayback = readPlayback;
+            // Inspect only successful GETs and bytes the player already reads. Keep
+            // the original URL (including its query), body and promise on the player path.
+            const xhr = w.XMLHttpRequest.prototype;
+            const open = xhr.open;
+            const xhrUrls = new WeakMap();
+            function xhrLoaded() {
+              const url = xhrUrls.get(this);
+              if (!url || this.status < 200 || this.status >= 300) return;
+              if (['', 'text', 'arraybuffer'].includes(this.responseType))
+                remember(url, this.getResponseHeader('Content-Type'), this.response);
+            }
+            xhr.open = function(method, raw) {
+              const result = open.apply(this, arguments);
+              if (!xhrUrls.has(this)) this.addEventListener('load', xhrLoaded);
+              xhrUrls.set(this, String(method).toUpperCase() === 'GET' ? httpUrl(raw) : null);
+              return result;
+            };
+            if (w.fetch && w.Response) {
+              const fetch = w.fetch;
+              const fetchUrls = new WeakMap();
+              w.fetch = function(input, init) {
+                const promise = fetch.apply(this, arguments);
+                if (String(init?.method || input?.method || 'GET').toUpperCase() === 'GET') {
+                  const url = httpUrl(input?.url || input);
+                  promise.then(response => {
+                    if (url && response.ok) {
+                      fetchUrls.set(response, url);
+                      remember(url, response.headers.get('Content-Type'), null);
+                    }
+                  }).catch(() => {});
+                }
+                return promise;
+              };
+              for (const method of ['text', 'arrayBuffer']) {
+                const read = w.Response.prototype[method];
+                w.Response.prototype[method] = function() {
+                  const promise = read.apply(this, arguments);
+                  const url = fetchUrls.get(this);
+                  if (url) promise.then(body => remember(url, '', body)).catch(() => {});
+                  return promise;
+                };
+              }
+            }
+
+            function readPlayback() {
+              const video = Array.from(w.document.querySelectorAll('video')).find(v =>
+                !v.paused && !v.ended && v.readyState >= 2 && v.currentTime > 0);
+              if (!video) return {playing:false};
+              // A late installation can recover a completed manifest from the browser's
+              // resource timings. Fragments such as init.mp4 are never blob playback URLs.
+              const now = Date.now();
+              if (!master && now - lastTimingScan >= 500 && w.performance?.getEntriesByType) {
+                lastTimingScan = now;
+                for (const entry of w.performance.getEntriesByType('resource')) {
+                  if (!(entry.responseStatus >= 400) && ['fetch', 'xmlhttprequest', 'video'].includes(entry.initiatorType))
+                    remember(httpUrl(entry.name), entry.contentType, null, false);
+                }
+              }
+              const direct = httpUrl(video.currentSrc);
+              const manifest = master || playlist;
+              if (direct) {
+                if (direct === manifest?.url) return {playing:true, ...manifest};
+                const path = new URL(direct).pathname.toLowerCase();
+                return {playing:true, url:direct, fromGet:true, type:path.endsWith('.m3u8') ? 'hls' :
+                  path.endsWith('.mpd') ? 'dash' : 'video'};
+              }
+              return {playing:true, ...(video.currentSrc.startsWith('blob:') ? manifest : null)};
+            }
+            return readPlayback();
+          } catch (_) { return null; } // Includes unrelated cross-origin frames.
+        })
+    """.trimIndent()
+
     private fun isMediaUrl(uri: Uri): Boolean {
         val url = uri.toString()
         return (uri.scheme == "https" || uri.scheme == "http") && !uri.host.isNullOrBlank() &&
@@ -217,11 +386,15 @@ internal object FrembedVipWebView {
         ).distinct()
     }
 
+    private data class AttemptResult(val media: Media?, val retryPage: String?)
+
     suspend fun resolve(mainUrl: String, request: FrembedPlaybackRequest): Media? =
-        sessionMutex.withLock {
-            withTimeoutOrNull(TIMEOUT_MS) {
+        withTimeoutOrNull(TIMEOUT_MS) {
+            sessionMutex.withLock {
                 withContext(Dispatchers.Main) {
-                    suspendCancellableCoroutine { continuation ->
+                    val pages = playbackPages(mainUrl, request)
+                    val firstPage = pages.firstOrNull() ?: return@withContext null
+                    suspend fun attempt(pageUrl: String, alternate: String?): AttemptResult = suspendCancellableCoroutine { continuation ->
                         val handler = Handler(Looper.getMainLooper())
                         val ended = AtomicBoolean(false)
                         var browser: WebView? = null
@@ -231,23 +404,20 @@ internal object FrembedVipWebView {
                         // CloudStream content so the site still has a nonzero viewport.
                         fun disposeBrowser() {
                             poll?.let(handler::removeCallbacks)
-                            val oldView = browser
+                            val oldView = browser ?: return
                             browser = null
+                            runCatching { oldView.stopLoading() }.onFailure { Log.w(TAG, "Arrêt du chargement VIP", it) }
                             runCatching {
-                                if (oldView != null) {
-                                    oldView.stopLoading()
-                                    (oldView.parent as? ViewGroup)?.removeView(oldView)
-                                    oldView.removeAllViews()
-                                    oldView.destroy()
-                                }
-                            }.onFailure { Log.w(TAG, "Nettoyage WebView VIP", it) }
+                                (oldView.parent as? ViewGroup)?.removeView(oldView)
+                            }.onFailure { Log.w(TAG, "Détachement de la WebView VIP", it) }
+                            runCatching { oldView.destroy() }.onFailure { Log.w(TAG, "Destruction de la WebView VIP", it) }
                         }
 
-                        fun finish(media: Media?) {
+                        fun finish(media: Media?, retryPage: String? = null) {
                             if (!ended.compareAndSet(false, true)) return
                             handler.post {
                                 disposeBrowser()
-                                if (continuation.isActive) continuation.resume(media)
+                                if (continuation.isActive) continuation.resume(AttemptResult(media, retryPage))
                             }
                         }
 
@@ -263,12 +433,6 @@ internal object FrembedVipWebView {
                             val activity = activity()?.takeUnless { it.isFinishing }
                             if (activity == null) {
                                 Log.w(TAG, "Activity indisponible pour le navigateur VIP")
-                                finish(null)
-                                return@suspendCancellableCoroutine
-                            }
-
-                            val pages = playbackPages(mainUrl, request)
-                            if (pages.isEmpty()) {
                                 finish(null)
                                 return@suspendCancellableCoroutine
                             }
@@ -343,12 +507,9 @@ internal object FrembedVipWebView {
                                 setAcceptThirdPartyCookies(view, true)
                             }
                             val userAgent = view.settings.userAgentString.orEmpty()
-                            var pageIndex = 0
-                            var pageSince = SystemClock.uptimeMillis()
+                            val pageSince = SystemClock.uptimeMillis()
+                            val deadline = VipDeadline(pageSince)
                             var lastTapAt = 0L
-                            var lastTapStep = -1
-                            var lastTapControlId = ""
-                            var stepAttempts = 0
                             // Progress is monotonic within a title page: VIP -> link -> play -> HLS.
                             // Once episode selection is confirmed, do not reselect it just because
                             // its button disappears when React switches into the player view.
@@ -365,8 +526,6 @@ internal object FrembedVipWebView {
                             var previousLinkControlId = ""
                             var seenVipControl = false
                             var episodeExpansionActive = false
-                            var pollInFlight = false
-                            var pollStartedAt = 0L
                             val vipActivated = AtomicBoolean(false)
                             // Accept media from the second confirmed VIP step onward.
                             // Some titles begin playback before a final play button appears.
@@ -382,6 +541,12 @@ internal object FrembedVipWebView {
                             val segmentObserved = AtomicBoolean(false)
                             var lastIframeMismatch = ""
                             var loggedPlaying = false
+                            var loggedUnreadableDom = false
+                            fun stalled(reason: String) {
+                                val retryPage = alternate?.let { if (vipActivated.get()) pageUrl else it }
+                                Log.w(TAG, "VIP bloqué ($reason), tmdb=${request.tmdbId}, relance=${retryPage != null}")
+                                finish(null, retryPage)
+                            }
                             // shouldInterceptRequest runs off the UI thread. Keep only the
                             // header values needed for a URL identified by the playing frame.
                             val observedGets = Collections.synchronizedMap(
@@ -466,6 +631,7 @@ internal object FrembedVipWebView {
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
+                                    if (ended.get()) return
                                     // On legacy WebView without native mute, reinforce the
                                     // HTML media fallback after each navigation as well.
                                     if (!nativeAudioMuted) {
@@ -685,9 +851,8 @@ internal object FrembedVipWebView {
                                           return reply({found:false,reason:'episode_list_state_unknown',
                                             requested:expectedEpisode,attempts:state.attempts});
                                         }
-                                        // Wait 500 ms after each attempt so React can render. No
-                                        // arbitrary cap: keep retrying while confirmed closed,
-                                        // until the surrounding WebView's global timeout/cancel.
+                                        // Wait for React to render. The native stage deadline
+                                        // bounds repeated requests to open an unchanged list.
                                         if(state.last && now-state.last<500){
                                           return reply({found:false,reason:'episode_list_expanding',
                                             requested:expectedEpisode,attempts:state.attempts});
@@ -722,54 +887,22 @@ internal object FrembedVipWebView {
                                     (phase===2 || (phase===1 && awaiting===1) ?
                                       candidates.find(x=>x.t==='clique pour le lien' &&
                                         controlId(x.e)!==previousLinkId) : null);
-                                  // The next phase must be OBSERVED in the DOM before Kotlin can advance.
-                                  // Detecting a later button never authorizes skipping the current stage.
+                                  // After a tap, accept a newly visible next control or the
+                                  // disappearance of the current control while the next remains.
                                   const nextControl = phase===0 ? findInter() : phase===1 ? findFinal() : null;
                                   const nextVisible = Boolean(nextControl);
                                   const nextSignature = nextControl ? controlId(nextControl.e)+':'+nextControl.t : '';
                                   const previousNextSignature = String(window.__frembedVipNextBeforeClick || '');
-                                  if(awaiting===phase && nextVisible && nextSignature!==previousNextSignature)
+                                  const element=phase===0 ? findVip() : phase===1 ? findInter() : findFinal();
+                                  if(awaiting===phase && nextVisible && (nextSignature!==previousNextSignature || !element))
                                     return reply({found:false,reason:'phase_confirmed',nextConfirmed:true,
                                       nextSignature});
                                   if(phase>=3) return reply({found:false,reason:'awaiting_hls'});
-                                  const element=phase===0 ? findVip() : phase===1 ? findInter() : findFinal();
                                   if(!element) return reply({found:false,reason:'awaiting_phase_control',phase,nextVisible:false});
                                   return coords(element.e,phase,{reason:'current_phase_only',nextVisible,
                                     nextSignature});
                                 })()
                             """.trimIndent()
-
-                            fun startPage() {
-                                if (pageIndex >= pages.size || ended.get()) return
-                                seenVipControl = false
-                                episodeExpansionActive = false
-                                vipActivated.set(false)
-                                linkStepClicked.set(false)
-                                episodeConfirmed.set(request.type == "movie")
-                                firstManifest.set(null)
-                                masterManifest.set(null)
-                                iframeConfirmed.set(request.type == "movie")
-                                firstManifestAt.set(0L)
-                                segmentObserved.set(false)
-                                observedGets.clear()
-                                lastIframeMismatch = ""
-                                loggedPlaying = false
-                                vipPhase = 0
-                                awaitingPhase = -1
-                                phaseAttemptCount = 0
-                                pendingNextSignature = ""
-                                episodeLocked = request.type == "movie"
-                                previousLinkControlId = ""
-                                lastTapStep = -1
-                                lastTapControlId = ""
-                                stepAttempts = 0
-                                pageSince = SystemClock.uptimeMillis()
-                                lastTapAt = 0L
-                                pollInFlight = false
-                                pollStartedAt = 0L
-                                info.text = "Frembed VIP · recherche du lecteur (${pageIndex + 1}/${pages.size})"
-                                view.loadUrl(pages[pageIndex])
-                            }
 
                             fun dispatchTap(x: Float, y: Float) {
                                 val now = SystemClock.uptimeMillis()
@@ -821,15 +954,28 @@ internal object FrembedVipWebView {
                                 return true
                             }
 
+                            fun evaluateScan(code: String, onResult: (String?) -> Unit) {
+                                try {
+                                    view.evaluateJavascript(code) { result -> onResult(result) }
+                                } catch (error: RuntimeException) {
+                                    Log.w(TAG, "Lecture DOM interrompue", error)
+                                    stalled("WebView indisponible")
+                                }
+                            }
+
                             val polling = object : Runnable {
                                 override fun run() {
                                     if (ended.get()) return
                                     val startedAt = SystemClock.uptimeMillis()
-                                    // Never overlap evaluateJavascript callbacks. A WebView DOM
-                                    // mutation may be in flight while an earlier scan is pending.
-                                    if (pollInFlight && startedAt - pollStartedAt < 1_500L) return
-                                    pollInFlight = true
-                                    pollStartedAt = startedAt
+                                    if (deadline.remainingMs(startedAt) <= 0L) {
+                                        stalled(deadline.waitingFor(startedAt))
+                                        return
+                                    }
+                                    val startScan = deadline.beginScan(startedAt)
+                                    // This callback stays armed even if the renderer never replies.
+                                    handler.removeCallbacks(this)
+                                    handler.postDelayed(this, deadline.remainingMs(startedAt))
+                                    if (!startScan) return
                                     // Pass the current progression in the SAME JS evaluation as
                                     // the scan, so no asynchronous injected-state race is possible.
                                     val statefulScript = "window.__frembedVipPhase = $vipPhase; " +
@@ -837,18 +983,21 @@ internal object FrembedVipWebView {
                                         "window.__frembedVipEpisodeLocked = $episodeLocked; " +
                                         "window.__frembedVipNextBeforeClick = ${JSONObject.quote(pendingNextSignature)}; " +
                                         "window.__frembedVipPreviousLinkId = '$previousLinkControlId';\n" + script
-                                    view.evaluateJavascript(statefulScript) { result ->
-                                        if (ended.get()) return@evaluateJavascript
-                                        if (pollStartedAt != startedAt) return@evaluateJavascript
-                                        pollInFlight = false
+                                    evaluateScan(statefulScript) { result ->
+                                        if (ended.get()) return@evaluateScan
+                                        deadline.endScan()
+                                        handler.removeCallbacks(this)
+                                        handler.postDelayed(this, POLL_MS)
                                         val now = SystemClock.uptimeMillis()
                                         val json = runCatching {
                                             JSONObject(JSONTokener(result).nextValue() as String)
                                         }.getOrNull()
                                         if (json == null) {
-                                            Log.w(TAG, "Réponse de la vérification DOM illisible: aucune progression")
-                                            if (!ended.get()) handler.postDelayed(this, POLL_MS)
-                                            return@evaluateJavascript
+                                            if (!loggedUnreadableDom) {
+                                                loggedUnreadableDom = true
+                                                Log.w(TAG, "Réponse DOM illisible, nouvelle lecture en attente")
+                                            }
+                                            return@evaluateScan
                                         }
                                         if (request.type == "tv") {
                                             when (json?.optString("iframeState")) {
@@ -877,7 +1026,7 @@ internal object FrembedVipWebView {
                                                 "S${json.optInt("playingSeason", -1)} " +
                                                 "E${json.optInt("playingEpisode", -1)}")
                                             finish(null)
-                                            return@evaluateJavascript
+                                            return@evaluateScan
                                         }
                                         // Never latch episodeReady from a prior scan. The DOM is
                                         // explicitly verified BEFORE allowing any VIP stage.
@@ -887,6 +1036,7 @@ internal object FrembedVipWebView {
                                             if (ready && !episodeLocked) {
                                                 episodeLocked = true
                                                 episodeConfirmed.set(true)
+                                                deadline.advance(Stage.EPISODE_SELECTED, now)
                                                 Log.i(TAG, "Sélection HTML confirmée : " +
                                                     "S${request.season} E${request.episode}")
                                             } else if (!ready) {
@@ -910,17 +1060,21 @@ internal object FrembedVipWebView {
                                                 "actuel E${json.optInt("playingEpisode", -1)}")
                                         }
                                         val player = json.optJSONObject("player")
-                                        if (maybeFinishPlayback(player)) return@evaluateJavascript
+                                        if (player?.optBoolean("playing") == true) {
+                                            deadline.advance(Stage.PLAYING, now)
+                                        } else if (player != null && awaitingPhase == 2) {
+                                            deadline.advance(Stage.PLAYER, now)
+                                        }
+                                        if (maybeFinishPlayback(player)) return@evaluateScan
                                         val nextConfirmed = json.optBoolean("nextConfirmed")
                                         if (nextConfirmed && awaitingPhase == vipPhase && vipPhase in 0..1 &&
                                             episodeLocked && episodeConfirmed.get()) {
                                             val done = vipPhase
+                                            deadline.advance(if (done == 0) Stage.LINK else Stage.PLAY, now)
                                             vipPhase += 1
                                             awaitingPhase = -1
                                             phaseAttemptCount = 0
                                             pendingNextSignature = ""
-                                            lastTapControlId = ""
-                                            lastTapStep = -1
                                             Log.i(TAG, "VIP étape $done confirmée par le DOM -> étape $vipPhase")
                                         } else if (player?.optBoolean("playing") != true &&
                                             json.optBoolean("found") && episodeLocked &&
@@ -931,23 +1085,21 @@ internal object FrembedVipWebView {
                                             val delay = if (phaseAttemptCount == 0) NEW_CONTROL_DELAY_MS else
                                                 if (step == 2) 1_500L else RETRY_VIP_MS
                                             val maxAttempts = if (step == 2) 3 else 15
-                                            if (phaseAttemptCount >= maxAttempts && now - lastTapAt > 2_500L) {
-                                                Log.w(TAG, "VIP étape $step non confirmée après $phaseAttemptCount essais")
-                                                info.text = "Frembed VIP · étape $step non confirmée"
-                                                finish(null)
-                                                return@evaluateJavascript
-                                            }
                                             if (phaseAttemptCount < maxAttempts && now - lastTapAt >= delay) {
                                                 val vw = json.optDouble("vw", 0.0)
                                                 val vh = json.optDouble("vh", 0.0)
                                                 if (vw > 0 && vh > 0 && view.width > 0 && view.height > 0) {
-                                                    val x = (json.getDouble("x") * view.width / vw).toFloat()
-                                                    val y = (json.getDouble("y") * view.height / vh).toFloat()
+                                                    val x = (json.optDouble("x", Double.NaN) * view.width / vw).toFloat()
+                                                    val y = (json.optDouble("y", Double.NaN) * view.height / vh).toFloat()
                                                     if (x >= 0 && y >= 0 && x < view.width && y < view.height) {
                                                         lastTapAt = now
-                                                        lastTapStep = step
-                                                        lastTapControlId = controlId
                                                         if (awaitingPhase != step) {
+                                                            val stage = when (step) {
+                                                                0 -> Stage.VIP
+                                                                1 -> Stage.LINK
+                                                                else -> Stage.PLAY
+                                                            }
+                                                            deadline.advance(stage, now)
                                                             pendingNextSignature = json.optString("nextSignature", "")
                                                             if (step == 1) {
                                                                 // Do not retain trailers/ads from the first
@@ -982,6 +1134,7 @@ internal object FrembedVipWebView {
                                             listReason == "episode_list_state_unknown") {
                                             episodeExpansionActive = true
                                             if (listReason == "episode_list_open") {
+                                                deadline.advance(Stage.EPISODE_LIST, now)
                                                 info.text = "Frembed VIP · liste ouverte, recherche de E${request.episode}"
                                             } else if (listReason == "episode_list_state_unknown") {
                                                 info.text = "Frembed VIP · état de la liste inconnu, observation…"
@@ -990,35 +1143,41 @@ internal object FrembedVipWebView {
                                             }
                                         }
                                         if (json.optBoolean("episodeReady")) episodeExpansionActive = false
-                                        if (!seenVipControl && (request.type == "movie" || !episodeLocked) && !episodeExpansionActive &&
-                                            now - pageSince > 9_000L && pageIndex + 1 < pages.size) {
-                                            pageIndex++
-                                            startPage()
+                                        if (alternate != null && !seenVipControl &&
+                                            (request.type == "movie" || !episodeLocked) && !episodeExpansionActive &&
+                                            now - pageSince > 9_000L) {
+                                            stalled("lecteur introuvable")
                                         }
-                                        // A missing/unselectable episode must not fall through to episode 1.
-                                        if (!ended.get() && request.type == "tv" &&
-                                            !episodeConfirmed.get() && !episodeExpansionActive &&
-                                            now - pageSince > 28_000L) {
-                                            if (pageIndex + 1 < pages.size) {
-                                                pageIndex++
-                                                startPage()
-                                            } else {
-                                                Log.w(TAG, "Épisode VIP ${request.season}x${request.episode} introuvable ou non sélectionnable")
-                                                finish(null)
-                                            }
-                                        }
-                                        if (!ended.get()) handler.postDelayed(this, POLL_MS)
                                     }
                                 }
                             }
                             poll = polling
-                            startPage()
+                            view.loadUrl(pageUrl)
                             handler.postDelayed(polling, FIRST_POLL_MS)
                         } catch (error: Exception) {
                             Log.e(TAG, "Impossible de lancer le navigateur VIP", error)
                             finish(null)
                         }
                     }
+                    var page = firstPage
+                    var previousPage: String? = null
+                    var retryDelayMs = FIRST_RETRY_DELAY_MS
+                    for (number in 1..MAX_ATTEMPTS) {
+                        val alternate = pages.firstOrNull { it != page } ?: page
+                        val result = attempt(page, alternate.takeIf { number < MAX_ATTEMPTS })
+                        result.media?.let { return@withContext it }
+                        val retryPage = result.retryPage ?: return@withContext null
+
+                        // Give a page that reached the VIP player a second chance. After
+                        // two consecutive failures there, try the title's other entry.
+                        val nextPage = if (page == previousPage) alternate else retryPage
+                        previousPage = page
+                        page = nextPage
+                        Log.i(TAG, "Relance VIP ${number + 1}/$MAX_ATTEMPTS dans ${retryDelayMs} ms")
+                        delay(retryDelayMs)
+                        retryDelayMs *= 2
+                    }
+                    null
                 }
             }
         }
