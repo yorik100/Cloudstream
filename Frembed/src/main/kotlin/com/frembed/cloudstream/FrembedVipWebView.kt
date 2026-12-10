@@ -261,6 +261,7 @@ internal object FrembedVipWebView {
                             var episodeLocked = request.type == "movie"
                             var previousLinkControlId = ""
                             var seenVipControl = false
+                            var episodeExpansionActive = false
                             var pollInFlight = false
                             var pollStartedAt = 0L
                             val claimed = AtomicBoolean(false)
@@ -496,36 +497,66 @@ internal object FrembedVipWebView {
                                         return reply({found:false,reason:'season_not_confirmed'});
                                       }
                                       if(!targetEpisode) {
-                                        // The site initially renders only some episode cards.
-                                        // Expand by semantic label, not a hardcoded total such as 20.
-                                        // Examples: "Voir les 18 épisodes", "Voir les 30 épisodes",
-                                        // "Afficher tous les épisodes", "Voir plus d'épisodes".
-                                        const expandPattern = /^(?:voir|afficher|montrer|deplier)\s+(?:(?:tous?\s+)?(?:les?\s+)?(?:\d+\s+)?episodes?|(?:plus|davantage)\s+d[' ]?episodes?)\b/;
-                                        const expander = buttons.find(e => expandPattern.test(label(e)));
-                                        if(expander) {
-                                          // If the control is already expanded, wait for the lazy
-                                          // cards instead of clicking a toggle that could collapse them.
-                                          if(expander.getAttribute('aria-expanded')==='true' ||
-                                             expander.getAttribute('data-state')==='open')
-                                            return reply({found:false,reason:'episode_list_expanding',
-                                              requested:expectedEpisode,alreadyExpanded:true});
-                                          // An expansion is a toggle. Never click it in a tight loop:
-                                          // wait for React to render the additional episode cards.
-                                          const state = window.__frembedVipExpand ||
-                                            (window.__frembedVipExpand = {last:0,attempts:0});
-                                          const now=Date.now();
-                                          if(state.last && now-state.last < 1200)
-                                            return reply({found:false,reason:'episode_list_expanding',
-                                              requested:expectedEpisode,attempts:state.attempts});
-                                          if(state.attempts >= 3)
-                                            return reply({found:false,reason:'episode_expansion_unconfirmed',
-                                              requested:expectedEpisode,attempts:state.attempts});
-                                          const outcome=JSON.parse(preciseClick(expander,6,'expand_episode_list'));
-                                          if(outcome.step===-3){state.last=now;state.attempts++;}
-                                          return JSON.stringify({...outcome,expandAttempts:state.attempts});
+                                        // The season page can render a short list before the user
+                                        // expands the cards. Never assume a fixed episode count.
+                                        // Keep this state scoped to this title/season/episode.
+                                        const expansionKey=expectedTmdb+':'+expectedSeason+':'+expectedEpisode;
+                                        let state=window.__frembedVipExpand;
+                                        if(!state || state.key!==expansionKey){
+                                          state={key:expansionKey,last:0,attempts:0,
+                                            baseline:episodeControls.length,requested:false,opened:false};
+                                          window.__frembedVipExpand=state;
                                         }
-                                        return reply({found:false,reason:'episode_not_listed',
-                                          requested:expectedEpisode});
+                                        const expandPattern=/^(?:voir|afficher|montrer|deplier)\s+(?:(?:tous?\s+)?(?:les?\s+)?(?:\d+\s+)?episodes?|(?:plus|davantage)\s+d[' ]?episodes?)\b/;
+                                        const collapsePattern=/^(?:voir\s+moins|afficher\s+moins|montrer\s+moins|replier|reduire|masquer|cacher)(?:\s+(?:les?|des?|d[' ]?)?episodes?)?\b/;
+                                        const expander=buttons.find(e=>expandPattern.test(label(e)));
+                                        const collapseControl=buttons.find(e=>collapsePattern.test(label(e)));
+                                        const attr=e=>e&&(
+                                          e.getAttribute('aria-expanded')==='true'||
+                                          e.getAttribute('data-state')==='open'||
+                                          e.getAttribute('data-state')==='expanded');
+                                        const openedByCount=state.requested && state.baseline>0 &&
+                                          episodeControls.length>state.baseline;
+                                        // Positive evidence that the list is already open takes
+                                        // precedence over a stale "Voir les ..." label.
+                                        if(collapseControl || attr(expander) || openedByCount){
+                                          state.opened=true;
+                                          return reply({found:false,reason:'episode_list_open',
+                                            requested:expectedEpisode,attempts:state.attempts,
+                                            visibleEpisodes:episodeControls.length});
+                                        }
+                                        const now=Date.now();
+                                        // If the opener disappears, the state is ambiguous; never
+                                        // click a collapse control or guess another target.
+                                        if(!expander){
+                                          return reply({found:false,reason:'episode_list_state_unknown',
+                                            requested:expectedEpisode,attempts:state.attempts});
+                                        }
+                                        // A clearly collapsed control can supersede an earlier
+                                        // open state if React rebuilt the list in closed form.
+                                        const explicitlyClosed=expander.getAttribute('aria-expanded')==='false' ||
+                                          expander.getAttribute('data-state')==='closed';
+                                        const definitelyClosed=explicitlyClosed ||
+                                          (!state.opened && expandPattern.test(label(expander)) &&
+                                            (!state.baseline || episodeControls.length<=state.baseline));
+                                        // Once an open list was observed, a momentarily missing
+                                        // group of cards is NOT proof it closed. Require an explicit
+                                        // closed attribute before clicking a possible toggle again.
+                                        if(!definitelyClosed){
+                                          return reply({found:false,reason:'episode_list_state_unknown',
+                                            requested:expectedEpisode,attempts:state.attempts});
+                                        }
+                                        // Wait 500 ms after each attempt so React can render. No
+                                        // arbitrary cap: keep retrying while confirmed closed,
+                                        // until the surrounding WebView's global timeout/cancel.
+                                        if(state.last && now-state.last<500){
+                                          return reply({found:false,reason:'episode_list_expanding',
+                                            requested:expectedEpisode,attempts:state.attempts});
+                                        }
+                                        state.opened=false;
+                                        const outcome=JSON.parse(preciseClick(expander,6,'expand_episode_list'));
+                                        if(outcome.step===-3){state.last=now;state.attempts++;state.requested=true;}
+                                        return JSON.stringify({...outcome,expandAttempts:state.attempts});
                                       }
                                       const episodeReady = selectedEpisodes.length===1 && selectedEpisodeNum===expectedEpisode &&
                                         (!playerBadge || (playerBadge.season===expectedSeason && playerBadge.episode===expectedEpisode));
@@ -570,6 +601,7 @@ internal object FrembedVipWebView {
                             fun startPage() {
                                 if (pageIndex >= pages.size || ended.get()) return
                                 seenVipControl = false
+                                episodeExpansionActive = false
                                 vipActivated.set(false)
                                 episodeConfirmed.set(request.type == "movie")
                                 firstManifest.set(null)
@@ -779,12 +811,24 @@ internal object FrembedVipWebView {
                                         } else if (json?.optString("reason") == "season_not_confirmed" ||
                                             json?.optString("reason") == "episode_not_listed") {
                                             info.text = "Frembed VIP · sélection de l’épisode ${request.episode}"
-                                        } else if (json?.optString("reason") == "episode_list_expanding") {
-                                            info.text = "Frembed VIP · affichage des épisodes…"
-                                        } else if (json?.optString("reason") == "episode_expansion_unconfirmed") {
-                                            info.text = "Frembed VIP · liste étendue non confirmée"
                                         }
-                                        if (!seenVipControl && !episodeLocked && now - pageSince > 9_000L && pageIndex + 1 < pages.size) {
+                                        val listReason = json.optString("reason")
+                                        if (listReason == "expand_episode_list" ||
+                                            listReason == "episode_list_expanding" ||
+                                            listReason == "episode_list_open" ||
+                                            listReason == "episode_list_state_unknown") {
+                                            episodeExpansionActive = true
+                                            if (listReason == "episode_list_open") {
+                                                info.text = "Frembed VIP · liste ouverte, recherche de E${request.episode}"
+                                            } else if (listReason == "episode_list_state_unknown") {
+                                                info.text = "Frembed VIP · état de la liste inconnu, observation…"
+                                            } else {
+                                                info.text = "Frembed VIP · dépliage des épisodes…"
+                                            }
+                                        }
+                                        if (json.optBoolean("episodeReady")) episodeExpansionActive = false
+                                        if (!seenVipControl && !episodeLocked && !episodeExpansionActive &&
+                                            now - pageSince > 9_000L && pageIndex + 1 < pages.size) {
                                             pageIndex++
                                             startPage()
                                         }
@@ -793,7 +837,8 @@ internal object FrembedVipWebView {
                                         maybeFinishPlayback()
                                         // A missing/unselectable episode must not fall through to episode 1.
                                         if (!ended.get() && request.type == "tv" &&
-                                            !episodeConfirmed.get() && now - pageSince > 28_000L) {
+                                            !episodeConfirmed.get() && !episodeExpansionActive &&
+                                            now - pageSince > 28_000L) {
                                             if (pageIndex + 1 < pages.size) {
                                                 pageIndex++
                                                 startPage()

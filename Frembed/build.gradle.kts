@@ -1,4 +1,4 @@
-version = 50
+version = 51
 
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
