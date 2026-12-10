@@ -227,24 +227,26 @@ class FlemmixProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         if (query.isBlank()) return emptyList()
-
-        // Comme Frembed : utiliser immédiatement le domaine déjà résolu en
-        // mémoire. S'il n'existe pas encore, terminer d'abord sa résolution.
-        val firstOrigin = domainResolver.resolvedOriginOrNull()
-            ?: runCatching { ensureDomain() }.getOrNull()
-            ?: return emptyList()
-        mainUrl = firstOrigin
-        Log.i(SEARCH_TAG, "Début de la recherche '$query' sur $firstOrigin")
-        searchAtOrigin(firstOrigin, query)?.let { results ->
-            Log.i(SEARCH_TAG, "Recherche '$query' sur $firstOrigin : ${results.size} résultat(s)")
-            return results
-        }
+        val firstOrigin = ensureDomain()
+        Log.i(SEARCH_TAG, "Recherche POST '$query' sur $firstOrigin")
+        searchAtOrigin(firstOrigin, query)?.let { return it }
 
         domainResolver.invalidate(firstOrigin)
-        val refreshedOrigin = runCatching { ensureDomain() }.getOrNull() ?: return emptyList()
-        val results = searchAtOrigin(refreshedOrigin, query).orEmpty()
-        Log.i(SEARCH_TAG, "Recherche '$query' après résolution sur $refreshedOrigin : ${results.size} résultat(s)")
-        return results
+        val refreshedOrigin = ensureDomain()
+        // Retry with the refreshed domain even if it remains unchanged:
+        // transient network or anti-bot failures must not become empty results.
+        searchAtOrigin(refreshedOrigin, query)?.let { return it }
+        throw ErrorLoadingException(
+            "Recherche Flemmix/Wiflix inaccessible pour '$query' (POST / et secours WebView échoués)",
+        )
+    }
+
+    private fun explicitlyNoSearchResults(html: String): Boolean {
+        val text = normalizeForMatch(Jsoup.parse(html).text())
+        return listOf(
+            "aucun resultat", "aucun film trouve", "aucune serie trouvee",
+            "no results found", "nothing found",
+        ).any(text::contains)
     }
 
     private suspend fun searchAtOrigin(
@@ -256,216 +258,63 @@ class FlemmixProvider : MainAPI() {
             .filter(String::isNotBlank)
         if (queryTerms.isEmpty()) return emptyList()
 
-        // The WebView is the normal path for Bot Shield. However a transient
-        // empty document is not a successful search result: try the HTTP
-        // fallback before concluding that the search has no results.
-        var webViewTried = false
-        if (webViewSearchOrigins.contains(origin)) {
-            webViewTried = true
-            // Si un cookie Bot Shield valide a déjà été obtenu par le
-            // warm-up ou une recherche WebView précédente, on l'essaie
-            // d'abord en HTTP classique : résultat en une fraction de
-            // seconde, pas de WebView à rouvrir. On ne retombe sur le
-            // WebView (20-30s) que si ce cookie est absent ou a expiré
-            // (Bot Shield toujours actif malgré le cookie).
-            val cachedCookie = FlemmixSearchWebViewV16.cookieHeader(origin)
-            if (cachedCookie != null) {
-                val quick = quickCookieSearch(origin, query, queryTerms, cachedCookie)
-                if (!quick.isNullOrEmpty()) {
-                    Log.i(SEARCH_TAG, "Recherche rapide (cookie réutilisé) : ${quick.size} résultat(s)")
-                    return quick
-                }
-                Log.i(SEARCH_TAG, "Cookie Bot Shield expiré sur $origin, renouvellement WebView")
-            }
-            val browserResults = searchWithWebView(origin, query)
-            if (!browserResults.isNullOrEmpty()) return browserResults
-            Log.w(
-                SEARCH_TAG,
-                "WebView sans résultat exploitable, tentative HTTP de secours sur $origin",
-            )
-        }
-
-        // DLE lie le jeton de recherche aux cookies créés en chargeant la
-        // page d'accueil. Une Session est donc indispensable : deux appels
-        // via l'objet global `app` peuvent utiliser des contextes différents.
-        val session = Session(app.baseClient)
-        val home = runCatching {
-            session.get(
-                url = "$origin/",
-                headers = browserHeaders,
-                cacheTime = 0,
-                timeout = PAGE_TIMEOUT_SECONDS,
-            )
-        }.onFailure { error ->
-            Log.w(SEARCH_TAG, "Initialisation de la session impossible sur $origin", error)
-        }.getOrNull() ?: return null
-
-        if (home.okhttpResponse.code !in 200..299) {
-            Log.w(SEARCH_TAG, "Accueil de recherche sur $origin : HTTP ${home.okhttpResponse.code}")
-            return null
-        }
-
-        val userHash = DLE_LOGIN_HASH_REGEX.find(home.text)?.groupValues?.getOrNull(1)
-        val skin = DLE_SKIN_REGEX.find(home.text)?.groupValues?.getOrNull(1)
-        if (userHash.isNullOrBlank() || skin.isNullOrBlank()) {
-            Log.w(
-                SEARCH_TAG,
-                "Paramètres DLE absents sur $origin ; taille accueil=${home.text.length}",
-            )
-            return null
-        }
-
-        // La recherche complète est une navigation normale acceptée par le
-        // site. Contrairement au contrôleur AJAX, elle ne renvoie pas
-        // systématiquement "Bot shield active." aux clients non-WebView.
-        val navigationResponse = runCatching {
-            session.get(
-                url = "$origin/index.php?do=search&subaction=search&story=${encode(query)}",
-                headers = browserHeaders + mapOf(
-                    "Sec-Fetch-Dest" to "document",
-                    "Sec-Fetch-Mode" to "navigate",
-                    "Sec-Fetch-Site" to "same-origin",
-                    "Sec-Fetch-User" to "?1",
-                    "Upgrade-Insecure-Requests" to "1",
-                ),
-                referer = "$origin/",
-                cacheTime = 0,
-                timeout = PAGE_TIMEOUT_SECONDS,
-            )
-        }.onFailure { error ->
-            Log.w(SEARCH_TAG, "Navigation de recherche impossible sur $origin", error)
-        }.getOrNull()
-        val navigationBlocked = navigationResponse?.text
-            ?.contains(BOT_SHIELD_TEXT, ignoreCase = true) == true
-
-        if (navigationResponse != null && navigationResponse.okhttpResponse.code in 200..299) {
-            val navigationResults = filterSearchItems(
-                parseItems(navigationResponse.text, origin, null),
-                queryTerms,
-            )
-            if (navigationResults.isNotEmpty()) return navigationResults
-
-            Log.w(
-                SEARCH_TAG,
-                "Navigation sans résultat pour '$query' ; " +
-                    "taille=${navigationResponse.text.length}, " +
-                    "aperçu='${plainText(navigationResponse.text).take(100)}'",
-            )
-        } else if (navigationResponse != null) {
-            Log.w(
-                SEARCH_TAG,
-                "Navigation de recherche sur $origin : HTTP ${navigationResponse.okhttpResponse.code}",
-            )
-        }
-
-        // Second essai : autocomplétion DLE. Certains déploiements l'acceptent
-        // encore, d'autres la protègent explicitement avec Bot Shield.
-        val response = runCatching {
+        // The current Flemmix form submits application/x-www-form-urlencoded
+        // POST / with do=search, subaction=search and story=<user query>.
+        // The HTTP client encodes the form values; do not encode story twice.
+        val cookie = FlemmixSearchWebViewV16.cookieHeader(origin)
+        val headers = browserHeaders + mapOf(
+            "Origin" to origin,
+            "Accept" to "text/html,application/xhtml+xml,*/*;q=0.8",
+        ) + if (cookie.isNullOrBlank()) emptyMap() else mapOf("Cookie" to cookie)
+        val result = runCatching {
+            val session = Session(app.baseClient)
             session.post(
-                url = "$origin/index.php?controller=ajax&mod=search",
+                url = "$origin/",
                 data = mapOf(
-                    "query" to query,
-                    "skin" to skin,
-                    "user_hash" to userHash,
+                    "do" to "search",
+                    "subaction" to "search",
+                    "story" to query,
                 ),
-                headers = browserHeaders + mapOf(
-                    "Accept" to "text/html, */*; q=0.01",
-                    "Origin" to origin,
-                    "X-Requested-With" to "XMLHttpRequest",
-                ),
+                headers = headers,
                 referer = "$origin/",
                 cacheTime = 0,
                 timeout = PAGE_TIMEOUT_SECONDS,
             )
         }.onFailure { error ->
-            Log.w(SEARCH_TAG, "Requête de recherche impossible sur $origin", error)
-        }.getOrNull() ?: return null
+            Log.w(SEARCH_TAG, "POST / de recherche échoué sur $origin", error)
+        }.getOrNull()
 
-        if (response.okhttpResponse.code !in 200..299) {
-            Log.w(SEARCH_TAG, "Recherche sur $origin : HTTP ${response.okhttpResponse.code}")
-            return null
+        if (result != null && result.okhttpResponse.code in 200..299 &&
+            !result.text.contains(BOT_SHIELD_TEXT, ignoreCase = true)
+        ) {
+            val found = filterSearchItems(parseItems(result.text, origin, null), queryTerms)
+            if (found.isNotEmpty()) {
+                Log.i(SEARCH_TAG, "POST / '$query' : ${found.size} résultat(s)")
+                return found
+            }
+            if (explicitlyNoSearchResults(result.text)) {
+                Log.i(SEARCH_TAG, "POST / '$query' : aucun résultat confirmé par Flemmix")
+                return emptyList()
+            }
+            Log.w(SEARCH_TAG, "POST / non interprétable pour '$query' ; taille=${result.text.length}")
+        } else {
+            Log.w(SEARCH_TAG, "POST / indisponible sur $origin : HTTP ${result?.okhttpResponse?.code ?: "réseau"}")
         }
-        val results = filterSearchItems(
-            parseSearchSuggestions(response.text, origin),
-            queryTerms,
+
+        // A shield challenge or an unreadable POST is not a valid zero-results
+        // page. Reproduce the SAME form submission with a disposable WebView.
+        val browserHtml = FlemmixSearchWebViewV16.load(origin, query) ?: return null
+        if (browserHtml.contains(BOT_SHIELD_TEXT, ignoreCase = true)) return null
+        val fallbackResults = filterSearchItems(
+            parseItems(browserHtml, origin, null), queryTerms,
         )
-
-        val ajaxBlocked = response.text.contains(BOT_SHIELD_TEXT, ignoreCase = true)
-        if (results.isEmpty() && (navigationBlocked || ajaxBlocked)) {
-            webViewSearchOrigins.add(origin)
-            Log.i(SEARCH_TAG, "Bot Shield détecté, recherche WebView en arrière-plan")
-            return if (webViewTried) null else searchWithWebView(origin, query)
+        if (fallbackResults.isNotEmpty()) {
+            Log.i(SEARCH_TAG, "Secours WebView '$query' : ${fallbackResults.size} résultat(s)")
+            return fallbackResults
         }
-
-        if (results.isEmpty()) {
-            Log.w(
-                SEARCH_TAG,
-                "Aucune suggestion pour '$query' ; URL=${response.okhttpResponse.request.url}, " +
-                    "taille=${response.text.length}, aperçu='${plainText(response.text).take(100)}'",
-            )
-        }
-        return results
-    }
-
-    // Recherche HTTP classique réutilisant un cookie Bot Shield déjà obtenu
-    // par le WebView. Retourne null (et non une liste vide) si le Bot
-    // Shield bloque toujours malgré le cookie, afin que l'appelant sache
-    // qu'il doit renouveler le cookie via le WebView plutôt que de croire
-    // à une recherche sans résultat.
-    private suspend fun quickCookieSearch(
-        origin: String,
-        query: String,
-        queryTerms: List<String>,
-        cookie: String,
-    ): List<SearchResponse>? {
-        val response = runCatching {
-            app.get(
-                url = "$origin/index.php?do=search&subaction=search&story=${encode(query)}",
-                headers = browserHeaders + mapOf(
-                    "Cookie" to cookie,
-                    "Sec-Fetch-Dest" to "document",
-                    "Sec-Fetch-Mode" to "navigate",
-                    "Sec-Fetch-Site" to "same-origin",
-                    "Sec-Fetch-User" to "?1",
-                    "Upgrade-Insecure-Requests" to "1",
-                ),
-                referer = "$origin/",
-                cacheTime = 0,
-                timeout = PAGE_TIMEOUT_SECONDS,
-            )
-        }.onFailure { error ->
-            Log.w(SEARCH_TAG, "Recherche rapide (cookie) impossible sur $origin", error)
-        }.getOrNull() ?: return null
-
-        if (response.okhttpResponse.code !in 200..299) return null
-        if (response.text.contains(BOT_SHIELD_TEXT, ignoreCase = true)) return null
-
-        return filterSearchItems(parseItems(response.text, origin, null), queryTerms)
-    }
-
-    private suspend fun searchWithWebView(
-        origin: String,
-        query: String,
-    ): List<SearchResponse>? {
-        val queryTerms = normalizeForMatch(query)
-            .split(' ')
-            .filter(String::isNotBlank)
-        val startedAt = System.nanoTime()
-        val browserHtml = FlemmixSearchWebViewV16.load(origin, query)
-        if (browserHtml == null) {
-            Log.w(SEARCH_TAG, "Recherche WebView annulée ou inaccessible pour '$query'")
-            return null
-        }
-        val parsed = parseItems(browserHtml, origin, null).ifEmpty {
-            parseSearchSuggestions(browserHtml, origin)
-        }
-        val browserResults = filterSearchItems(parsed, queryTerms)
-        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
-        Log.i(
-            SEARCH_TAG,
-            "Recherche WebView '$query' : ${browserResults.size} résultat(s) en ${elapsedMs} ms",
-        )
-        return browserResults
+        if (explicitlyNoSearchResults(browserHtml)) return emptyList()
+        Log.w(SEARCH_TAG, "Recherche WebView '$query' : HTML sans résultat exploitable ni message d'absence")
+        return null
     }
 
     private fun filterSearchItems(
@@ -497,7 +346,7 @@ class FlemmixProvider : MainAPI() {
             val uri = runCatching { URI(absolute) }.getOrNull() ?: continue
             val path = uri.path ?: continue
             val pathMatch = DETAIL_PATH_REGEX.matchEntire(path) ?: continue
-            val type = typeFromPath(pathMatch.groupValues[1])
+            val type = typeFromPath(pathMatch.groupValues[1], path)
             val body = anchor.groupValues[2]
             val title = FAST_SEARCH_TITLE_REGEX.find(body)?.groupValues?.getOrNull(1)
                 ?.let(::plainText)
@@ -534,6 +383,44 @@ class FlemmixProvider : MainAPI() {
     ): List<ParsedItem> {
         val results = LinkedHashMap<String, ParsedItem>()
 
+        // Current site: a card is .full-wrap > .mov, not an isolated anchor.
+        // Its a.mov-t contains the title and .nbloc1-2 describes the season.
+        // Extract the card as a unit so distinct seasons retain distinct names.
+        val document = Jsoup.parse(html, "$origin/")
+        for (card in document.select(".full-wrap > .mov")) {
+            val anchor = card.selectFirst("a.mov-t[href]") ?: continue
+            val absolute = resolveUrl("$origin/", anchor.attr("href")) ?: continue
+            val uri = runCatching { URI(absolute) }.getOrNull() ?: continue
+            val path = uri.path ?: continue
+            val pathMatch = DETAIL_PATH_REGEX.matchEntire(path) ?: continue
+            val seasonText = card.selectFirst(".nbloc1-2")?.text().orEmpty()
+            val type = typeFromPath(pathMatch.groupValues[1], path, seasonText.isNotBlank())
+            if (forcedType != null && forcedType != type) continue
+            val title = anchor.text().trim().ifBlank { anchor.attr("title").trim() }
+            if (title.isBlank()) continue
+            val season = SEASON_IN_TITLE_REGEX.find(seasonText)?.groupValues?.getOrNull(1)
+                ?: Regex("""\bS(?:aison)?\s*0*(\d+)\b""", RegexOption.IGNORE_CASE)
+                    .find(seasonText)?.groupValues?.getOrNull(1)
+            val displayTitle = if (type == "tv" && !season.isNullOrBlank() &&
+                !SEASON_IN_TITLE_REGEX.containsMatchIn(title)
+            ) "$title - Saison $season" else title
+            val image = card.selectFirst("img")
+            val poster = listOf("data-src", "data-lazy-src", "src")
+                .map { image?.attr(it) }.firstOrNull { !it.isNullOrBlank() }
+                ?.let { resolveUrl("$origin/", it) }
+            val itemUrl = "$origin$path"
+            val response = if (type == "movie") {
+                newMovieSearchResponse(displayTitle, itemUrl, TvType.Movie) {
+                    this.posterUrl = poster
+                }
+            } else {
+                newTvSeriesSearchResponse(displayTitle, itemUrl, TvType.TvSeries) {
+                    this.posterUrl = poster
+                }
+            }
+            results.putIfAbsent("$type:$path", ParsedItem(response, null))
+        }
+
         for (anchor in ANCHOR_REGEX.findAll(html)) {
             val openingTag = anchor.value.substringBefore('>')
             if (!MOV_TITLE_CLASS_REGEX.containsMatchIn(openingTag)) continue
@@ -543,7 +430,7 @@ class FlemmixProvider : MainAPI() {
             val uri = runCatching { URI(absolute) }.getOrNull() ?: continue
             val path = uri.path ?: continue
             val pathMatch = DETAIL_PATH_REGEX.matchEntire(path) ?: continue
-            val type = typeFromPath(pathMatch.groupValues[1])
+            val type = typeFromPath(pathMatch.groupValues[1], path)
             if (forcedType != null && forcedType != type) continue
 
             val body = anchor.groupValues[2]
@@ -618,7 +505,7 @@ class FlemmixProvider : MainAPI() {
                 val uri = runCatching { URI(absolute) }.getOrNull() ?: continue
                 val path = uri.path ?: continue
                 val pathMatch = DETAIL_PATH_REGEX.matchEntire(path) ?: continue
-                val type = typeFromPath(pathMatch.groupValues[1])
+                val type = typeFromPath(pathMatch.groupValues[1], path)
                 if (forcedType != null && type != forcedType) continue
 
                 val image = anchor.selectFirst("img") ?: anchor.parent()?.selectFirst("img")
@@ -753,7 +640,7 @@ class FlemmixProvider : MainAPI() {
         path: String,
     ): SourceDetails? {
         val match = DETAIL_PATH_REGEX.matchEntire(path) ?: return null
-        val type = typeFromPath(match.groupValues[1])
+        val type = typeFromPath(match.groupValues[1], path)
         val title = extractDetailTitle(html) ?: return null
         val sourceText = plainText(html)
         val originalTitle = labeledValue(html, "titre original")
@@ -1298,8 +1185,14 @@ class FlemmixProvider : MainAPI() {
     private fun stripSeason(value: String): String =
         SEASON_IN_TITLE_REGEX.replace(value, "").trim(' ', '-', ':')
 
-    private fun typeFromPath(route: String): String =
-        if (route.lowercase(Locale.ROOT).startsWith("film")) "movie" else "tv"
+    private fun typeFromPath(route: String, path: String = "", hasSeason: Boolean = false): String =
+        when {
+            route.startsWith("film", ignoreCase = true) -> "movie"
+            route.isNotBlank() -> "tv"
+            hasSeason || Regex("""(?:serie|series|saison|season)[-_ ]?\d+""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(path) -> "tv"
+            else -> "movie"
+        }
 
     private fun year(date: String?): Int? = date?.take(4)?.toIntOrNull()
 
@@ -1341,7 +1234,7 @@ class FlemmixProvider : MainAPI() {
         const val BOT_SHIELD_TEXT = "Bot shield active."
 
         val DETAIL_PATH_REGEX = Regex(
-            """/(film-en-streaming|serie-en-streaming|film-ancien|saison-complete)/[0-9]+-[^/?#]+\.html""",
+            """/(?=(?:vf/|vostfr/|film-en-streaming/|serie-en-streaming/|film-ancien/|saison-complete/))(?:vf/|vostfr/)?(?:(film-en-streaming|serie-en-streaming|film-ancien|saison-complete)/)?[0-9]+-[^/?#]+\.html""",
             RegexOption.IGNORE_CASE,
         )
         val ANCHOR_REGEX = Regex(
@@ -1435,7 +1328,7 @@ object FlemmixSearchWebViewV16 {
     private const val WARM_UP_POLL_INTERVAL_MS = 100L
     // Functional link pattern, not a CSS or visual-layout fingerprint.
     private val SEARCH_DETAIL_LINK_REGEX = Regex(
-        """/(?:film-en-streaming|serie-en-streaming|film-ancien|saison-complete)/[0-9]+-[^\s"'<>]+\.html""",
+        """/(?:(?:vf|vostfr)/(?:film-en-streaming/|serie-en-streaming/|film-ancien/|saison-complete/)?|(?:film-en-streaming|serie-en-streaming|film-ancien|saison-complete)/)[0-9]+-[^\s"'<>]+\.html""",
         RegexOption.IGNORE_CASE,
     )
     private val initializedOrigins = ConcurrentHashMap.newKeySet<String>()
@@ -1674,7 +1567,7 @@ object FlemmixSearchWebViewV16 {
 
             val quotedQuery = JSONObject.quote(query)
             val quotedAction = JSONObject.quote(
-                "$origin/index.php?do=search&subaction=search",
+                "$origin/",
             )
 
             lateinit var timeout: Runnable
@@ -1731,15 +1624,23 @@ object FlemmixSearchWebViewV16 {
                                             view.evaluateJavascript(
                                                 """
                                                 (function() {
-                                                    var form = document.querySelector('#quicksearch');
-                                                    if (!form) return 'missing-form';
-                                                    var story = form.querySelector('[name="story"]');
+                                                    var story = document.querySelector('#quicksearch [name="story"], form [name="story"]');
                                                     if (!story) return 'missing-story';
+                                                    var form = story.form || story.closest('form');
+                                                    if (!form) return 'missing-form';
                                                     story.value = $quotedQuery;
                                                     var doField = form.querySelector('[name="do"]');
                                                     var subaction = form.querySelector('[name="subaction"]');
-                                                    if (doField) doField.value = 'search';
-                                                    if (subaction) subaction.value = 'search';
+                                                    if (!doField) {
+                                                        doField = document.createElement('input');
+                                                        doField.type = 'hidden'; doField.name = 'do'; form.appendChild(doField);
+                                                    }
+                                                    if (!subaction) {
+                                                        subaction = document.createElement('input');
+                                                        subaction.type = 'hidden'; subaction.name = 'subaction'; form.appendChild(subaction);
+                                                    }
+                                                    doField.value = 'search';
+                                                    subaction.value = 'search';
                                                     form.method = 'post';
                                                     form.action = $quotedAction;
                                                     if (typeof form.requestSubmit === 'function') {
@@ -1763,9 +1664,9 @@ object FlemmixSearchWebViewV16 {
                                                         "Formulaire introuvable ($result), navigation de secours",
                                                     )
                                                     directAttempt = true
-                                                    view.loadUrl(
-                                                        "$origin/index.php?do=search&subaction=search" +
-                                                            "&story=${URLEncoder.encode(query, "UTF-8")}",
+                                                    view.postUrl(
+                                                        "$origin/",
+                                                        "do=search&subaction=search&story=${URLEncoder.encode(query, "UTF-8")}".toByteArray(),
                                                     )
                                                 }
                                             }
@@ -1838,11 +1739,8 @@ object FlemmixSearchWebViewV16 {
                     if (hasReusableSession) {
                         directAttempt = true
                         searchStarted = true
-                        val body = "story=${URLEncoder.encode(query, "UTF-8")}".toByteArray()
-                        view.postUrl(
-                            "$origin/index.php?do=search&subaction=search",
-                            body,
-                        )
+                        val body = "do=search&subaction=search&story=${URLEncoder.encode(query, "UTF-8")}".toByteArray()
+                        view.postUrl("$origin/", body)
                     } else {
                         view.loadUrl("$origin/")
                     }
