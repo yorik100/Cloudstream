@@ -27,6 +27,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import java.lang.ref.WeakReference
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -178,12 +179,13 @@ internal object FrembedVipWebView {
         return null
     }
 
-    private fun playableType(raw: String): ExtractorLinkType? {
-        val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return null
-        if (!uri.scheme.equals("https", true) && !uri.scheme.equals("http", true)) return null
-        // Do not catch test/promotional videos masquerading as VIP sources.
-        if (raw.contains("test-video", true) || raw.contains("test_video", true)) return null
-        val path = uri.path.orEmpty().lowercase()
+    private fun isMediaUrl(uri: Uri): Boolean {
+        val url = uri.toString()
+        return (uri.scheme == "https" || uri.scheme == "http") && !uri.host.isNullOrBlank() &&
+            uri.userInfo == null && !url.contains("test-video", true) && !url.contains("test_video", true)
+    }
+
+    private fun playableType(path: String): ExtractorLinkType? {
         return when {
             path.endsWith(".m3u8") -> ExtractorLinkType.M3U8
             path.endsWith(".mpd") -> ExtractorLinkType.DASH
@@ -300,6 +302,15 @@ internal object FrembedVipWebView {
                                 setSupportMultipleWindows(true)
                                 cacheMode = WebSettings.LOAD_DEFAULT
                             }
+                            val playerOrigin = mainUrl.trimEnd('/')
+                            val playerProbe = vipPlayerProbe(playerOrigin, request)
+                            runCatching {
+                                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                                    WebViewCompat.addDocumentStartJavaScript(
+                                        view, "$playerProbe(window);", setOf(playerOrigin),
+                                    )
+                                }
+                            }.onFailure { Log.w(TAG, "Observation du lecteur VIP après chargement", it) }
                             // Native audio muting is scoped to THIS WebView and covers
                             // subframes / WebAudio too. Apply it before any title loads.
                             // Falling back to JS does not alter STREAM_MUSIC volume or
@@ -356,7 +367,6 @@ internal object FrembedVipWebView {
                             var episodeExpansionActive = false
                             var pollInFlight = false
                             var pollStartedAt = 0L
-                            val claimed = AtomicBoolean(false)
                             val vipActivated = AtomicBoolean(false)
                             // Accept media from the second confirmed VIP step onward.
                             // Some titles begin playback before a final play button appears.
@@ -371,6 +381,16 @@ internal object FrembedVipWebView {
                             val firstManifestAt = AtomicLong(0L)
                             val segmentObserved = AtomicBoolean(false)
                             var lastIframeMismatch = ""
+                            var loggedPlaying = false
+                            // shouldInterceptRequest runs off the UI thread. Keep only the
+                            // header values needed for a URL identified by the playing frame.
+                            val observedGets = Collections.synchronizedMap(
+                                object : LinkedHashMap<String, Map<String, String>>() {
+                                    override fun removeEldestEntry(
+                                        eldest: MutableMap.MutableEntry<String, Map<String, String>>,
+                                    ): Boolean = size > 160
+                                }
+                            )
 
                             fun describeStep(step: Int): String = when (step) {
                                 0 -> "Lecteur VIP"
@@ -383,22 +403,17 @@ internal object FrembedVipWebView {
                                 else -> "Chargement de la saison"
                             }
 
-                            fun makeMedia(req: WebResourceRequest): Media {
-                                val url = req.url.toString()
-                                val webHeaders = req.requestHeaders
-                                fun capturedHeader(name: String): String? = webHeaders.entries
-                                    .firstOrNull { it.key.equals(name, true) }
-                                    ?.value?.takeIf { it.isNotBlank() }
+                            fun makeMedia(url: String, type: ExtractorLinkType, webHeaders: Map<String, String>?): Media {
                                 val headers = linkedMapOf("User-Agent" to userAgent)
-                                capturedHeader("Referer")?.let { headers["Referer"] = it }
-                                capturedHeader("Origin")?.let { headers["Origin"] = it }
-                                CookieManager.getInstance().getCookie(url)
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?.let { headers["Cookie"] = it }
-                                // The iframe's referrerPolicy is often no-referrer.
-                                // Never invent a Referer/Origin that the browser did not send.
-                                return Media(url, headers["Referer"].orEmpty(), headers,
-                                    playableType(url) ?: ExtractorLinkType.M3U8)
+                                if (webHeaders != null) {
+                                    for (name in listOf("Referer", "Origin")) {
+                                        webHeaders.entries.firstOrNull { it.key.equals(name, true) }
+                                            ?.value?.takeIf { it.isNotBlank() }?.let { headers[name] = it }
+                                    }
+                                    CookieManager.getInstance().getCookie(url)
+                                        ?.takeIf { it.isNotBlank() }?.let { headers["Cookie"] = it }
+                                }
+                                return Media(url, headers["Referer"].orEmpty(), headers, type)
                             }
 
                             view.webViewClient = object : WebViewClient() {
@@ -412,22 +427,29 @@ internal object FrembedVipWebView {
                                 override fun shouldInterceptRequest(
                                     view: WebView?, request: WebResourceRequest?,
                                 ): android.webkit.WebResourceResponse? {
-                                    if (request != null && vipActivated.get() &&
-                                        linkStepClicked.get() && episodeConfirmed.get()) {
+                                    if (!ended.get() && request != null && request.method == "GET" && episodeConfirmed.get()) {
                                         val uri = request.url
+                                        val url = uri.toString()
+                                        if (!isMediaUrl(uri)) return null
                                         val path = uri.path.orEmpty().lowercase()
-                                        val type = playableType(uri.toString())
+                                        val webHeaders = request.requestHeaders
+                                        val playbackHeaders = webHeaders.filterKeys {
+                                            it.equals("Referer", true) || it.equals("Origin", true)
+                                        }
+                                        observedGets[url] = playbackHeaders
+                                        if (!vipActivated.get() || !linkStepClicked.get()) return null
+                                        val type = playableType(path)
                                         if (type != null) {
                                             // The player can use MP4/DASH, not just HLS. All media
                                             // requests are observed in subframes as well as the page.
-                                            val media = makeMedia(request)
+                                            val media = makeMedia(url, type, playbackHeaders)
                                             firstManifest.compareAndSet(null, media)
                                             if (path.endsWith("master.m3u8")) {
                                                 masterManifest.compareAndSet(null, media)
                                             }
                                             firstManifestAt.compareAndSet(0L, SystemClock.uptimeMillis())
                                             if (type == ExtractorLinkType.VIDEO &&
-                                                request.requestHeaders.keys.any { it.equals("Range", true) }) {
+                                                webHeaders.keys.any { it.equals("Range", true) }) {
                                                 segmentObserved.set(true)
                                             }
                                             Log.i(TAG, "Média VIP observé type=$type host=${uri.host}")
@@ -480,9 +502,6 @@ internal object FrembedVipWebView {
                             ))
                             Log.i(TAG, "WebView VIP attachée en arrière-plan, alpha=0.0")
 
-                            // WebView.evaluateJavascript runs only in the main document.
-                            // Cross-origin/sandboxed player media is captured by
-                            // shouldInterceptRequest above (which sees subframes).
                             val script = """
                                 (function(){
                                   const normalize = s => String(s || '').normalize('NFD')
@@ -551,7 +570,18 @@ internal object FrembedVipWebView {
                                   let selectionConfirmed=expectedEpisode<=0;
                                   const details = {iframeState,playingEpisode: playerBadge?.episode??selectedEpisodeNum,
                                     playingSeason:playerBadge?.season??selectedSeasonNum, mismatched:Boolean(mismatch)};
-                                  const reply=x=>JSON.stringify({...details,episodeReady:selectionConfirmed,...x});
+                                  const inspect = $playerProbe;
+                                  const playback = () => {
+                                    if (!((phase===1 && awaiting===1) || phase===2)) return null;
+                                    const here = inspect(window);
+                                    if (here) return here;
+                                    for (const frame of document.querySelectorAll('iframe[src]')) {
+                                      const state = inspect(frame.contentWindow);
+                                      if (state) return state;
+                                    }
+                                    return null;
+                                  };
+                                  const reply=x=>JSON.stringify({...details,episodeReady:selectionConfirmed,player:playback(),...x});
                                   const preciseClick=(e,step,reason)=>{
                                     const key=String(step)+':'+expectedSeason+':'+expectedEpisode;
                                     const attempts=window.__frembedVipClicks||(window.__frembedVipClicks=Object.create(null));
@@ -680,7 +710,9 @@ internal object FrembedVipWebView {
                                     }
                                   }
                                   const candidates=buttons.map(e=>({e,t:label(e)}));
-                                  const findVip=()=>candidates.find(x=>/^(lecteur vip|vip)$/.test(x.t));
+                                  const findVip=()=>candidates.find(x=>/^(lecteur vip|vip)$/.test(x.t)) ||
+                                    candidates.find(x=>x.t==='lancer le lecteur vip' ||
+                                      normalize(x.e.getAttribute('aria-label'))==='lancer le lecteur vip');
                                   const findInter=()=>candidates.find(x=>x.t==='clique pour le lien' && controlId(x.e)!==previousLinkId) ||
                                     candidates.find(x=>/^(voir une publicite|continuer pour le lien)$/.test(x.t)) ||
                                     candidates.find(x=>x.t==='clique pour le lien');
@@ -719,8 +751,9 @@ internal object FrembedVipWebView {
                                 iframeConfirmed.set(request.type == "movie")
                                 firstManifestAt.set(0L)
                                 segmentObserved.set(false)
+                                observedGets.clear()
                                 lastIframeMismatch = ""
-                                claimed.set(false)
+                                loggedPlaying = false
                                 vipPhase = 0
                                 awaitingPhase = -1
                                 phaseAttemptCount = 0
@@ -751,22 +784,41 @@ internal object FrembedVipWebView {
                                 }
                             }
 
-                            fun maybeFinishPlayback() {
-                                if (ended.get() || claimed.get() || !vipActivated.get() ||
-                                    !episodeConfirmed.get() || !iframeConfirmed.get() || vipPhase != 2) return
-                                // Final button clicked, OR the media itself is demonstrably
-                                // playing already (HLS segments / HTTP media Range requests).
-                                // Never treat a manifest preload alone as a skipped step.
-                                if (awaitingPhase != 2 && !segmentObserved.get()) return
-                                val selected = masterManifest.get() ?: firstManifest.get() ?: return
-                                val elapsed = SystemClock.uptimeMillis() - firstManifestAt.get()
-                                if (segmentObserved.get() || elapsed >= MANIFEST_CONFIRM_MS) {
-                                    if (claimed.compareAndSet(false, true)) {
-                                        Log.i(TAG, "Média VIP confirmé type=${selected.type} pour saison=${request.season} episode=${request.episode}")
-                                        vipPhase = 3
-                                        finish(selected)
+                            fun maybeFinishPlayback(player: JSONObject?): Boolean {
+                                if (ended.get() || !vipActivated.get() || !linkStepClicked.get() ||
+                                    !episodeConfirmed.get() || !iframeConfirmed.get()) return false
+                                if (player?.optBoolean("playing") == true) {
+                                    val url = player.optString("url")
+                                    val type = when (player.optString("type")) {
+                                        "hls" -> ExtractorLinkType.M3U8
+                                        "dash" -> ExtractorLinkType.DASH
+                                        "video" -> ExtractorLinkType.VIDEO
+                                        else -> null
+                                    }
+                                    val headers = observedGets[url]
+                                    // A readable GET in the playing frame also works when WebView
+                                    // omits the native request callback. Timing-only hints require it.
+                                    if (type != null && (headers != null || player.optBoolean("fromGet")) &&
+                                        isMediaUrl(Uri.parse(url))) {
+                                        Log.i(TAG, "Lecture VIP confirmée dans le lecteur TMDB ${request.tmdbId}, type=$type")
+                                        finish(makeMedia(url, type, headers))
+                                        return true
+                                    }
+                                    if (!loggedPlaying) {
+                                        loggedPlaying = true
+                                        Log.i(TAG, "Lecture VIP démarrée pour TMDB ${request.tmdbId}, en attente de la source HTTP")
                                     }
                                 }
+                                // Keep the network fallback for older embeds. Within the
+                                // identified player an MP4 fragment is not a standalone video.
+                                if (vipPhase != 2 || (awaitingPhase != 2 && !segmentObserved.get())) return false
+                                val selected = masterManifest.get() ?: firstManifest.get() ?: return false
+                                if (player != null && selected.type == ExtractorLinkType.VIDEO) return false
+                                if (!segmentObserved.get() &&
+                                    SystemClock.uptimeMillis() - firstManifestAt.get() < MANIFEST_CONFIRM_MS) return false
+                                Log.i(TAG, "Média VIP confirmé par le réseau, type=${selected.type}")
+                                finish(selected)
+                                return true
                             }
 
                             val polling = object : Runnable {
@@ -815,6 +867,7 @@ internal object FrembedVipWebView {
                                                     masterManifest.set(null)
                                                     firstManifestAt.set(0L)
                                                     segmentObserved.set(false)
+                                                    observedGets.clear()
                                                 }
                                             }
                                         }
@@ -844,6 +897,7 @@ internal object FrembedVipWebView {
                                                 masterManifest.set(null)
                                                 firstManifestAt.set(0L)
                                                 segmentObserved.set(false)
+                                                observedGets.clear()
                                             }
                                         }
                                         if (json?.optBoolean("found") == true) seenVipControl = true
@@ -855,13 +909,12 @@ internal object FrembedVipWebView {
                                                 "S${request.season} E${request.episode}, " +
                                                 "actuel E${json.optInt("playingEpisode", -1)}")
                                         }
-                                        val nextConfirmed = json?.optBoolean("nextConfirmed") == true
+                                        val player = json.optJSONObject("player")
+                                        if (maybeFinishPlayback(player)) return@evaluateJavascript
+                                        val nextConfirmed = json.optBoolean("nextConfirmed")
                                         if (nextConfirmed && awaitingPhase == vipPhase && vipPhase in 0..1 &&
                                             episodeLocked && episodeConfirmed.get()) {
                                             val done = vipPhase
-                                            // Preserve media observed after the intermediate VIP
-                                            // click. Some movie players auto-start before rendering
-                                            // the final button; only real media traffic proves that.
                                             vipPhase += 1
                                             awaitingPhase = -1
                                             phaseAttemptCount = 0
@@ -869,7 +922,8 @@ internal object FrembedVipWebView {
                                             lastTapControlId = ""
                                             lastTapStep = -1
                                             Log.i(TAG, "VIP étape $done confirmée par le DOM -> étape $vipPhase")
-                                        } else if (json?.optBoolean("found") == true && episodeLocked &&
+                                        } else if (player?.optBoolean("playing") != true &&
+                                            json.optBoolean("found") && episodeLocked &&
                                             episodeConfirmed.get() && json.optInt("step", -1) == vipPhase &&
                                             vipPhase in 0..2) {
                                             val step = vipPhase
@@ -907,8 +961,7 @@ internal object FrembedVipWebView {
                                                         }
                                                         awaitingPhase = step
                                                         phaseAttemptCount++
-                                                        // Capture begins after a verified selection and
-                                                        // a real VIP click, but playback requires all stages.
+                                                        // The click arms capture for the selected title.
                                                         vipActivated.set(true)
                                                         if (step == 1) previousLinkControlId = controlId
                                                         info.text = "Frembed VIP · ${describeStep(step)}"
@@ -937,14 +990,11 @@ internal object FrembedVipWebView {
                                             }
                                         }
                                         if (json.optBoolean("episodeReady")) episodeExpansionActive = false
-                                        if (!seenVipControl && !episodeLocked && !episodeExpansionActive &&
+                                        if (!seenVipControl && (request.type == "movie" || !episodeLocked) && !episodeExpansionActive &&
                                             now - pageSince > 9_000L && pageIndex + 1 < pages.size) {
                                             pageIndex++
                                             startPage()
                                         }
-                                        // Neither seeing a manifest nor a later button can advance
-                                        // the stage. Only its explicit acknowledgement may do so.
-                                        maybeFinishPlayback()
                                         // A missing/unselectable episode must not fall through to episode 1.
                                         if (!ended.get() && request.type == "tv" &&
                                             !episodeConfirmed.get() && !episodeExpansionActive &&
