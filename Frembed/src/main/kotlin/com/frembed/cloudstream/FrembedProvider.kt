@@ -878,28 +878,64 @@ class FrembedProvider : MainAPI() {
     private suspend fun fetchSeriesServers(
         request: FrembedPlaybackRequest,
     ): List<FrembedServer> {
-        val infoUrl = seriesInfoUrl(request) ?: return emptyList()
-        val pageUrl = seriesPageUrl(request) ?: return emptyList()
+        // Season flags may be stale. Always check actual server listings before
+        // falling back to the visible VIP browser (notably Dr. Stone season 4).
+        val referer = seriesCataloguePageUrls(request).firstOrNull()
+            ?: seriesPageUrl(request)
+            ?: "$mainUrl/"
+        val endpoints = listOfNotNull(
+            seriesApiUrl(request), // Current public endpoint, previously never used.
+            seriesInfoUrl(request), // Compatibility with older Frembed deployments.
+        ).distinct()
 
-        val response = runCatching {
-            app.get(
-                url = infoUrl,
-                headers = browserHeaders,
-                referer = pageUrl,
-                cacheTime = 0,
-            )
-        }.getOrNull() ?: return emptyList()
+        for (infoUrl in endpoints) {
+            val response = runCatching {
+                app.get(
+                    url = infoUrl,
+                    headers = browserHeaders,
+                    referer = referer,
+                    cacheTime = 0,
+                )
+            }.onFailure { error ->
+                Log.w(LOG_TAG, "Serveurs gratuits série: requête échouée", error)
+            }.getOrNull() ?: continue
 
-        if (!response.okhttpResponse.isSuccessful) {
-            Log.w(LOG_TAG, "Liste des serveurs inaccessible (HTTP ${response.code})")
-            response.body.close()
-            return emptyList()
+            if (!response.okhttpResponse.isSuccessful) {
+                Log.i(LOG_TAG, "Serveurs gratuits série HTTP ${response.code} route=${URI(infoUrl).path}")
+                response.body.close()
+                continue
+            }
+
+            val root = runCatching { JSONObject(response.text) }.getOrNull()
+                ?: continue
+            val servers = parseServers(root).ifEmpty {
+                listOfNotNull(root.optJSONObject("result"), root.optJSONObject("data"))
+                    .flatMap(::parseServers)
+                    .distinctBy(FrembedServer::url)
+            }
+            if (servers.isNotEmpty()) {
+                Log.i(LOG_TAG, "Serveurs gratuits série: ${servers.size} route=${URI(infoUrl).path}")
+                return servers
+            }
         }
 
-        val root = runCatching { JSONObject(response.text) }.getOrNull()
-            ?: return emptyList()
-
-        return parseServers(root)
+        // Some editions put the actual /api/stream?server=id:... addresses in
+        // the page's Next.js data rather than in a JSON server list. Only use
+        // links explicitly matching the requested TMDB / season / episode.
+        val embedded = runCatching { fetchSeriesStreamUrls(request) }
+            .onFailure { error -> Log.w(LOG_TAG, "Inspection HTML des lecteurs gratuits échouée", error) }
+            .getOrDefault(emptyList())
+        if (embedded.isNotEmpty()) {
+            Log.i(LOG_TAG, "Serveurs gratuits série: ${embedded.size} liens embarqués")
+        }
+        return embedded.mapIndexed { index, url ->
+            FrembedServer(
+                label = "Serveur ${index + 1}",
+                slug = "",
+                lang = "VF",
+                url = url,
+            )
+        }
     }
 
     private fun parseServers(root: JSONObject): List<FrembedServer> {
@@ -1143,43 +1179,40 @@ class FrembedProvider : MainAPI() {
         return result.toList()
     }
 
+    private fun seriesCataloguePageUrls(request: FrembedPlaybackRequest): List<String> {
+        val slug = request.slug?.takeIf { it.matches(Regex("[a-z0-9]+(?:-[a-z0-9]+)*")) }
+            ?: "cloudstream"
+        return listOf(
+            "$mainUrl/animes/tv/$slug/${request.tmdbId}",
+            "$mainUrl/tv-show/$slug/${request.tmdbId}",
+            "$mainUrl/tv-show/cloudstream/${request.tmdbId}",
+        ).distinct()
+    }
+
     private suspend fun fetchSeriesStreamUrls(
         request: FrembedPlaybackRequest,
     ): List<String> {
-        val pageUrl = seriesPageUrl(request) ?: return emptyList()
-        val embedUrl = seriesEmbedUrl(request) ?: return emptyList()
-
-        // Prime the same page that Chrome uses as Referer for /api/stream.
-        val pageResponse = runCatching {
-            app.get(
-                url = pageUrl,
-                headers = browserHeaders,
-                referer = "$mainUrl/",
-                cacheTime = 0,
-            )
-        }.getOrNull()
-
         val result = LinkedHashSet<String>()
+        val pages = seriesCataloguePageUrls(request) + listOfNotNull(seriesEmbedUrl(request))
 
-        if (pageResponse != null && pageResponse.okhttpResponse.code in 200..299) {
-            result += extractSeriesStreamUrls(pageUrl, pageResponse.text, request)
+        // Dr. Stone exposes every episode on the same catalogue page. The old
+        // /series?id=... navigation is not a valid series page on this site.
+        for (pageUrl in pages.distinct()) {
+            val response = runCatching {
+                app.get(
+                    url = pageUrl,
+                    headers = browserHeaders,
+                    referer = "$mainUrl/",
+                    cacheTime = 0,
+                )
+            }.getOrNull() ?: continue
+            if (!response.okhttpResponse.isSuccessful) {
+                response.body.close()
+                continue
+            }
+            result += extractSeriesStreamUrls(pageUrl, response.text, request)
+            if (result.isNotEmpty()) break
         }
-
-        // Some Frembed builds serialize the server ids in the embed route
-        // rather than the /series page, so inspect both official player pages.
-        val embedResponse = runCatching {
-            app.get(
-                url = embedUrl,
-                headers = browserHeaders,
-                referer = pageUrl,
-                cacheTime = 0,
-            )
-        }.getOrNull()
-
-        if (embedResponse != null && embedResponse.okhttpResponse.code in 200..299) {
-            result += extractSeriesStreamUrls(embedUrl, embedResponse.text, request)
-        }
-
         return result.toList()
     }
 
@@ -1729,12 +1762,13 @@ class FrembedProvider : MainAPI() {
             ?: throw ErrorLoadingException("Données Frembed invalides")
         ensureFrembedDomain()
 
-        // The free resolver and VIP browser are independent. Never suppress VIP
-        // solely because a free server list is empty or a free extractor fails.
+        // Free sources have priority. A visible VIP WebView must never pop up
+        // just to collect an optional additional source after a free one succeeded.
+        // For TV, never trust a possibly stale per-episode free=false flag:
+        // probe the actual server list (Voe can exist even if metadata says no).
         var found = false
-        if (request.players.free == false) {
-            Log.i(LOG_TAG, "Lecteur gratuit absent: recherche gratuite ignorée pour ${request.type} " +
-                "tmdb=${request.tmdbId} saison=${request.season} episode=${request.episode}")
+        if (request.players.free == false && request.type == "movie") {
+            Log.i(LOG_TAG, "Lecteur gratuit film absent: recherche ignorée pour tmdb=${request.tmdbId}")
         } else if (request.type == "movie") {
             val servers = runCatching { fetchMovieServers(request.tmdbId) }
                 .getOrElse { error ->
@@ -1756,6 +1790,8 @@ class FrembedProvider : MainAPI() {
                     Log.w(LOG_TAG, "Recherche gratuite série échouée", error)
                     emptyList()
                 }
+            Log.i(LOG_TAG, "Gratuit série tmdb=${request.tmdbId} " +
+                "S${request.season}E${request.episode}: ${servers.size} serveur(s), freeFlag=${request.players.free}")
             for (server in servers) {
                 val emitted = runCatching {
                     emitSeriesServer(server, request, subtitleCallback, callback)
@@ -1763,13 +1799,18 @@ class FrembedProvider : MainAPI() {
                     Log.w(LOG_TAG, "Extraction gratuite série échouée", error)
                     false
                 }
+                Log.i(LOG_TAG, "Gratuit série serveur=${server.label.take(35)} " +
+                    "hôte=${hostName(server.url)} sourceÉmise=$emitted")
                 found = emitted || found
             }
         }
 
-        // VIP is offered only for items not explicitly marked unavailable.
-        // Metadata can be missing or stale, so unknown is allowed.
-        if (request.players.vip != false) {
+        if (found) Log.i(LOG_TAG, "Source gratuite trouvée: navigateur VIP non démarré")
+
+        // VIP is a fallback, not an unconditional second player. In particular,
+        // do not open a browser for Dr. Stone S4 when Voe has emitted a link.
+        // Metadata can be missing or stale, so unknown VIP is allowed.
+        if (!found && request.players.vip != false) {
             val vip = runCatching { FrembedVipWebView.resolve(mainUrl, request) }
                 .onFailure { error ->
                     Log.w(LOG_TAG, "Résolution VIP navigateur échouée", error)
