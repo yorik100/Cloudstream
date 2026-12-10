@@ -1732,7 +1732,10 @@ class FrembedProvider : MainAPI() {
         // The free resolver and VIP browser are independent. Never suppress VIP
         // solely because a free server list is empty or a free extractor fails.
         var found = false
-        if (request.type == "movie") {
+        if (request.players.free == false) {
+            Log.i(LOG_TAG, "Lecteur gratuit absent: recherche gratuite ignorée pour ${request.type} " +
+                "tmdb=${request.tmdbId} saison=${request.season} episode=${request.episode}")
+        } else if (request.type == "movie") {
             val servers = runCatching { fetchMovieServers(request.tmdbId) }
                 .getOrElse { error ->
                     Log.w(LOG_TAG, "Recherche gratuite film échouée", error)

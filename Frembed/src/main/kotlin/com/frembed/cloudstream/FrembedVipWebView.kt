@@ -122,13 +122,15 @@ internal object FrembedVipWebView {
                 "$mainUrl/films?id=$id",
             ).distinct()
         }
-        val season = request.season ?: return emptyList()
-        val episode = request.episode ?: return emptyList()
-        val suffix = "?sa=$season&epi=$episode"
+        request.season ?: return emptyList()
+        request.episode ?: return emptyList()
+        // The website selects episodes inside the series page. /series?id=...
+        // produces a 404/redirect for some titles, and adding ?epi=2 to the
+        // catalogue page does not select episode 2. Open the catalogue itself,
+        // then select and confirm the requested episode in its UI.
         return listOf(
-            "$mainUrl/series?id=$id&sa=$season&epi=$episode",
-            "$mainUrl/animes/tv/$slug/$id$suffix",
-            "$mainUrl/tv-show/$slug/$id$suffix",
+            "$mainUrl/animes/tv/$slug/$id",
+            "$mainUrl/tv-show/$slug/$id",
         ).distinct()
     }
 
@@ -236,6 +238,8 @@ internal object FrembedVipWebView {
                             var seenVipControl = false
                             val claimed = AtomicBoolean(false)
                             val vipActivated = AtomicBoolean(false)
+                            // Never return a manifest for episode 1 when episode 2 was requested.
+                            val episodeConfirmed = AtomicBoolean(request.type == "movie")
                             val firstManifest = AtomicReference<Media?>(null)
                             val masterManifest = AtomicReference<Media?>(null)
                             var selectionScheduled = false
@@ -243,7 +247,8 @@ internal object FrembedVipWebView {
                             fun describeStep(step: Int): String = when (step) {
                                 0 -> "Lecteur VIP"
                                 1 -> "Voir une publicité / Clique pour le lien"
-                                else -> "Lancer la vidéo / Clique pour le lien"
+                                2 -> "Lancer la vidéo / Clique pour le lien"
+                                else -> "Sélection de l’épisode ${request.episode}"
                             }
 
                             fun makeMedia(req: WebResourceRequest): Media {
@@ -274,7 +279,7 @@ internal object FrembedVipWebView {
                                 override fun shouldInterceptRequest(
                                     view: WebView?, request: WebResourceRequest?,
                                 ): android.webkit.WebResourceResponse? {
-                                    if (request != null && vipActivated.get()) {
+                                    if (request != null && vipActivated.get() && episodeConfirmed.get()) {
                                         val uri = request.url
                                         val path = uri.path.orEmpty().lowercase()
                                         if (isManifest(uri.toString())) {
@@ -356,6 +361,37 @@ internal object FrembedVipWebView {
                                         st.visibility!=='hidden' && !e.disabled &&
                                         e.getAttribute('aria-disabled')!=='true';
                                   };
+                                  const expectedEpisode = ${request.episode ?: 0};
+                                  const expectedSeason = ${request.season ?: 0};
+                                  // Site episodes are buttons like "E02 E02 VIP Épisode 2";
+                                  // the selected button includes "EN LECTURE".
+                                  // Do not assume ?epi=2 changes the player: it doesn't.
+                                  const episodeButtons = buttons.map(e=>({e,t:normalize(
+                                    e.innerText||e.textContent||e.value||e.getAttribute('aria-label'))}))
+                                    .filter(x=>visible(x.e))
+                                    .map(x=>({...x,m:x.t.match(/^e\s*0*(\d+)(?=\s|$)/)}))
+                                    .filter(x=>x.m);
+                                  if (expectedEpisode>0) {
+                                    const target=episodeButtons.find(x=>Number(x.m[1])===expectedEpisode);
+                                    if (!target) return JSON.stringify({found:false,reason:'episode_missing',
+                                      requested:expectedEpisode,season:expectedSeason,
+                                      listed:episodeButtons.slice(0,40).map(x=>Number(x.m[1]))});
+                                    const active=/\ben lecture\b/.test(target.t)||
+                                      target.e.getAttribute('aria-current')==='true'||
+                                      target.e.getAttribute('aria-selected')==='true'||
+                                      target.e.getAttribute('data-state')==='active';
+                                    if (!active) {
+                                      const r=target.e.getBoundingClientRect();
+                                      if (r.bottom<0 || r.top>window.innerHeight) {
+                                        target.e.scrollIntoView({block:'center',behavior:'instant'});
+                                        return JSON.stringify({found:true,step:-1,reason:'scroll_episode'});
+                                      }
+                                      return JSON.stringify({found:true,step:3,
+                                        requested:expectedEpisode,season:expectedSeason,
+                                        x:r.left+r.width/2,y:r.top+r.height/2,
+                                        vw:window.innerWidth,vh:window.innerHeight});
+                                    }
+                                  }
                                   const patterns = [
                                     /^(lecteur vip|vip)$/,
                                     /^(voir une publicite|clique pour le lien|continuer pour le lien)$/,
@@ -378,6 +414,8 @@ internal object FrembedVipWebView {
                                     return JSON.stringify({found:true,step:-1});
                                   }
                                   return JSON.stringify({found:true,step:stage,
+                                    episodeReady:expectedEpisode>0,
+                                    requested:expectedEpisode,
                                     x:r.left+r.width/2,y:r.top+r.height/2,
                                     vw:window.innerWidth,vh:window.innerHeight});
                                 })();
@@ -387,6 +425,7 @@ internal object FrembedVipWebView {
                                 if (pageIndex >= pages.size || ended.get()) return
                                 seenVipControl = false
                                 vipActivated.set(false)
+                                episodeConfirmed.set(request.type == "movie")
                                 firstManifest.set(null)
                                 masterManifest.set(null)
                                 selectionScheduled = false
@@ -422,9 +461,14 @@ internal object FrembedVipWebView {
                                             JSONObject(JSONTokener(result).nextValue() as String)
                                         }.getOrNull()
                                         if (json?.optBoolean("found") == true) {
-                                            seenVipControl = true
                                             val step = json.optInt("step", -1)
-                                            if (step in 0..2) {
+                                            if (json.optBoolean("episodeReady") && !episodeConfirmed.getAndSet(true)) {
+                                                Log.i(TAG, "Épisode VIP sélectionné : saison=${request.season} épisode=${request.episode}")
+                                            }
+                                            // Selecting a numbered episode must happen before any VIP click.
+                                            if (step == 3) episodeConfirmed.set(false)
+                                            if (step != 3 && step >= 0) seenVipControl = true
+                                            if (step in 0..3) {
                                                 // Avoid repeated ad clicks / duplicate navigations.
                                                 if (step != lastTapStep) stepAttempts = 0
                                                 val delay = if (step == lastTapStep) 12_000L else 1_000L
@@ -449,6 +493,17 @@ internal object FrembedVipWebView {
                                         } else if (!seenVipControl && now - pageSince > 13_000L && pageIndex + 1 < pages.size) {
                                             pageIndex++
                                             startPage()
+                                        }
+                                        // A missing/unselectable episode must not fall through to episode 1.
+                                        if (!ended.get() && request.type == "tv" &&
+                                            !episodeConfirmed.get() && now - pageSince > 28_000L) {
+                                            if (pageIndex + 1 < pages.size) {
+                                                pageIndex++
+                                                startPage()
+                                            } else {
+                                                Log.w(TAG, "Épisode VIP ${request.season}x${request.episode} introuvable ou non sélectionnable")
+                                                finish(null)
+                                            }
                                         }
                                     }
                                     handler.postDelayed(this, POLL_MS)
