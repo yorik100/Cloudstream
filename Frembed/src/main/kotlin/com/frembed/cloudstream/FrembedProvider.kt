@@ -30,6 +30,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
@@ -1773,10 +1775,21 @@ class FrembedProvider : MainAPI() {
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
-    ): Boolean = coroutineScope {
+    ): Boolean = supervisorScope {
         val request = FrembedPlaybackRequest.decode(data)
             ?: throw ErrorLoadingException("Données Frembed invalides")
-        ensureFrembedDomain()
+        // An intermittent KeepLink/config timeout should not masquerade as an
+        // immediate "no playable links" result. Retry discovery once without
+        // guessing or hardcoding an alternate Frembed domain.
+        try {
+            ensureFrembedDomain()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w(LOG_TAG, "Résolution du domaine échouée, seconde tentative", error)
+            delay(1_000L)
+            ensureFrembedDomain()
+        }
 
         // CloudStream consumes each callback while loadLinks is still running.
         // Never delay an already resolved VIP behind failing free extractors.
@@ -1798,40 +1811,17 @@ class FrembedProvider : MainAPI() {
             synchronized(callbackLock) { subtitleCallback(subtitle) }
         }
 
-        // The VIP job PUBLISHES its result itself, instead of awaiting the
-        // entire free loop before calling CloudStream's callback (v53 bug).
+        // Resolve VIP INDEPENDENTLY of all free servers and of cached availability.
+        // On Dr. Stone and other series the cached free/vip flags may be false
+        // even though the episode's VIP player loads successfully in the DOM.
+        // A negative metadata response (or an HTTP failure checking it) must
+        // NEVER terminate link resolution after a few seconds. Only the real
+        // WebView/confirmed player may emit a VIP source.
         val vipJob = async {
-            val vipAvailable = if (request.players.vip == true) true else {
-                // Older cached metadata can incorrectly say VIP=false even
-                // when the title page has a working VIP button. Recheck only
-                // this title/episode; free extractors continue independently.
-                val fresh = if (request.type == "movie") {
-                    fetchVipAvailability(request.tmdbId, "movie")
-                } else {
-                    val season = request.season
-                    val episode = request.episode
-                    if (season != null && episode != null)
-                        fetchSeasonAvailability(request.tmdbId, season)?.get(episode)?.vip
-                    else null
-                }
-                if (fresh == true && request.players.vip == false) {
-                    Log.i(LOG_TAG, "VIP présent malgré l'ancien indicateur false, tmdb=${request.tmdbId}")
-                }
-                fresh == true
-            }
-            if (!vipAvailable) {
-                Log.i(LOG_TAG, "Lecteur VIP indisponible pour l'élément sélectionné")
-                false
-            } else {
-                Log.i(LOG_TAG, "Recherche VIP indépendante S${request.season}E${request.episode}")
-                val vip = try {
-                    FrembedVipWebView.resolve(mainUrl, request)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    Log.w(LOG_TAG, "Résolution VIP en arrière-plan échouée", error)
-                    null
-                }
+            try {
+                Log.i(LOG_TAG, "Recherche VIP démarrée sans filtrage des métadonnées " +
+                    "S${request.season}E${request.episode}, vipCache=${request.players.vip}")
+                val vip = FrembedVipWebView.resolve(mainUrl, request)
                 if (vip != null) {
                     liveLinkCallback(newExtractorLink(
                         source = "Frembed VIP",
@@ -1843,7 +1833,17 @@ class FrembedProvider : MainAPI() {
                         headers = vip.headers
                     })
                     true
-                } else false
+                } else {
+                    Log.i(LOG_TAG, "VIP non obtenu à l'issue de la résolution réelle " +
+                        "S${request.season}E${request.episode}")
+                    false
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                // A VIP failure is not allowed to cancel the free job.
+                Log.w(LOG_TAG, "Résolution VIP en arrière-plan échouée", error)
+                false
             }
         }
 
@@ -1892,8 +1892,18 @@ class FrembedProvider : MainAPI() {
         // Keep both jobs attached to the caller, not detached background work.
         // The source callbacks fire WHEN each result arrives, regardless of
         // which job finishes first; cancellation closes the WebView as before.
+        // These waits keep both jobs attached to this loadLinks invocation.
+        // Their callbacks were already emitted independently on success.
         vipJob.await()
-        freeJob.await()
+        try {
+            freeJob.await()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            // Even an unexpected exception from one free task must not turn a
+            // successfully published VIP source into a global loadLinks error.
+            Log.w(LOG_TAG, "Résolution gratuite échouée après le VIP", error)
+        }
         emittedAny.get()
     }
 }

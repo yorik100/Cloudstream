@@ -52,8 +52,13 @@ import kotlin.coroutines.resume
 internal object FrembedVipWebView {
     private const val TAG = "FrembedVIP"
     private const val TIMEOUT_MS = 110_000L
-    private const val MAX_ATTEMPTS = 3
+    // A temporary missing Activity or a transient React page is not proof
+    // that the selected episode has no VIP source. Keep a bounded, real retry
+    // budget instead of returning "no links" after 2-3 immediate failures.
+    private const val MAX_ATTEMPTS = 5
     private const val FIRST_RETRY_DELAY_MS = 1_000L
+    private const val MAX_RETRY_DELAY_MS = 4_000L
+    private const val ACTIVITY_READY_WAIT_MS = 12_000L
     // Short UI polling while the temporary WebView is active. The website still
     // controls when each button becomes available; no server waits are skipped.
     // Check at 50 ms intervals so short click/retry delays can actually apply.
@@ -419,6 +424,23 @@ internal object FrembedVipWebView {
                 withContext(Dispatchers.Main) {
                     val pages = playbackPages(mainUrl, request)
                     val firstPage = pages.firstOrNull() ?: return@withContext null
+                    // loadLinks can start while CloudStream is still creating its
+                    // player Activity. In v60 this returned null immediately, and
+                    // three short retries could trigger "Aucun lien trouvé".
+                    val activityReady = withTimeoutOrNull(ACTIVITY_READY_WAIT_MS) {
+                        var ready = false
+                        while (!ready) {
+                            val host = activity()?.takeUnless { it.isFinishing || it.isDestroyed }
+                            ready = host?.findViewById<FrameLayout>(android.R.id.content)
+                                ?.isAttachedToWindow == true
+                            if (!ready) delay(150L)
+                        }
+                        true
+                    } == true
+                    if (!activityReady) {
+                        Log.w(TAG, "Impossible de trouver une Activity attachée après attente")
+                        return@withContext null
+                    }
                     suspend fun attempt(pageUrl: String, alternate: String?): AttemptResult = suspendCancellableCoroutine { continuation ->
                         val handler = Handler(Looper.getMainLooper())
                         val ended = AtomicBoolean(false)
@@ -461,14 +483,14 @@ internal object FrembedVipWebView {
                             val activity = activity()?.takeUnless { it.isFinishing }
                             if (activity == null) {
                                 Log.w(TAG, "Activity indisponible pour le navigateur VIP")
-                                finish(null)
+                                finish(null, alternate)
                                 return@suspendCancellableCoroutine
                             }
 
                             val parent = activity.findViewById<FrameLayout>(android.R.id.content)
                             if (parent == null || !parent.isAttachedToWindow) {
                                 Log.w(TAG, "Conteneur CloudStream non disponible pour le VIP invisible")
-                                finish(null)
+                                finish(null, alternate)
                                 return@suspendCancellableCoroutine
                             }
                             // Used only for internal progress messages. No visible status bar
@@ -1076,7 +1098,10 @@ internal object FrembedVipWebView {
                                                 "S${request.season} E${request.episode}, observé " +
                                                 "S${json.optInt("playingSeason", -1)} " +
                                                 "E${json.optInt("playingEpisode", -1)}")
-                                            finish(null)
+                                            // Wrong episode is a failed attempt, not a reason to
+                                            // stop all remaining VIP attempts. The strict selection
+                                            // check stays active on every retry.
+                                            stalled("mauvais épisode ou saison")
                                             return@evaluateScan
                                         }
                                         // Never latch episodeReady from a prior scan. The DOM is
@@ -1231,7 +1256,7 @@ internal object FrembedVipWebView {
                         page = nextPage
                         Log.i(TAG, "Relance VIP ${number + 1}/$MAX_ATTEMPTS dans ${retryDelayMs} ms")
                         delay(retryDelayMs)
-                        retryDelayMs *= 2
+                        retryDelayMs = (retryDelayMs * 2).coerceAtMost(MAX_RETRY_DELAY_MS)
                     }
                     null
                 }
