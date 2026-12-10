@@ -39,7 +39,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
-class FrembedProvider : MainAPI() {
+class FrembedProvider(private val notifyVip: (String) -> Unit = {}) : MainAPI() {
     private companion object {
         const val CATALOGUE_CACHE_SECONDS = 60
         const val CATALOGUE_TIMEOUT_SECONDS = 10L
@@ -1718,14 +1718,29 @@ class FrembedProvider : MainAPI() {
         if (request.players.free == false) {
             Log.i(LOG_TAG, "Disponibilité gratuite mémorisée négative : vérification des sources actuelles")
         }
+        // A single, explicitly supplied URL trial is independent of the free path.
+        // A refused response never becomes a playback link.
+        val vipTrial = FrembedVipTrial.probe(request)
+        var found = false
+        if (vipTrial != null) {
+            notifyVip("Frembed VIP · ${vipTrial.status}")
+            vipTrial.url?.let { url ->
+                callback(newExtractorLink(
+                    source = "Frembed",
+                    name = "Frembed · VIP (essai natif)",
+                    url = url,
+                    type = ExtractorLinkType.M3U8,
+                ) {
+                    referer = ""
+                    headers = emptyMap()
+                })
+                found = true
+            }
+        }
         ensureFrembedDomain()
 
         if (request.type == "movie") {
             val servers = fetchMovieServers(request.tmdbId)
-            if (servers.isEmpty()) return false
-
-            var found = false
-
             for (server in servers) {
                 val emitted = emitMovieServer(
                     server = server,
@@ -1733,28 +1748,20 @@ class FrembedProvider : MainAPI() {
                     subtitleCallback = subtitleCallback,
                     callback = callback,
                 )
-
                 found = emitted || found
             }
-
-            return found
+        } else {
+            val servers = fetchSeriesServers(request)
+            for (server in servers) {
+                val emitted = emitSeriesServer(
+                    server = server,
+                    request = request,
+                    subtitleCallback = subtitleCallback,
+                    callback = callback,
+                )
+                found = emitted || found
+            }
         }
-
-        val servers = fetchSeriesServers(request)
-        if (servers.isEmpty()) return false
-
-        var found = false
-
-        for (server in servers) {
-            val emitted = emitSeriesServer(
-                server = server,
-                request = request,
-                subtitleCallback = subtitleCallback,
-                callback = callback,
-            )
-            found = emitted || found
-        }
-
         return found
     }
 }
