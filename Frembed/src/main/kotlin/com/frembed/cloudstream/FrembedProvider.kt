@@ -1811,32 +1811,50 @@ class FrembedProvider : MainAPI() {
             synchronized(callbackLock) { subtitleCallback(subtitle) }
         }
 
-        // Resolve VIP INDEPENDENTLY of all free servers and of cached availability.
-        // On Dr. Stone and other series the cached free/vip flags may be false
-        // even though the episode's VIP player loads successfully in the DOM.
-        // A negative metadata response (or an HTTP failure checking it) must
-        // NEVER terminate link resolution after a few seconds. Only the real
-        // WebView/confirmed player may emit a VIP source.
+        // Trust an explicit VIP=false published by Frembed for this exact item.
+        // An unknown flag is NOT equivalent to false: check the official site
+        // endpoint once before deciding. If that check is unavailable, retain
+        // the v61 resilience (attempt the player rather than inventing 'absent').
+        // The free resolver remains independent and runs concurrently.
         val vipJob = async {
             try {
-                Log.i(LOG_TAG, "Recherche VIP démarrée sans filtrage des métadonnées " +
-                    "S${request.season}E${request.episode}, vipCache=${request.players.vip}")
-                val vip = FrembedVipWebView.resolve(mainUrl, request)
-                if (vip != null) {
-                    liveLinkCallback(newExtractorLink(
-                        source = "Frembed VIP",
-                        name = "Frembed · VIP",
-                        url = vip.url,
-                        type = vip.type,
-                    ) {
-                        referer = vip.referer
-                        headers = vip.headers
-                    })
-                    true
-                } else {
-                    Log.i(LOG_TAG, "VIP non obtenu à l'issue de la résolution réelle " +
-                        "S${request.season}E${request.episode}")
+                val siteVip = when (request.players.vip) {
+                    true -> true
+                    false -> false
+                    null -> if (request.type == "movie") {
+                        fetchVipAvailability(request.tmdbId, "movie")
+                    } else {
+                        val season = request.season
+                        val episode = request.episode
+                        if (season != null && episode != null) {
+                            fetchSeasonAvailability(request.tmdbId, season)?.get(episode)?.vip
+                        } else null
+                    }
+                }
+                if (siteVip == false) {
+                    Log.i(LOG_TAG, "Aucun VIP annoncé par Frembed : WebView non lancée " +
+                        "tmdb=${request.tmdbId} S${request.season}E${request.episode}")
                     false
+                } else {
+                    Log.i(LOG_TAG, "Recherche VIP autorisée (disponibilité=$siteVip) " +
+                        "S${request.season}E${request.episode}")
+                    val vip = FrembedVipWebView.resolve(mainUrl, request)
+                    if (vip != null) {
+                        liveLinkCallback(newExtractorLink(
+                            source = "Frembed VIP",
+                            name = "Frembed · VIP",
+                            url = vip.url,
+                            type = vip.type,
+                        ) {
+                            referer = vip.referer
+                            headers = vip.headers
+                        })
+                        true
+                    } else {
+                        Log.i(LOG_TAG, "VIP non obtenu à l'issue de la résolution réelle " +
+                            "S${request.season}E${request.episode}")
+                        false
+                    }
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -1847,7 +1865,7 @@ class FrembedProvider : MainAPI() {
             }
         }
 
-        // Fetch the free server list while the VIP WebView is already active.
+        // Fetch free servers independently whether VIP was launched or skipped.
         // Each free server is independent, too: a dead host must not hold back
         // a working host that has completed its own resolution.
         val freeJob = async {
