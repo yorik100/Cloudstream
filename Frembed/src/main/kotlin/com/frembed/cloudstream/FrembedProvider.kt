@@ -1869,8 +1869,13 @@ class FrembedProvider : MainAPI() {
         // Each free server is independent, too: a dead host must not hold back
         // a working host that has completed its own resolution.
         val freeJob = async {
-            if (request.players.free == false && request.type == "movie") {
-                Log.i(LOG_TAG, "Lecteur gratuit film absent: recherche ignorée pour tmdb=${request.tmdbId}")
+            // hasLinks=false comes from the specific film/episode availability.
+            // Do not probe a non-existent free source and keep loadLinks open
+            // after its only VIP link has already been published. This used to
+            // skip free only for movies, leaving TV episodes needlessly loading.
+            if (request.players.free == false) {
+                Log.i(LOG_TAG, "Aucun lecteur gratuit annoncé pour " +
+                    "tmdb=${request.tmdbId} S${request.season}E${request.episode}: recherche ignorée")
             } else {
                 val servers = try {
                     if (request.type == "movie") fetchMovieServers(request.tmdbId)
