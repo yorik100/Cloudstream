@@ -1,4 +1,4 @@
-version = 38
+version = 40
 
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
@@ -11,7 +11,7 @@ dependencies {
 }
 
 cloudstream {
-    description = "Frembed · Lecture native des sources compatibles"
+    description = "Frembed · Lecture native gratuite et VIP via WebView temporaire"
     authors = listOf("yorik100")
     status = 3
     tvTypes = listOf("Movie", "TvSeries")

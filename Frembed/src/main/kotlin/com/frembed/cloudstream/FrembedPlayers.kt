@@ -11,7 +11,7 @@ data class FrembedPlayers(val free: Boolean? = null, val vip: Boolean? = null) {
     internal fun describeNativeAvailability(description: String?): String? {
         if (free != false || vip != true) return description
         return listOfNotNull(
-            "Lecture native indisponible. Frembed propose uniquement son lecteur web VIP.",
+            "La source VIP nécessite l’ouverture temporaire du lecteur intégré.",
             description?.takeIf { it.isNotBlank() },
         ).joinToString("\n\n")
     }

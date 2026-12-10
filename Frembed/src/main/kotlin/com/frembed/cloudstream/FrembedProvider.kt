@@ -39,7 +39,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
-class FrembedProvider(private val notifyVip: (String) -> Unit = {}) : MainAPI() {
+class FrembedProvider : MainAPI() {
     private companion object {
         const val CATALOGUE_CACHE_SECONDS = 60
         const val CATALOGUE_TIMEOUT_SECONDS = 10L
@@ -465,6 +465,14 @@ class FrembedProvider(private val notifyVip: (String) -> Unit = {}) : MainAPI() 
             """(?i)\b${Regex.escape(name)}\s*=\s*[\"']([^\"']*)[\"']""",
         ).find(tag)?.groupValues?.getOrNull(1)
 
+    private fun titleToSlug(title: String): String =
+        java.text.Normalizer.normalize(title, java.text.Normalizer.Form.NFD)
+            .replace(Regex("[\u0300-\u036f]"), "")
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9]+"), "-")
+            .trim('-')
+            .ifBlank { "cloudstream" }
+
     private fun slugToTitle(slug: String): String =
         runCatching { URLDecoder.decode(slug, "UTF-8") }
             .getOrDefault(slug)
@@ -602,6 +610,8 @@ class FrembedProvider(private val notifyVip: (String) -> Unit = {}) : MainAPI() 
                 tmdbId = tmdbId,
                 type = "movie",
                 players = fetchMoviePlayers(tmdbId),
+                slug = publicItem?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+                    ?: titleToSlug(title),
             )
 
             newMovieLoadResponse(
@@ -658,7 +668,11 @@ class FrembedProvider(private val notifyVip: (String) -> Unit = {}) : MainAPI() 
                     } else {
                         FrembedPlayers(free = fetchSeriesServers(request).isNotEmpty())
                     }
-                    val playback = request.copy(players = players)
+                    val playback = request.copy(
+                        players = players,
+                        slug = publicItem?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+                            ?: titleToSlug(title),
+                    )
                     val availableOnFrembed = players.available
 
                     if (availableOnFrembed) {
@@ -1713,53 +1727,63 @@ class FrembedProvider(private val notifyVip: (String) -> Unit = {}) : MainAPI() 
     ): Boolean {
         val request = FrembedPlaybackRequest.decode(data)
             ?: throw ErrorLoadingException("Données Frembed invalides")
-        // Availability metadata may be stale (including saved favorites).
-        // Actual free sources from the current API remain authoritative.
-        if (request.players.free == false) {
-            Log.i(LOG_TAG, "Disponibilité gratuite mémorisée négative : vérification des sources actuelles")
-        }
-        // A single, explicitly supplied URL trial is independent of the free path.
-        // A refused response never becomes a playback link.
-        val vipTrial = FrembedVipTrial.probe(request)
-        var found = false
-        if (vipTrial != null) {
-            notifyVip("Frembed VIP · ${vipTrial.status}")
-            vipTrial.url?.let { url ->
-                callback(newExtractorLink(
-                    source = "Frembed",
-                    name = "Frembed · VIP (essai natif)",
-                    url = url,
-                    type = ExtractorLinkType.M3U8,
-                ) {
-                    referer = ""
-                    headers = emptyMap()
-                })
-                found = true
-            }
-        }
         ensureFrembedDomain()
 
+        // The free resolver and VIP browser are independent. Never suppress VIP
+        // solely because a free server list is empty or a free extractor fails.
+        var found = false
         if (request.type == "movie") {
-            val servers = fetchMovieServers(request.tmdbId)
+            val servers = runCatching { fetchMovieServers(request.tmdbId) }
+                .getOrElse { error ->
+                    Log.w(LOG_TAG, "Recherche gratuite film échouée", error)
+                    emptyList()
+                }
             for (server in servers) {
-                val emitted = emitMovieServer(
-                    server = server,
-                    tmdbId = request.tmdbId,
-                    subtitleCallback = subtitleCallback,
-                    callback = callback,
-                )
+                val emitted = runCatching {
+                    emitMovieServer(server, request.tmdbId, subtitleCallback, callback)
+                }.getOrElse { error ->
+                    Log.w(LOG_TAG, "Extraction gratuite film échouée", error)
+                    false
+                }
                 found = emitted || found
             }
         } else {
-            val servers = fetchSeriesServers(request)
+            val servers = runCatching { fetchSeriesServers(request) }
+                .getOrElse { error ->
+                    Log.w(LOG_TAG, "Recherche gratuite série échouée", error)
+                    emptyList()
+                }
             for (server in servers) {
-                val emitted = emitSeriesServer(
-                    server = server,
-                    request = request,
-                    subtitleCallback = subtitleCallback,
-                    callback = callback,
-                )
+                val emitted = runCatching {
+                    emitSeriesServer(server, request, subtitleCallback, callback)
+                }.getOrElse { error ->
+                    Log.w(LOG_TAG, "Extraction gratuite série échouée", error)
+                    false
+                }
                 found = emitted || found
+            }
+        }
+
+        // VIP is offered only for items not explicitly marked unavailable.
+        // Metadata can be missing or stale, so unknown is allowed.
+        if (request.players.vip != false) {
+            val vip = runCatching { FrembedVipWebView.resolve(mainUrl, request) }
+                .onFailure { error ->
+                    Log.w(LOG_TAG, "Résolution VIP navigateur échouée", error)
+                }.getOrNull()
+            if (vip != null) {
+                callback(
+                    newExtractorLink(
+                        source = "Frembed VIP",
+                        name = "Frembed · VIP",
+                        url = vip.url,
+                        type = ExtractorLinkType.M3U8,
+                    ) {
+                        referer = vip.referer
+                        headers = vip.headers
+                    },
+                )
+                found = true
             }
         }
         return found

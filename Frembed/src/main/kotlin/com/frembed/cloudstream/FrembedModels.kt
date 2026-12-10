@@ -9,6 +9,7 @@ data class FrembedPlaybackRequest(
     val season: Int? = null,
     val episode: Int? = null,
     val players: FrembedPlayers = FrembedPlayers(),
+    val slug: String? = null,
 ) {
     fun encode(): String {
         val values = linkedMapOf(
@@ -17,6 +18,8 @@ data class FrembedPlaybackRequest(
         )
         season?.let { values["season"] = it.toString() }
         episode?.let { values["episode"] = it.toString() }
+        slug?.takeIf { it.matches(Regex("[a-z0-9]+(?:-[a-z0-9]+)*")) }
+            ?.let { values["slug"] = it }
 
         players.free?.let { values["free"] = it.toString() }
         players.vip?.let { values["vip"] = it.toString() }
@@ -56,6 +59,7 @@ data class FrembedPlaybackRequest(
                     free = values["free"]?.toBooleanStrictOrNull(),
                     vip = values["vip"]?.toBooleanStrictOrNull(),
                 ),
+                slug = values["slug"]?.takeIf { it.matches(Regex("[a-z0-9]+(?:-[a-z0-9]+)*")) },
             )
         }
 
