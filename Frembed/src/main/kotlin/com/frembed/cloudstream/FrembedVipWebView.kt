@@ -52,27 +52,25 @@ import kotlin.coroutines.resume
 internal object FrembedVipWebView {
     private const val TAG = "FrembedVIP"
     private const val TIMEOUT_MS = 110_000L
-    private const val MAX_ATTEMPTS = 5
-    private const val FIRST_RETRY_DELAY_MS = 500L
+    private const val MAX_ATTEMPTS = 3
+    private const val FIRST_RETRY_DELAY_MS = 1_000L
     // Short UI polling while the temporary WebView is active. The website still
     // controls when each button becomes available; no server waits are skipped.
     // Check at 50 ms intervals so short click/retry delays can actually apply.
     private const val POLL_MS = 50L
     private const val FIRST_POLL_MS = 50L
-    // Different button: 5 ms after previous tap. Same button: retry after 250 ms.
-    private const val NEW_CONTROL_DELAY_MS = 5L
+    // The site often renders its next VIP screen asynchronously. Retries must
+    // not repeatedly re-click a React control before it has settled.
+    private const val NEW_CONTROL_DELAY_MS = 100L
     private const val RETRY_EPISODE_MS = 250L
-    private const val RETRY_VIP_MS = 250L
-    // Previously 15 clicks exhausted in a few seconds, but the code then
-    // waited silently until the 30s stage deadline. Recover the WebView
-    // promptly if none of those clicks changed the site state.
-    private const val RETRY_AFTER_EXHAUSTED_CLICKS_MS = 1_500L
+    private const val RETRY_VIP_MS = 1_000L
+    private const val RETRY_FINAL_MS = 2_000L
     private const val MANIFEST_CONFIRM_MS = 2_000L
-    private const val SCAN_TIMEOUT_MS = 6_000L
+    private const val SCAN_TIMEOUT_MS = 15_000L
 
     private enum class Stage(val waitMs: Long) {
-        OPENING(14_000), EPISODE_LIST(20_000), EPISODE_SELECTED(16_000),
-        VIP(14_000), LINK(14_000), PLAY(18_000), PLAYER(18_000), PLAYING(14_000)
+        OPENING(25_000), EPISODE_LIST(30_000), EPISODE_SELECTED(25_000),
+        VIP(25_000), LINK(30_000), PLAY(35_000), PLAYER(35_000), PLAYING(45_000)
     }
 
     /** Main-thread timing state for one page, using SystemClock.uptimeMillis(). */
@@ -325,7 +323,7 @@ internal object FrembedVipWebView {
 
             function readPlayback() {
               const video = Array.from(w.document.querySelectorAll('video')).find(v =>
-                !v.paused && !v.ended && v.readyState >= 2 && v.currentTime > 0);
+                !v.paused && !v.ended && (v.readyState >= 2 || v.currentTime > 0));
               if (!video) return {playing:false};
               // A late installation can recover a completed manifest from the browser's
               // resource timings. Fragments such as init.mp4 are never blob playback URLs.
@@ -346,6 +344,29 @@ internal object FrembedVipWebView {
                   path.endsWith('.mpd') ? 'dash' : 'video'};
               }
               return {playing:true, ...(video.currentSrc.startsWith('blob:') ? manifest : null)};
+            }
+            // The VIP iframe may be sandboxed WITHOUT allow-same-origin.
+            // Its parent cannot read contentWindow.document, even if the URL
+            // belongs to Frembed. postMessage still crosses this boundary.
+            if (w.parent !== w && !w.__frembedVipPlaybackReporter) {
+              w.__frembedVipPlaybackReporter = true;
+              const publish = () => {
+                try {
+                  const playback = readPlayback();
+                  if (playback?.playing) {
+                    w.parent.postMessage({
+                      __frembedVipPlaybackV60: true,
+                      tmdb: String(params.get('tmdb')),
+                      season: String(params.get('sa') || ''),
+                      episode: String(params.get('ep') || ''),
+                      playback: playback
+                    }, '*');
+                  }
+                } catch (_) {}
+              };
+              w.setInterval(publish, 350);
+              w.document.addEventListener('playing', publish, true);
+              w.document.addEventListener('timeupdate', publish, true);
             }
             return readPlayback();
           } catch (_) { return null; } // Includes unrelated cross-origin frames.
@@ -410,7 +431,10 @@ internal object FrembedVipWebView {
                             poll?.let(handler::removeCallbacks)
                             val oldView = browser ?: return
                             browser = null
-                            runCatching { oldView.stopLoading() }.onFailure { Log.w(TAG, "Arrêt du chargement VIP", it) }
+                            runCatching {
+                                oldView.stopLoading()
+                                oldView.onPause() // Release the invisible browser's media session.
+                            }.onFailure { Log.w(TAG, "Arrêt du chargement VIP", it) }
                             runCatching {
                                 (oldView.parent as? ViewGroup)?.removeView(oldView)
                             }.onFailure { Log.w(TAG, "Détachement de la WebView VIP", it) }
@@ -475,7 +499,7 @@ internal object FrembedVipWebView {
                             runCatching {
                                 if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                                     WebViewCompat.addDocumentStartJavaScript(
-                                        view, "$playerProbe(window);", setOf(playerOrigin),
+                                        view, "$playerProbe(window);", setOf("*"),
                                     )
                                 }
                             }.onFailure { Log.w(TAG, "Observation du lecteur VIP après chargement", it) }
@@ -490,22 +514,17 @@ internal object FrembedVipWebView {
                                 } else false
                             }.onFailure { Log.w(TAG, "Coupure audio native VIP indisponible", it) }
                                 .getOrDefault(false)
-                            var silentDocumentStart = false
-                            if (!nativeAudioMuted) {
-                                silentDocumentStart = runCatching {
-                                    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                                        WebViewCompat.addDocumentStartJavaScript(
-                                            view, muteMediaScript, setOf("*"))
-                                        true
-                                    } else false
-                                }.onFailure { Log.w(TAG, "Injection audio silencieux précoce impossible", it) }
-                                    .getOrDefault(false)
-                                Log.w(TAG, if (silentDocumentStart)
-                                    "VIP silencieux par JavaScript document-start (mute natif non disponible)"
-                                else "VIP: mute natif et document-start indisponibles, injection JS après chargement")
-                            } else {
-                                Log.i(TAG, "WebView VIP: audio coupé nativement et vérifié")
-                            }
+                            // Install the HTML mute IN ADDITION to native muting. In
+                            // practice some Chromium versions still play audio from
+                            // sandboxed frames despite reporting native mute enabled.
+                            val silentDocumentStart = runCatching {
+                                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                                    WebViewCompat.addDocumentStartJavaScript(view, muteMediaScript, setOf("*"))
+                                    true
+                                } else false
+                            }.onFailure { Log.w(TAG, "Injection audio silencieux précoce impossible", it) }
+                                .getOrDefault(false)
+                            Log.i(TAG, "VIP mute natif=$nativeAudioMuted, document-start=$silentDocumentStart")
                             CookieManager.getInstance().apply {
                                 setAcceptCookie(true)
                                 setAcceptThirdPartyCookies(view, true)
@@ -638,9 +657,8 @@ internal object FrembedVipWebView {
                                     if (ended.get()) return
                                     // On legacy WebView without native mute, reinforce the
                                     // HTML media fallback after each navigation as well.
-                                    if (!nativeAudioMuted) {
-                                        view?.evaluateJavascript(muteMediaScript, null)
-                                    }
+                                    // Re-apply even when native muting claims success.
+                                    view?.evaluateJavascript(muteMediaScript, null)
                                     Log.i(TAG, "Page VIP chargée host=${runCatching { Uri.parse(url).host }.getOrNull()}")
                                     // Do not wait for the next periodic tick after navigation.
                                     // The first page may finish before the poller is installed.
@@ -741,6 +759,28 @@ internal object FrembedVipWebView {
                                   const details = {iframeState,playingEpisode: playerBadge?.episode??selectedEpisodeNum,
                                     playingSeason:playerBadge?.season??selectedSeasonNum, mismatched:Boolean(mismatch)};
                                   const inspect = $playerProbe;
+                                  if (!window.__frembedVipMessageListenerV60) {
+                                    window.__frembedVipMessageListenerV60 = true;
+                                    window.addEventListener('message', event => {
+                                      try {
+                                        const d=event.data;
+                                        if (!d || d.__frembedVipPlaybackV60 !== true ||
+                                            d.tmdb !== String(expectedTmdb) || !d.playback?.playing) return;
+                                        const matched=[...document.querySelectorAll('iframe[src]')].some(frame => {
+                                          if (event.source !== frame.contentWindow) return false;
+                                          const u=new URL(frame.getAttribute('src'),location.href);
+                                          return u.pathname === '/streaming/player' &&
+                                            u.searchParams.get('tmdb') === String(expectedTmdb) &&
+                                            (expectedEpisode<=0 ? u.searchParams.get('type') === 'movie' :
+                                              u.searchParams.get('sa') === String(expectedSeason) &&
+                                              u.searchParams.get('ep') === String(expectedEpisode));
+                                        });
+                                        if (matched) window.__frembedVipFramePlaybackV60={
+                                          at:Date.now(), state:d.playback, source:event.source
+                                        };
+                                      } catch (_) {}
+                                    }, false);
+                                  }
                                   const playback = () => {
                                     if (!((phase===1 && awaiting===1) || phase===2)) return null;
                                     const here = inspect(window);
@@ -749,6 +789,13 @@ internal object FrembedVipWebView {
                                       const state = inspect(frame.contentWindow);
                                       if (state) return state;
                                     }
+                                    // Opaque-origin sandboxed frames cannot be inspected from
+                                    // here. Their own document-start probe sends a validated
+                                    // playback report through postMessage instead.
+                                    const report=window.__frembedVipFramePlaybackV60;
+                                    if (report && Date.now()-report.at<2_000 &&
+                                        [...document.querySelectorAll('iframe[src]')].some(frame =>
+                                          frame.contentWindow === report.source)) return report.state;
                                     return null;
                                   };
                                   const reply=x=>JSON.stringify({...details,episodeReady:selectionConfirmed,player:playback(),...x});
@@ -1071,18 +1118,11 @@ internal object FrembedVipWebView {
                                         }
                                         if (maybeFinishPlayback(player)) return@evaluateScan
                                         val nextConfirmed = json.optBoolean("nextConfirmed")
-                                        // Clicking a VIP button is not a transition. If the
-                                        // maximum tries produced no next control, do not sit
-                                        // on a stale button for another 20-30 seconds. Restart
-                                        // the page while keeping the required phase order.
-                                        val maxCurrentTaps = if (vipPhase == 2) 3 else 15
-                                        if (!nextConfirmed && player?.optBoolean("playing") != true &&
-                                            awaitingPhase == vipPhase && vipPhase in 0..2 &&
-                                            phaseAttemptCount >= maxCurrentTaps &&
-                                            now - lastTapAt >= RETRY_AFTER_EXHAUSTED_CLICKS_MS) {
-                                            stalled("étape $vipPhase inchangée après $phaseAttemptCount clics")
-                                            return@evaluateScan
-                                        }
+                                        // The site often needs several seconds after a click
+                                        // for its next React state/ad link to appear. Once the
+                                        // retry budget is exhausted, OBSERVE until the real stage
+                                        // deadline, not immediately tear down a loading WebView.
+                                        // A playing video is probed above on every scan.
                                         if (nextConfirmed && awaitingPhase == vipPhase && vipPhase in 0..1 &&
                                             episodeLocked && episodeConfirmed.get()) {
                                             val done = vipPhase
@@ -1099,8 +1139,8 @@ internal object FrembedVipWebView {
                                             val step = vipPhase
                                             val controlId = json.optString("controlId", "")
                                             val delay = if (phaseAttemptCount == 0) NEW_CONTROL_DELAY_MS else
-                                                if (step == 2) 1_500L else RETRY_VIP_MS
-                                            val maxAttempts = if (step == 2) 3 else 15
+                                                if (step == 2) RETRY_FINAL_MS else RETRY_VIP_MS
+                                            val maxAttempts = if (step == 2) 4 else 8
                                             if (phaseAttemptCount < maxAttempts && now - lastTapAt >= delay) {
                                                 val vw = json.optDouble("vw", 0.0)
                                                 val vh = json.optDouble("vh", 0.0)
