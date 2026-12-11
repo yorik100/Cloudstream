@@ -1884,6 +1884,9 @@ class FrembedProvider : MainAPI() {
         // CloudStream consumes each callback while loadLinks is still running.
         // Never delay an already resolved VIP behind failing free extractors.
         val emittedAny = AtomicBoolean(false)
+        // Only a genuinely emitted, playable FREE link should hide the VIP
+        // browser. A free=true catalogue flag may describe dead servers.
+        val freeLinkAvailable = AtomicBoolean(false)
         val callbackLock = Any()
         val emittedUrls = HashSet<String>()
         val liveLinkCallback: (ExtractorLink) -> Unit = { link ->
@@ -1899,6 +1902,13 @@ class FrembedProvider : MainAPI() {
         }
         val liveSubtitleCallback: (SubtitleFile) -> Unit = { subtitle ->
             synchronized(callbackLock) { subtitleCallback(subtitle) }
+        }
+
+        val liveFreeLinkCallback: (ExtractorLink) -> Unit = { link ->
+            // Atomics publish the visibility change to the WebView's UI ticker.
+            // The VIP link is not counted as a free source.
+            liveLinkCallback(link)
+            freeLinkAvailable.set(true)
         }
 
         // Trust an explicit VIP=false published by Frembed for this exact item.
@@ -1929,7 +1939,9 @@ class FrembedProvider : MainAPI() {
                     Log.i(LOG_TAG, "Recherche VIP autorisée (disponibilité=$siteVip) " +
                         "S${request.season}E${request.episode}")
                     Log.i(LOG_TAG, "Début WebView VIP à +${android.os.SystemClock.elapsedRealtime() - lookupStart} ms")
-                    val vip = FrembedVipWebView.resolve(mainUrl, request)
+                    val vip = FrembedVipWebView.resolve(mainUrl, request) {
+                        !isCasting && !freeLinkAvailable.get()
+                    }
                     if (vip != null) {
                         liveLinkCallback(newExtractorLink(
                             source = "Frembed VIP",
@@ -1988,9 +2000,9 @@ class FrembedProvider : MainAPI() {
                         slots.withPermit {
                             try {
                                 if (request.type == "movie") {
-                                    emitMovieServer(server, request.tmdbId, liveSubtitleCallback, liveLinkCallback)
+                                    emitMovieServer(server, request.tmdbId, liveSubtitleCallback, liveFreeLinkCallback)
                                 } else {
-                                    emitSeriesServer(server, request, liveSubtitleCallback, liveLinkCallback)
+                                    emitSeriesServer(server, request, liveSubtitleCallback, liveFreeLinkCallback)
                                 }
                             } catch (error: CancellationException) {
                                 throw error
