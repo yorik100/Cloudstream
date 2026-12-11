@@ -49,7 +49,12 @@ class FrembedProvider : MainAPI() {
     private companion object {
         const val CATALOGUE_CACHE_SECONDS = 60
         const val CATALOGUE_TIMEOUT_SECONDS = 10L
-        const val SEARCH_AVAILABILITY_BATCH_SIZE = 6
+        // TMDB returns up to 20 results per page. Check each title's presence
+        // only once, concurrently, rather than six at a time with multiple
+        // free/VIP/player calls per title.
+        const val SEARCH_TITLE_CONCURRENCY = 20
+        const val SEARCH_TITLE_TIMEOUT_SECONDS = 8L
+        const val SEARCH_TITLE_CACHE_SECONDS = 120
 
         val ANCHOR_REGEX = Regex(
             """<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>""",
@@ -513,64 +518,148 @@ class FrembedProvider : MainAPI() {
         }
     }
 
-    private suspend fun isAvailableOnFrembed(item: JSONObject): Boolean {
-        val mediaType = item.stringOrNull("media_type") ?: return false
-        val tmdbId = item.optInt("id", 0).takeIf { it > 0 } ?: return false
-
-        return when (mediaType) {
-            "movie" -> {
-                val players = fetchMoviePlayers(tmdbId)
-                players.available || ((players.free == null || players.vip == null) &&
-                    fetchMovieServers(tmdbId).isNotEmpty())
-            }
-            "tv" -> fetchSeriesAvailability(tmdbId)?.values?.any { season ->
-                season.values.any { it.available }
-            } ?: (fetchVipAvailability(tmdbId, "series") == true ||
-                fetchSeriesServers(FrembedPlaybackRequest(tmdbId, "tv", 1, 1)).isNotEmpty())
-            else -> false
+    /**
+     * Search is about title *presence*, not the available playback servers.
+     * The public catalogue reports whether a title exists on Frembed; we do
+     * NOT query free servers or the VIP /check endpoint while typing a search.
+     * Detailed free/VIP and episode availability stays in load()/loadLinks().
+     */
+    private suspend fun isTitleInFreeCatalogue(origin: String, item: JSONObject): Boolean? {
+        val type = item.stringOrNull("media_type") ?: return false
+        if (type != "movie" && type != "tv") return false
+        val id = item.optInt("id", 0).takeIf { it > 0 } ?: return false
+        val route = if (type == "movie") "movies" else "tv"
+        val response = try {
+            app.get(
+                url = "$origin/api/public/v1/$route/$id",
+                headers = browserHeaders + ("Accept" to "application/json"),
+                referer = "$origin/api-docs",
+                cacheTime = SEARCH_TITLE_CACHE_SECONDS,
+                timeout = SEARCH_TITLE_TIMEOUT_SECONDS,
+            )
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w(LOG_TAG, "Catalogue $type/$id temporairement inaccessible", error)
+            return null
         }
+        if (response.okhttpResponse.code !in 200..299) return null
+        val payload = runCatching { JSONObject(response.text) }.getOrNull() ?: return null
+        if (payload.has("status") && payload.optInt("status", 200) !in 200..299) return null
+        val result = payload.optJSONObject("result") ?: return null
+
+        // The public API documents total for films, totalItems for TV.
+        // Both count catalogue entries, not the available free/VIP players.
+        val countKeys = if (type == "movie") {
+            listOf("total", "totalItems")
+        } else {
+            listOf("totalItems", "total")
+        }
+        for (key in countKeys) {
+            if (result.has(key) && !result.isNull(key)) {
+                val count = result.optString(key).toIntOrNull()
+                if (count != null) return count > 0
+            }
+        }
+        // A non-empty public catalogue entry is also authoritative when
+        // the response shape omits totals. Unknown schema != no title.
+        val items = result.optJSONArray("items")
+        if (items != null) return items.length() > 0
+        return null
     }
 
-    override suspend fun search(query: String): List<SearchResponse> {
-        if (query.isBlank()) return emptyList()
+    /**
+     * Include VIP-only titles without making a separate VIP check per search
+     * result. One published VIP catalogue query covers the entire search.
+     * This is a title-membership query, never a request for playable links.
+     */
+    private suspend fun vipCatalogueIdsForSearch(origin: String, query: String): Set<Int>? {
+        val response = try {
+            app.get(
+                url = "$origin/api/public/vip-catalog?type=all&q=${encode(query.take(80))}&page=1&perPage=100",
+                headers = browserHeaders + ("Accept" to "application/json"),
+                referer = "$origin/premium-webmaster/catalogue",
+                cacheTime = SEARCH_TITLE_CACHE_SECONDS,
+                timeout = SEARCH_TITLE_TIMEOUT_SECONDS,
+            )
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w(LOG_TAG, "Catalogue des titres VIP temporairement inaccessible", error)
+            return null
+        }
+        if (response.okhttpResponse.code !in 200..299) return null
+        val payload = runCatching { JSONObject(response.text) }.getOrNull() ?: return null
+        if (payload.has("status") && payload.optInt("status", 200) !in 200..299) return null
+        val result = payload.optJSONObject("result")
+        val data = payload.optJSONObject("data")
+        val arrays = listOfNotNull(
+            result?.optJSONArray("items"), result?.optJSONArray("results"),
+            result?.optJSONArray("data"), data?.optJSONArray("items"),
+            data?.optJSONArray("results"), payload.optJSONArray("items"),
+            payload.optJSONArray("results"), payload.optJSONArray("data"),
+        )
+        val entries = arrays.firstOrNull() ?: return null
+        val ids = HashSet<Int>()
+        for (entry in entries.objects()) {
+            val id = sequenceOf("tmdb", "tmdbId", "tmdb_id")
+                .map { entry.optString(it).toIntOrNull() }
+                .firstOrNull { it != null && it > 0 }
+            if (id != null) ids += id
+        }
+        Log.i(LOG_TAG, "Recherche: ${ids.size} titre(s) dans le catalogue VIP")
+        return ids
+    }
 
-        ensureFrembedDomain()
-
+    override suspend fun search(query: String): List<SearchResponse> = coroutineScope {
+        if (query.isBlank()) return@coroutineScope emptyList()
+        // TMDB search does not depend on Frembed's current domain; resolve
+        // them concurrently rather than waiting for two networks in series.
+        val originTask = async { ensureFrembedDomain() }
         val root = tmdbGet(
             "/search/multi",
-            mapOf(
-                "query" to query,
-                "page" to "1",
-            ),
+            mapOf("query" to query, "page" to "1"),
         )
         val results = (root.optJSONArray("results") ?: JSONArray())
             .objects()
+            .filter { it.stringOrNull("media_type") == "movie" ||
+                it.stringOrNull("media_type") == "tv" }
+            .distinctBy { "${it.stringOrNull("media_type")}:${it.optInt("id", 0)}" }
             .toList()
-        val output = ArrayList<SearchResponse>(results.size)
-
-        // Keep Frembed availability authoritative, but do the independent API
-        // checks in small parallel batches instead of waiting for every TMDB
-        // result sequentially.
-        for (batch in results.chunked(SEARCH_AVAILABILITY_BATCH_SIZE)) {
-            val checked = coroutineScope {
-                batch.map { item ->
-                    async {
-                        if (
-                            runCatching { isAvailableOnFrembed(item) }
-                                .getOrDefault(false)
-                        ) {
-                            item.toSearchResponse()
-                        } else {
-                            null
-                        }
-                    }
-                }.awaitAll()
-            }
-            output += checked.filterNotNull()
+        if (results.isEmpty()) {
+            originTask.cancel()
+            return@coroutineScope emptyList()
         }
+        val origin = originTask.await()
 
-        return output
-            .distinctBy { it.url }
+        // One VIP catalogue request for the entire query. Title-presence
+        // checks (free catalogue) run in parallel, NOT in successive batches.
+        val vipCatalogue = async { vipCatalogueIdsForSearch(origin, query) }
+        val slots = Semaphore(SEARCH_TITLE_CONCURRENCY)
+        val membership = results.map { item ->
+            async {
+                slots.withPermit { isTitleInFreeCatalogue(origin, item) }
+            }
+        }.awaitAll()
+        // If every title is already confirmed in the public catalogue,
+        // there is no need to delay results for an optional VIP-only lookup.
+        val vipIds = if (membership.all { it == true }) {
+            vipCatalogue.cancel()
+            emptySet<Int>()
+        } else vipCatalogue.await()
+        if (membership.all { it == null } && vipIds == null) {
+            throw ErrorLoadingException("Catalogues Frembed temporairement inaccessibles")
+        }
+        val output = ArrayList<SearchResponse>(results.size)
+        results.forEachIndexed { index, item ->
+            val id = item.optInt("id", 0)
+            val free = membership[index]
+            val vip = vipIds?.contains(id) == true
+            if (free == true || vip) item.toSearchResponse()?.let(output::add)
+        }
+        Log.i(LOG_TAG, "Recherche '$query' : ${output.size}/${results.size} titres Frembed " +
+            "(catalogue VIP=${if (vipIds == null) "indisponible" else "disponible"})")
+        output.distinctBy { it.url }
     }
 
     override suspend fun load(url: String): LoadResponse {
