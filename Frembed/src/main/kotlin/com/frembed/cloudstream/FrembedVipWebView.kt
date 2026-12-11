@@ -2,7 +2,6 @@ package com.frembed.cloudstream
 
 import android.app.Activity
 import android.app.Application
-import android.graphics.Color
 import android.os.Bundle
 import android.content.Context
 import android.content.ContextWrapper
@@ -14,13 +13,9 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.MotionEvent
 import android.view.KeyEvent
-import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -48,10 +43,9 @@ import org.json.JSONObject
 import kotlin.coroutines.resume
 
 /**
- * An attached, invisible WebView, based on the verified v51 VIP click flow.
- * It stays below CloudStream's actual player/content hierarchy rather than
- * opening a Dialog. It visits the title page, performs the original click
- * handlers, and observes HLS requests made by the embedded player.
+ * An attached, always-invisible WebView using the verified VIP DOM click flow.
+ * It remains beneath CloudStream's native player, never opens a Dialog or
+ * overlays playback controls, and observes media requests from the player.
  * It does not construct signed URLs, skip timers or replay advertising calls.
  */
 internal object FrembedVipWebView {
@@ -110,9 +104,9 @@ internal object FrembedVipWebView {
         fun waitingFor(now: Long): String = if (now >= scanDeadline) "réponse JavaScript" else stage.name
     }
 
-    // Fallback for WebView implementations without the native per-WebView mute API.
-    // Installed before loading when DOCUMENT_START_SCRIPT is supported, including
-    // in child frames. No app-wide stream volume or CloudStream player audio change.
+    // Defense in depth: document-start HTML media muting on all frames,
+    // in addition to the native per-WebView audio mute where supported.
+    // Never adjust the device stream volume or CloudStream player's audio.
     private val muteMediaScript = """
         (() => {
           if (window.__frembedVipSilentInstalled) return;
@@ -150,6 +144,9 @@ internal object FrembedVipWebView {
               subtree: true, childList: true, attributes: true,
               attributeFilter: ['src', 'autoplay', 'muted']
             });
+            // Some embedded players unmute themselves after the first play
+            // event. Keep this isolated WebView muted throughout navigation.
+            setInterval(() => scan(document), 250);
           };
           if (document.readyState === 'loading')
             document.addEventListener('DOMContentLoaded', watch, { once: true });
@@ -225,45 +222,6 @@ internal object FrembedVipWebView {
             }
         }
         return null
-    }
-
-    /**
-     * Detect an already loaded/playing CloudStream player, rather than guessing
-     * whether loadLinks is a foreground request or a next-episode prefetch.
-     * CloudStream has used both ExoPlayer and Media3 PlayerView implementations.
-     * Reflection avoids hard dependencies on either player library version.
-     */
-    private fun hasActiveEpisodePlayer(root: ViewGroup, vipLayer: View): Boolean {
-        val pending = ArrayDeque<View>()
-        pending.add(root)
-        var scanned = 0
-        while (pending.isNotEmpty() && scanned++ < 500) {
-            val node = pending.removeFirst()
-            if (node === vipLayer || (node !== root && !node.isShown)) continue
-            val kind = node.javaClass.name
-            if (kind.endsWith("PlayerView") || kind.endsWith("StyledPlayerView")) {
-                val playing = runCatching {
-                    val getter = node.javaClass.methods.firstOrNull {
-                        it.name == "getPlayer" && it.parameterCount == 0
-                    } ?: return@runCatching false
-                    val engine = getter.invoke(node) ?: return@runCatching false
-                    val methods = engine.javaClass.methods
-                    fun read(name: String): Any? = methods.firstOrNull {
-                        it.name == name && it.parameterCount == 0
-                    }?.invoke(engine)
-                    val isPlaying = read("isPlaying") as? Boolean == true
-                    val state = read("getPlaybackState") as? Int
-                    val hasMedia = read("getCurrentMediaItem") != null
-                    val playWhenReady = read("getPlayWhenReady") as? Boolean == true
-                    isPlaying || (state in 2..3 && (hasMedia || playWhenReady))
-                }.getOrDefault(false)
-                if (playing) return true
-            }
-            if (node is ViewGroup) for (index in 0 until node.childCount) {
-                pending.add(node.getChildAt(index))
-            }
-        }
-        return false
     }
 
     /** Runs in the site's own player document. Only reports media after its video starts playing. */
@@ -468,7 +426,6 @@ internal object FrembedVipWebView {
     suspend fun resolve(
         mainUrl: String,
         request: FrembedPlaybackRequest,
-        mayShowForeground: () -> Boolean = { false },
     ): Media? =
         withTimeoutOrNull(TIMEOUT_MS) {
             sessionMutex.withLock {
@@ -497,14 +454,10 @@ internal object FrembedVipWebView {
                         val ended = AtomicBoolean(false)
                         var browser: WebView? = null
                         var poll: Runnable? = null
-                        var presentationTick: Runnable? = null
-                        // The same attached WebView can be shown during initial VIP-only
-                        // resolution or kept invisible during free-link loading/prefetch.
-                        // Never recreate its document when the presentation changes.
+                        // The WebView is always attached behind CloudStream, including
+                        // VIP-only resolutions. Never move it above the native player.
                         fun disposeBrowser() {
                             poll?.let(handler::removeCallbacks)
-                            presentationTick?.let(handler::removeCallbacks)
-                            presentationTick = null
                             val oldView = browser ?: return
                             browser = null
                             runCatching {
@@ -512,9 +465,7 @@ internal object FrembedVipWebView {
                                 oldView.onPause() // Release the invisible browser's media session.
                             }.onFailure { Log.w(TAG, "Arrêt du chargement VIP", it) }
                             runCatching {
-                                val layer = oldView.parent as? ViewGroup
-                                layer?.removeView(oldView)
-                                (layer?.parent as? ViewGroup)?.removeView(layer)
+                                (oldView.parent as? ViewGroup)?.removeView(oldView)
                             }.onFailure { Log.w(TAG, "Détachement de la WebView VIP", it) }
                             runCatching { oldView.destroy() }.onFailure { Log.w(TAG, "Destruction de la WebView VIP", it) }
                         }
@@ -548,13 +499,6 @@ internal object FrembedVipWebView {
                                 Log.w(TAG, "Conteneur CloudStream non disponible pour le VIP invisible")
                                 finish(null, alternate)
                                 return@suspendCancellableCoroutine
-                            }
-                            val layer = FrameLayout(activity).apply {
-                                // The layer sits below the player when hidden, and above it
-                                // ONLY for VIP-only foreground resolution.
-                                setBackgroundColor(Color.TRANSPARENT)
-                                isClickable = false
-                                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                             }
                             val view = InputIsolatedWebView(activity)
                             browser = view
@@ -758,9 +702,8 @@ internal object FrembedVipWebView {
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
                                     if (ended.get()) return
-                                    // On legacy WebView without native mute, reinforce the
-                                    // HTML media fallback after each navigation as well.
-                                    // Re-apply even when native muting claims success.
+                                    // Re-apply the silent HTML media hook after each load,
+                                    // including on devices with native per-WebView muting.
                                     view?.evaluateJavascript(muteMediaScript, null)
                                     Log.i(TAG, "Page VIP chargée host=${runCatching { Uri.parse(url).host }.getOrNull()}")
                                     // Do not wait for the next periodic tick after navigation.
@@ -783,90 +726,16 @@ internal object FrembedVipWebView {
                                     return false
                                 }
                             }
-                            // Always keep a full-size, attached viewport. Only visual
-                            // presentation changes; the DOM and automated taps persist.
-                            layer.addView(view, FrameLayout.LayoutParams(
+                            // A real full-size viewport keeps the website's DOM, video
+                            // loading and scripted clicks functional. alpha=0 does not
+                            // stop the WebView from running, and index 0 guarantees that
+                            // the CloudStream player and its controls stay above it.
+                            // No toolbar, foreground promotion or visibility ticker.
+                            parent.addView(view, 0, FrameLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                             ))
-                            val status = TextView(activity).apply {
-                                text = "Frembed VIP · Recherche du lecteur"
-                                setTextColor(Color.WHITE)
-                                textSize = 14f
-                                setPadding(16, 10, 12, 10)
-                            }
-                            val cancel = Button(activity).apply {
-                                text = "Annuler"
-                                setOnClickListener { finish(null) }
-                            }
-                            val toolbar = LinearLayout(activity).apply {
-                                orientation = LinearLayout.HORIZONTAL
-                                gravity = Gravity.CENTER_VERTICAL
-                                setBackgroundColor(Color.argb(232, 0, 0, 0))
-                                addView(status, LinearLayout.LayoutParams(
-                                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
-                                ))
-                                addView(cancel, LinearLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                                ))
-                                visibility = View.GONE
-                            }
-                            layer.addView(toolbar, FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT,
-                                Gravity.TOP,
-                            ))
-                            parent.addView(layer, 0, FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                            ))
-                            // Do not show the browser on a transient source-loading frame.
-                            // A resolved free source, casting, or an active native player
-                            // hides it, even while the VIP lookup is still running.
-                            val presentAfter = SystemClock.uptimeMillis() + 500L
-                            var foreground = false
-                            fun setForeground(show: Boolean) {
-                                if (show == foreground) return
-                                foreground = show
-                                view.alpha = if (show) 1.0f else 0.0f
-                                layer.setBackgroundColor(if (show) Color.BLACK else Color.TRANSPARENT)
-                                layer.isClickable = show
-                                layer.importantForAccessibility = if (show)
-                                    View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-                                else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                                toolbar.visibility = if (show) View.VISIBLE else View.GONE
-                                if (show) {
-                                    layer.elevation = 1000f
-                                    parent.bringChildToFront(layer)
-                                } else {
-                                    layer.elevation = 0f
-                                    // Reorder only, without detaching/reloading the WebView.
-                                    // Restoring siblings above the layer gives foreground
-                                    // playback its normal touch and draw order.
-                                    val siblings = (0 until parent.childCount)
-                                        .map(parent::getChildAt).filterNot { it === layer }
-                                    siblings.forEach(parent::bringChildToFront)
-                                }
-                                // When hidden all user touches pass to the real player.
-                                // The child WebView itself remains input-isolated.
-                                Log.i(TAG, "Navigateur VIP ${if (show) "VISIBLE" else "MASQUÉ"}, " +
-                                    "S${request.season}E${request.episode}")
-                            }
-                            val visibilityTicker = object : Runnable {
-                                override fun run() {
-                                    if (ended.get()) return
-                                    val eligible = SystemClock.uptimeMillis() >= presentAfter &&
-                                        runCatching { mayShowForeground() }.getOrDefault(false)
-                                    val activeEpisode = if (eligible)
-                                        hasActiveEpisodePlayer(parent, layer) else false
-                                    setForeground(eligible && !activeEpisode)
-                                    handler.postDelayed(this, 200L)
-                                }
-                            }
-                            presentationTick = visibilityTicker
-                            handler.post(visibilityTicker)
-                            Log.i(TAG, "WebView VIP attachée, visibilité pilotée par sources/lecture")
+                            Log.i(TAG, "WebView VIP toujours invisible en arrière-plan, audio isolé")
 
                             val installScan = """
                                 window.__frembedVipScan = function(phase, awaiting, previouslyVerified, previousLinkId, previousNextSignature, allowVipClick, nativeFallback) {
