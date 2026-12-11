@@ -1,0 +1,86 @@
+[
+  {
+    "iconUrl": "https://raw.githubusercontent.com/yorik100/Cloudstream/refs/heads/main/icons/KeepLinkAfterDark.png",
+    "fileHash": "sha256-dfb703c8bdb10bfa65b6dddd3f61eebc60d12baa22aa9e2303e574af9766fd2c",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/yorik100/Cloudstream",
+    "fileSize": 89462,
+    "status": 3,
+    "language": "fr",
+    "authors": [
+      "yorik100"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 112,
+    "internalName": "AfterDark",
+    "description": "AfterDark / GoStrm - catalogue et lecture natifs",
+    "url": "https://raw.githubusercontent.com/yorik100/Cloudstream/builds/AfterDark.cs3",
+    "name": "AfterDark"
+  },
+  {
+    "iconUrl": "https://raw.githubusercontent.com/yorik100/Cloudstream/refs/heads/main/icons/KeepLinkFlemmix.png",
+    "fileHash": "sha256-18e93c8b5e08a112f83d7edc733f52f67812fd051d9fb8d2a60a2a3489b8686a",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/yorik100/Cloudstream",
+    "fileSize": 98677,
+    "status": 3,
+    "language": "fr",
+    "authors": [
+      "yorik100"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 36,
+    "internalName": "Flemmix",
+    "description": "Flemmix/Wiflix - lecteur natif",
+    "url": "https://raw.githubusercontent.com/yorik100/Cloudstream/builds/Flemmix.cs3",
+    "name": "Flemmix/Wiflix"
+  },
+  {
+    "iconUrl": "https://raw.githubusercontent.com/yorik100/Cloudstream/refs/heads/main/icons/KeepLinkFrembed.png",
+    "fileHash": "sha256-0392a54943503797f77df396628842ec504b21ba920829ba9bd121166c2e1f8b",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/yorik100/Cloudstream",
+    "fileSize": 151875,
+    "status": 3,
+    "language": "fr",
+    "authors": [
+      "yorik100"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 71,
+    "internalName": "Frembed",
+    "description": "Frembed · Lecteurs gratuits et VIP en parallèle",
+    "url": "https://raw.githubusercontent.com/yorik100/Cloudstream/builds/Frembed.cs3",
+    "name": "Frembed"
+  },
+  {
+    "iconUrl": "https://raw.githubusercontent.com/yorik100/Cloudstream/refs/heads/main/icons/KeepLinkXalaflix.png",
+    "fileHash": "sha256-4b34eb6022634bb5c9edb2641cbf33857a689cb8dbb6dd8cdb6872f15fb797b2",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/yorik100/Cloudstream",
+    "fileSize": 91029,
+    "status": 3,
+    "language": "fr",
+    "authors": [
+      "yorik100"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 32,
+    "internalName": "Xalaflix",
+    "description": "Xalaflix - lecteur natif",
+    "url": "https://raw.githubusercontent.com/yorik100/Cloudstream/builds/Xalaflix.cs3",
+    "name": "Xalaflix"
+  }
+]
