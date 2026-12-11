@@ -679,8 +679,31 @@ internal object FrembedVipWebView {
                                 override fun shouldOverrideUrlLoading(
                                     view: WebView?, request: WebResourceRequest?,
                                 ): Boolean {
-                                    val scheme = request?.url?.scheme?.lowercase()
-                                    return scheme != "https" && scheme != "http"
+                                    val uri = request?.url ?: return false
+                                    val scheme = uri.scheme?.lowercase()
+                                    // Never let an ad click open an external site in the
+                                    // main WebView. Subframe HTTP(S) navigation is needed by
+                                    // embedded video players and is NOT the top-level page.
+                                    if (scheme != "https" && scheme != "http") {
+                                        Log.i(TAG, "Navigation externe bloquée (schéma=$scheme)")
+                                        return true
+                                    }
+                                    if (request.isForMainFrame) {
+                                        val domain = Uri.parse(pageUrl).host.orEmpty()
+                                        val host = uri.host.orEmpty()
+                                        val originalPath = Uri.parse(pageUrl).path.orEmpty()
+                                        val path = uri.path.orEmpty()
+                                        // A button must not navigate the main WebView to a
+                                        // different page, even on the same host. The site may
+                                        // use internal ad/redirect routes as well as external
+                                        // domains. The actual player remains in an iframe.
+                                        if (!host.equals(domain, ignoreCase = true) ||
+                                            (path != originalPath && path != "/streaming/player")) {
+                                            Log.i(TAG, "Navigation du navigateur VIP bloquée host=$host path=$path")
+                                            return true
+                                        }
+                                    }
+                                    return false
                                 }
 
                                 override fun shouldInterceptRequest(
@@ -846,7 +869,7 @@ internal object FrembedVipWebView {
                             Log.i(TAG, "WebView VIP attachée, visibilité pilotée par sources/lecture")
 
                             val installScan = """
-                                window.__frembedVipScan = function(phase, awaiting, previouslyVerified, previousLinkId, previousNextSignature) {
+                                window.__frembedVipScan = function(phase, awaiting, previouslyVerified, previousLinkId, previousNextSignature, allowVipClick, nativeFallback) {
                                   const normalize = s => String(s || '').normalize('NFD')
                                     .replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/\s+/g,' ');
                                   const label = e => {
@@ -977,15 +1000,38 @@ internal object FrembedVipWebView {
                                     try { e.click(); return reply({found:true,step:-3,reason,domStep:step,attempt:state.count}); }
                                     catch(_){return reply({found:false,reason:'selection_click_failed',domStep:step});}
                                   };
-                                  const coords=(e,step,extra={})=>{
+                                  const clickCurrent = (e,step,extra={}) => {
+                                    const key=controlId(e);
+                                    if (!allowVipClick) return reply(Object.assign({found:true,step,
+                                      controlId:key, clicked:false, reason:'waiting_to_retry'},extra));
+                                    // Primary path: DOM click targets exactly the selected button.
+                                    // It works when the button is outside the viewport, scrolled,
+                                    // transformed, or displayed at a different density on Android.
+                                    if (!nativeFallback) {
+                                      try {
+                                        e.click();
+                                        return reply(Object.assign({found:true,step,clicked:true,
+                                          clickMethod:'dom',controlId:key,reason:'vip_dom_clicked'},extra));
+                                      } catch (error) {
+                                        return reply({found:false,reason:'vip_dom_click_failed',
+                                          step,controlId:key});
+                                      }
+                                    }
+                                    // Only after DOM clicks failed to advance the site do we try
+                                    // a physical touch. First scroll the SAME exact control to
+                                    // the viewport, then remeasure its Android touch position.
                                     const r=e.getBoundingClientRect();
-                                    if(r.bottom<0 || r.top>window.innerHeight) {
-                                      e.scrollIntoView({block:'center',behavior:'instant'});
+                                    if(r.bottom<=0 || r.top>=window.innerHeight ||
+                                       r.right<=0 || r.left>=window.innerWidth) {
+                                      e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
                                       return reply({found:false,reason:'scroll_to_control',step:-1});
                                     }
-                                    return reply(Object.assign({found:true,step,controlId:controlId(e),
-                                      x:r.left+r.width/2,y:r.top+r.height/2,
-                                      vw:window.innerWidth,vh:window.innerHeight},extra));
+                                    const x=r.left+r.width/2, y=r.top+r.height/2;
+                                    if(x<0 || y<0 || x>=window.innerWidth || y>=window.innerHeight)
+                                      return reply({found:false,reason:'native_control_outside_viewport',step:-1});
+                                    return reply(Object.assign({found:true,step,clicked:false,
+                                      requiresNativeTap:true, clickMethod:'native',controlId:key,
+                                      x,y,vw:window.innerWidth,vh:window.innerHeight},extra));
                                   };
                                   if(expectedEpisode>0) {
                                     // During initial selection we require current evidence, not historical state.
@@ -1097,8 +1143,9 @@ internal object FrembedVipWebView {
                                   const findVip=()=>findControl(x=>/^(lecteur vip|vip)$/.test(x.t)) ||
                                     findControl(x=>x.t==='lancer le lecteur vip' ||
                                       normalize(x.e.getAttribute('aria-label'))==='lancer le lecteur vip');
-                                  const findInter=()=>findControl(x=>x.t==='clique pour le lien' && controlId(x.e)!==previousLinkId) ||
-                                    findControl(x=>/^(voir une publicite|continuer pour le lien)$/.test(x.t)) ||
+                                  const isPubLabel = t => /^(?:pub(?:licite)?(?:\s*\d+)?|voir(?:\s+une)?\s+pub(?:licite)?|regarder(?:\s+une)?\s+pub(?:licite)?|continuer\s+pour\s+le\s+lien)$/.test(t);
+                                  const findInter=()=>findControl(x=>isPubLabel(x.t)) ||
+                                    findControl(x=>x.t==='clique pour le lien' && controlId(x.e)!==previousLinkId) ||
                                     findControl(x=>x.t==='clique pour le lien');
                                   // Two different "Clique pour le lien" controls are a DOM
                                   // transition, not proof merely because we already clicked.
@@ -1117,8 +1164,7 @@ internal object FrembedVipWebView {
                                       nextSignature});
                                   if(phase>=3) return reply({found:false,reason:'awaiting_hls'});
                                   if(!element) return reply({found:false,reason:'awaiting_phase_control',phase,nextVisible:false});
-                                  return coords(element.e,phase,{reason:'current_phase_only',nextVisible,
-                                    nextSignature});
+                                  return clickCurrent(element.e,phase,{nextVisible,nextSignature});
                                 };
                             """.trimIndent()
 
@@ -1183,8 +1229,17 @@ internal object FrembedVipWebView {
                             }
 
                             fun readControls(onResult: (String?) -> Unit) {
+                                val minClickDelay = if (phaseAttemptCount == 0) NEW_CONTROL_DELAY_MS else
+                                    if (vipPhase == 2) RETRY_FINAL_MS else RETRY_VIP_MS
+                                val maxClickAttempts = if (vipPhase == 2) 4 else 8
+                                val allowVipClick = phaseAttemptCount < maxClickAttempts &&
+                                    SystemClock.uptimeMillis() - lastTapAt >= minClickDelay
+                                // Try exact-element DOM clicks first. Only use native screen
+                                // coordinates if two DOM attempts did not advance the stage.
+                                val nativeFallback = phaseAttemptCount >= 2
                                 val call = "window.__frembedVipScan($vipPhase,$awaitingPhase,$episodeLocked," +
-                                    "${JSONObject.quote(previousLinkControlId)},${JSONObject.quote(pendingNextSignature)})"
+                                    "${JSONObject.quote(previousLinkControlId)},${JSONObject.quote(pendingNextSignature)}," +
+                                    "$allowVipClick,$nativeFallback)"
                                 // A new document has a new window. Install on first use in that
                                 // document, including after a redirect between two polls.
                                 evaluate("typeof window.__frembedVipScan === 'function' ? $call : false") { value ->
@@ -1320,46 +1375,50 @@ internal object FrembedVipWebView {
                                             vipPhase in 0..2) {
                                             val step = vipPhase
                                             val controlId = json.optString("controlId", "")
-                                            val delay = if (phaseAttemptCount == 0) NEW_CONTROL_DELAY_MS else
-                                                if (step == 2) RETRY_FINAL_MS else RETRY_VIP_MS
-                                            val maxAttempts = if (step == 2) 4 else 8
-                                            if (phaseAttemptCount < maxAttempts && now - lastTapAt >= delay) {
+                                            val domClicked = json.optBoolean("clicked") &&
+                                                json.optString("clickMethod") == "dom"
+                                            val nativeRequested = json.optBoolean("requiresNativeTap")
+                                            var didClick = domClicked
+                                            if (nativeRequested) {
                                                 val vw = json.optDouble("vw", 0.0)
                                                 val vh = json.optDouble("vh", 0.0)
                                                 if (vw > 0 && vh > 0 && view.width > 0 && view.height > 0) {
                                                     val x = (json.optDouble("x", Double.NaN) * view.width / vw).toFloat()
                                                     val y = (json.optDouble("y", Double.NaN) * view.height / vh).toFloat()
                                                     if (x >= 0 && y >= 0 && x < view.width && y < view.height) {
-                                                        lastTapAt = now
-                                                        if (awaitingPhase != step) {
-                                                            val stage = when (step) {
-                                                                0 -> Stage.VIP
-                                                                1 -> Stage.LINK
-                                                                else -> Stage.PLAY
-                                                            }
-                                                            deadline.advance(stage, now)
-                                                            pendingNextSignature = json.optString("nextSignature", "")
-                                                            if (step == 1) {
-                                                                // Do not retain trailers/ads from the first
-                                                                // VIP control before the link stage starts.
-                                                                firstManifest.set(null)
-                                                                masterManifest.set(null)
-                                                                firstManifestAt.set(0L)
-                                                                segmentObserved.set(false)
-                                                                linkStepClicked.set(true)
-                                                            }
-                                                        }
-                                                        awaitingPhase = step
-                                                        phaseAttemptCount++
-                                                        // The click arms capture for the selected title.
-                                                        vipActivated.set(true)
-                                                        if (step == 1) previousLinkControlId = controlId
-                                                        Log.i(TAG, "VIP clic étape=$step tentative=$phaseAttemptCount " +
-                                                            "en attente de confirmation")
                                                         dispatchTap(x, y)
-                                                        acted = true
+                                                        didClick = true
                                                     }
                                                 }
+                                            }
+                                            if (didClick) {
+                                                lastTapAt = now
+                                                if (awaitingPhase != step) {
+                                                    val stage = when (step) {
+                                                        0 -> Stage.VIP
+                                                        1 -> Stage.LINK
+                                                        else -> Stage.PLAY
+                                                    }
+                                                    deadline.advance(stage, now)
+                                                    pendingNextSignature = json.optString("nextSignature", "")
+                                                    if (step == 1) {
+                                                        // Ignore pre-intermediate media, not the
+                                                        // source generated by the confirmed click.
+                                                        firstManifest.set(null)
+                                                        masterManifest.set(null)
+                                                        firstManifestAt.set(0L)
+                                                        segmentObserved.set(false)
+                                                        linkStepClicked.set(true)
+                                                    }
+                                                }
+                                                awaitingPhase = step
+                                                phaseAttemptCount++
+                                                vipActivated.set(true)
+                                                if (step == 1) previousLinkControlId = controlId
+                                                Log.i(TAG, "VIP clic étape=$step méthode=" +
+                                                    (if (domClicked) "DOM" else "touch secours") +
+                                                    " tentative=$phaseAttemptCount, confirmation attendue")
+                                                acted = true
                                             }
                                         }
                                         val reason = json.optString("reason")
