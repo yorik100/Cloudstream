@@ -1,4 +1,4 @@
-version = 64
+version = 65
 
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
@@ -13,7 +13,7 @@ dependencies {
 }
 
 cloudstream {
-    description = "Frembed · Lecteurs gratuits et VIP en parallèle, WebView invisible"
+    description = "Frembed · Lecteurs gratuits et VIP en parallèle"
     authors = listOf("yorik100")
     status = 3
     tvTypes = listOf("Movie", "TvSeries")
