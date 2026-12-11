@@ -60,12 +60,13 @@ internal object FrembedVipWebView {
     private const val MAX_RETRY_DELAY_MS = 4_000L
     private const val ACTIVITY_READY_WAIT_MS = 12_000L
     // Check promptly after an action, then give an idle renderer time to work.
-    private const val FAST_POLL_MS = 120L
+    private const val MIN_POLL_MS = 50L
+    private const val IDLE_POLL_MS = 150L
     private const val MAX_POLL_MS = 750L
     // The site often renders its next VIP screen asynchronously. Retries must
     // not repeatedly re-click a React control before it has settled.
     private const val NEW_CONTROL_DELAY_MS = 100L
-    private const val RETRY_EPISODE_MS = 1_000L
+    private const val RETRY_EPISODE_MS = 500L
     private const val RETRY_VIP_MS = 1_000L
     private const val RETRY_FINAL_MS = 2_000L
     private const val MANIFEST_CONFIRM_MS = 2_000L
@@ -357,7 +358,7 @@ internal object FrembedVipWebView {
               const publish = () => {
                 try {
                   const now = Date.now();
-                  if (now - lastPublishedAt < 500) return;
+                  if (now - lastPublishedAt < 250) return;
                   const playback = readPlayback();
                   if (playback && playback.playing) {
                     lastPublishedAt = now;
@@ -371,7 +372,7 @@ internal object FrembedVipWebView {
                   }
                 } catch (_) {}
               };
-              w.setInterval(publish, 750);
+              w.setInterval(publish, 500);
               w.document.addEventListener('playing', publish, true);
               w.document.addEventListener('timeupdate', publish, true);
             }
@@ -552,6 +553,9 @@ internal object FrembedVipWebView {
                             }
                             val userAgent = view.settings.userAgentString.orEmpty()
                             val deadline = VipDeadline(SystemClock.uptimeMillis())
+                            var pageReadySince: Long? = null
+                            var seenControl = false
+                            var expanding = false
                             var lastTapAt = 0L
                             // Progress is monotonic within a title page: VIP -> link -> play -> HLS.
                             // Once episode selection is confirmed, do not reselect it just because
@@ -785,7 +789,7 @@ internal object FrembedVipWebView {
                                     (selectedSeasonNum!==null && selectedSeasonNum!==expectedSeason) ||
                                     iframeState==='mismatch');
                                   let selectionConfirmed=expectedEpisode<=0;
-                                  const details = {iframeState,playingEpisode:playerBadge ? playerBadge.episode : selectedEpisodeNum,
+                                  const details = {pageReady:document.readyState==='complete',iframeState,playingEpisode:playerBadge ? playerBadge.episode : selectedEpisodeNum,
                                     playingSeason:playerBadge ? playerBadge.season : selectedSeasonNum,mismatched:Boolean(mismatch)};
                                   const inspect = $playerProbe;
                                   if (!window.__frembedVipMessageListenerV60) {
@@ -1055,10 +1059,9 @@ internal object FrembedVipWebView {
                             }
 
                             val polling = object : Runnable {
-                                private var pollDelayMs = FAST_POLL_MS
-
-                                private fun scheduleNext(acted: Boolean) {
-                                    pollDelayMs = if (acted) FAST_POLL_MS else minOf(pollDelayMs * 2, MAX_POLL_MS)
+                                private fun scheduleNext(scanMs: Long, acted: Boolean) {
+                                    val floor = if (acted) MIN_POLL_MS else IDLE_POLL_MS
+                                    val pollDelayMs = (scanMs * (if (acted) 1 else 4)).coerceIn(floor, MAX_POLL_MS)
                                     val remaining = deadline.remainingMs(SystemClock.uptimeMillis()).coerceAtLeast(0L)
                                     handler.postDelayed(this, minOf(pollDelayMs, remaining))
                                 }
@@ -1087,7 +1090,7 @@ internal object FrembedVipWebView {
                                                 loggedUnreadableDom = true
                                                 Log.w(TAG, "Réponse DOM illisible, nouvelle lecture en attente")
                                             }
-                                            scheduleNext(acted = false)
+                                            scheduleNext(now - startedAt, acted = false)
                                             return@readControls
                                         }
                                         if (request.type == "tv") {
@@ -1224,16 +1227,27 @@ internal object FrembedVipWebView {
                                                 }
                                             }
                                         }
-                                        if (json.optString("reason") == "episode_list_open") {
+                                        val reason = json.optString("reason")
+                                        pageReadySince = if (json.optBoolean("pageReady")) pageReadySince ?: now else null
+                                        val readySince = pageReadySince
+                                        if (json.optBoolean("found")) seenControl = true
+                                        if (reason == "expand_episode_list" || reason.startsWith("episode_list_")) expanding = true
+                                        if (json.optBoolean("episodeReady")) expanding = false
+                                        if (alternate != null && !seenControl && !expanding &&
+                                            (request.type == "movie" || !episodeLocked) && readySince != null && now - readySince > 9_000L) {
+                                            stalled("lecteur introuvable")
+                                            return@readControls
+                                        }
+                                        if (reason == "episode_list_open") {
                                             deadline.advance(Stage.EPISODE_LIST, now)
                                         }
-                                        scheduleNext(acted)
+                                        scheduleNext(now - startedAt, acted)
                                     }
                                 }
                             }
                             poll = polling
                             view.loadUrl(pageUrl)
-                            handler.postDelayed(polling, FAST_POLL_MS)
+                            handler.postDelayed(polling, MIN_POLL_MS)
                         } catch (error: Exception) {
                             Log.e(TAG, "Impossible de lancer le navigateur VIP", error)
                             finish(null)

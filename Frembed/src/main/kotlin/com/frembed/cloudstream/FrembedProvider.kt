@@ -1865,6 +1865,7 @@ class FrembedProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean = supervisorScope {
+        val lookupStart = android.os.SystemClock.elapsedRealtime()
         val request = FrembedPlaybackRequest.decode(data)
             ?: throw ErrorLoadingException("Données Frembed invalides")
         // An intermittent KeepLink/config timeout should not masquerade as an
@@ -1927,6 +1928,7 @@ class FrembedProvider : MainAPI() {
                 } else {
                     Log.i(LOG_TAG, "Recherche VIP autorisée (disponibilité=$siteVip) " +
                         "S${request.season}E${request.episode}")
+                    Log.i(LOG_TAG, "Début WebView VIP à +${android.os.SystemClock.elapsedRealtime() - lookupStart} ms")
                     val vip = FrembedVipWebView.resolve(mainUrl, request)
                     if (vip != null) {
                         liveLinkCallback(newExtractorLink(
@@ -1938,6 +1940,7 @@ class FrembedProvider : MainAPI() {
                             referer = vip.referer
                             headers = vip.headers
                         })
+                        Log.i(LOG_TAG, "Source VIP transmise à +${android.os.SystemClock.elapsedRealtime() - lookupStart} ms")
                         true
                     } else {
                         Log.i(LOG_TAG, "VIP non obtenu à l'issue de la résolution réelle " +
@@ -2016,6 +2019,7 @@ class FrembedProvider : MainAPI() {
             // successfully published VIP source into a global loadLinks error.
             Log.w(LOG_TAG, "Résolution gratuite échouée après le VIP", error)
         }
+        Log.i(LOG_TAG, "Fin loadLinks à +${android.os.SystemClock.elapsedRealtime() - lookupStart} ms")
         emittedAny.get()
     }
 }
