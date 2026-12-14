@@ -50,4 +50,26 @@ class AfterDarkDomainResolverTest {
         assertTrue(extract(button("https://gostrm.mom") + button("https://other.example")).isEmpty())
         assertTrue(extract(button("https://gostrm.mom") + button("")).isEmpty())
     }
+
+    @Test fun publishedFallbackCloudflareChallengeIsUsable() {
+        fun permitted(trusted: Boolean, code: Int, mitigation: String? = null,
+                      html: String = "", server: Boolean = false, ray: Boolean = false) =
+            AfterDarkDomainResolver.mayUseTrustedFallbackWithCloudflare(
+                trusted, code, mitigation, html, server, ray,
+            )
+        assertTrue(permitted(true, 403, "challenge"))
+        assertTrue(permitted(true, 503, "challenge"))
+        assertTrue(permitted(true, 403, server = true, ray = true))
+        assertFalse(permitted(false, 403, "challenge"))
+        assertFalse(permitted(true, 404, "challenge"))
+        assertFalse(permitted(true, 403))
+        assertFalse(permitted(true, 503, server = true, ray = true))
+    }
+
+    @Test fun nativeNetworkFailureCanBeCheckedInPublishedBrowser() {
+        assertTrue(AfterDarkDomainResolver.browserProbeUseful("GoStrm : connexion impossible (UnknownHostException)"))
+        assertTrue(AfterDarkDomainResolver.browserProbeUseful("GoStrm : HTTP 403"))
+        assertFalse(AfterDarkDomainResolver.browserProbeUseful("GoStrm : HTTP 404"))
+        assertFalse(AfterDarkDomainResolver.browserProbeUseful(null))
+    }
 }

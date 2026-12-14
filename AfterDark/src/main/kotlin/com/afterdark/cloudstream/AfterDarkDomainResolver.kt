@@ -26,6 +26,10 @@ internal class AfterDarkDomainResolver {
     // The directory can be healthy even while the target site denies HTTP access.
     private var registryHealthy = false
     private var registryPublishedOrigin: String? = null
+    // Browser fallback is allowed only for a host advertised by the directory
+    // or the valid GitHub KeepLink. Native transport failures are not proof
+    // that the advertised host is wrong on a real Android phone.
+    private var publishedBrowserCandidate: String? = null
 
     /** Avoid a permanent stale origin and simultaneous refresh storms. */
     suspend fun invalidate(expectedOrigin: String): Boolean = resolutionMutex.withLock {
@@ -63,8 +67,12 @@ internal class AfterDarkDomainResolver {
             cloudflareVerificationRequired = false
             registryHealthy = false
             registryPublishedOrigin = null
-            val attempted = mutableSetOf<String>()
-            Log.i(TAG, "Diagnostic v122 : début résolution du domaine")
+            publishedBrowserCandidate = null
+            // false: attempted but not known to be a Cloudflare denial;
+            // true: the same trusted domain was denied by Cloudflare already.
+            // Avoid sending another identical request via KeepLink/default.
+            val attempted = mutableMapOf<String, Boolean>()
+            Log.i(TAG, "Diagnostic v123 : début résolution du domaine")
             resolveWithClassicHttp(attempted)?.let { origin ->
                 cachedOrigin = origin
                 lastFailureMessage = null
@@ -104,23 +112,44 @@ internal class AfterDarkDomainResolver {
             // A fresh install must still work when the announcement or GitHub
             // registry is unavailable. Validate the shipped origin as well.
             Log.i(TAG, "Validation du domaine de secours intégré : $DEFAULT_ORIGIN")
-            validateWithClassicHttp(DEFAULT_ORIGIN, attempted)?.let { origin ->
+            validateWithClassicHttp(DEFAULT_ORIGIN, attempted, trustedFallback = true)?.let { origin ->
                 cachedOrigin = origin
-                lastFailureMessage = null
+                if (!cloudflareVerificationRequired) lastFailureMessage = null
                 lastDeniedAt = 0L
                 return@withLock origin
             }
-            if (lastFailureMessage != null) {
+            if (publishedBrowserCandidate == null && browserProbeUseful(lastFailureMessage)) {
+                // The built-in origin is the very last fallback, and its actual
+                // identity is still verified only by the JSON parser/WebView.
+                publishedBrowserCandidate = DEFAULT_ORIGIN
+                Log.w(TAG, "Secours intégré : échec HTTP natif ; vérification par WebView")
+            }
+            publishedBrowserCandidate?.let { advertised ->
+                // The published HTTPS URL is trusted, but its API will be
+                // checked by the existing first-party WebView/JSON parser.
+                // Never accept the URL merely because it looks like a site.
+                cachedOrigin = advertised
+                lastDeniedAt = 0L
+                lastFailureMessage = "GoStrm : vérification dans le navigateur requise"
+                Log.w(TAG, "Domaine publié non joignable par HTTP natif ; " +
+                    "vérification WebView sur $advertised")
+                AfterDarkBrowserCatalogue.startVerification(advertised)
+                return@withLock advertised
+            }
+            if (lastFailureMessage == null) {
+                lastFailureMessage = "GoStrm : résolution impossible (registre, KeepLink et secours indisponibles)"
+            }
+            // Avoid hiding the real failure behind a generic missing-link error.
+            Log.w(TAG, "Aucun domaine GoStrm utilisable : ${lastFailureMessage}")
+            if (lastFailureMessage?.contains("HTTP 403") == true ||
+                lastFailureMessage?.contains("HTTP 503") == true) {
                 lastDeniedAt = android.os.SystemClock.elapsedRealtime()
-                Log.w(TAG, lastFailureMessage.orEmpty())
-            } else {
-                Log.w(TAG, "Aucun domaine GoStrm accessible")
             }
             null
         }
     }
 
-    private suspend fun resolveWithClassicHttp(attempted: MutableSet<String>): String? {
+    private suspend fun resolveWithClassicHttp(attempted: MutableMap<String, Boolean>): String? {
         val source = runCatching {
             app.get(
                 url = SOURCE_URL,
@@ -130,12 +159,14 @@ internal class AfterDarkDomainResolver {
             )
         }.onFailure { error ->
             if (error is CancellationException) throw error
+            lastFailureMessage = "Registre indisponible : ${error.javaClass.simpleName}"
             Log.w(TAG, "Échec du registre avec le client HTTP classique", error)
         }.getOrNull() ?: return null
 
         Log.i(TAG, "Registre HTTP ${source.okhttpResponse.code} type=${source.okhttpResponse.header("Content-Type")?.substringBefore(';').orEmpty()} hôteFinal=${source.okhttpResponse.request.url.host}")
         if (source.okhttpResponse.code !in 200..299) {
-            Log.w(TAG, "Registre AfterDark : HTTP ${source.okhttpResponse.code}")
+            lastFailureMessage = "Registre : HTTP ${source.okhttpResponse.code}"
+            Log.w(TAG, lastFailureMessage.orEmpty())
             return null
         }
 
@@ -144,11 +175,20 @@ internal class AfterDarkDomainResolver {
         // An invalid or ambiguous target must fall back to GitHub.
         val published = extractCurrentOrigins(source.text)
         Log.i(TAG, "Registre : ${published.size} domaine(s) extrait(s) du bouton Voir le site")
-        val publishedOrigin = published.singleOrNull() ?: return null
+        val publishedOrigin = published.singleOrNull() ?: run {
+            lastFailureMessage = "Registre : lien Voir le site absent ou ambigu"
+            Log.w(TAG, lastFailureMessage.orEmpty())
+            return null
+        }
         registryHealthy = true
         Log.i(TAG, "Registre : candidat $publishedOrigin")
         registryPublishedOrigin = publishedOrigin
-        return validateWithClassicHttp(publishedOrigin, attempted)
+        return validateWithClassicHttp(publishedOrigin, attempted).also { validated ->
+            if (validated == null && browserProbeUseful(lastFailureMessage)) {
+                publishedBrowserCandidate = publishedOrigin
+                Log.w(TAG, "Registre : candidat publié conservé pour vérification WebView")
+            }
+        }
     }
 
     /**
@@ -156,7 +196,7 @@ internal class AfterDarkDomainResolver {
      * HTTPS origin published in KeepLinkAfterDark.txt, then validate the actual site
      * before accepting or caching it. Nothing is persisted on the device.
      */
-    private suspend fun resolveFromKeepLink(attempted: MutableSet<String>): String? {
+    private suspend fun resolveFromKeepLink(attempted: MutableMap<String, Boolean>): String? {
         val response = runCatching {
             app.get(
                 url = KEEP_LINK_URL,
@@ -169,11 +209,15 @@ internal class AfterDarkDomainResolver {
             )
         }.onFailure { error ->
             if (error is CancellationException) throw error
+            lastFailureMessage = "KeepLink : ${error.javaClass.simpleName}"
             Log.w(TAG, "Lecture de KeepLinkAfterDark.txt impossible", error)
         }.getOrNull() ?: return null
 
         Log.i(TAG, "KeepLink HTTP ${response.okhttpResponse.code} type=${response.okhttpResponse.header("Content-Type")?.substringBefore(';').orEmpty()}")
-        if (response.okhttpResponse.code !in 200..299) return null
+        if (response.okhttpResponse.code !in 200..299) {
+            lastFailureMessage = "KeepLink : HTTP ${response.okhttpResponse.code}"
+            return null
+        }
 
         val candidates = response.text.lineSequence()
             .map(String::trim)
@@ -181,15 +225,21 @@ internal class AfterDarkDomainResolver {
             .mapNotNull(::normalizeOrigin)
             .distinct().toList()
         Log.i(TAG, "KeepLink : ${candidates.size} domaine(s) valide(s) syntaxiquement")
+        if (candidates.isEmpty()) lastFailureMessage = "KeepLink : aucun domaine HTTPS valide"
         for (candidate in candidates) {
             Log.i(TAG, "KeepLink : candidat $candidate")
-            validateWithClassicHttp(candidate, attempted)?.let { return it }
+            validateWithClassicHttp(candidate, attempted, trustedFallback = true)?.let { return it }
+            if (publishedBrowserCandidate == null && browserProbeUseful(lastFailureMessage)) {
+                publishedBrowserCandidate = candidate
+                Log.w(TAG, "KeepLink : candidat publié conservé pour vérification WebView")
+            }
         }
         return null
     }
 
     private suspend fun validateWithClassicHttp(
-        candidateOrigin: String, attempted: MutableSet<String>,
+        candidateOrigin: String, attempted: MutableMap<String, Boolean>,
+        trustedFallback: Boolean = false,
     ): String? {
         val normalizedCandidate = normalizeOrigin(candidateOrigin) ?: run {
             Log.w(TAG, "Validation : origine syntaxiquement invalide")
@@ -199,10 +249,19 @@ internal class AfterDarkDomainResolver {
             Log.w(TAG, "Validation : le candidat est le registre lui-même")
             return null
         }
-        if (!attempted.add(normalizedCandidate)) {
+        val previousCloudflareDenial = attempted[normalizedCandidate]
+        if (previousCloudflareDenial != null) {
+            if (trustedFallback && previousCloudflareDenial) {
+                Log.w(TAG, "Source de secours reconnue après précédent refus Cloudflare : $normalizedCandidate")
+                cloudflareVerificationRequired = true
+                lastFailureMessage = "GoStrm : vérification Cloudflare requise (HTTP 403)"
+                AfterDarkBrowserCatalogue.startVerification(normalizedCandidate)
+                return normalizedCandidate
+            }
             Log.i(TAG, "Candidat déjà testé, requête ignorée : $normalizedCandidate")
             return null
         }
+        attempted[normalizedCandidate] = false
         Log.i(TAG, "Validation HTTP de $normalizedCandidate")
 
         val response = runCatching {
@@ -214,6 +273,7 @@ internal class AfterDarkDomainResolver {
             )
         }.onFailure { error ->
             if (error is CancellationException) throw error
+            lastFailureMessage = "GoStrm : connexion impossible (${error.javaClass.simpleName})"
             Log.w(TAG, "Validation HTTP classique impossible pour $normalizedCandidate", error)
         }.getOrNull() ?: return null
 
@@ -239,6 +299,26 @@ internal class AfterDarkDomainResolver {
                     }
                 }
             }
+            // The registry can be blocked on a real phone while GitHub KeepLink
+            // is reachable. KeepLink/default are pre-existing trusted sources:
+            // a Cloudflare denial proves the host responds, not that it is dead.
+            // This branch is never used for arbitrary URL candidates.
+            val cloudflareDenial = mayUseTrustedFallbackWithCloudflare(
+                trustedFallback = true, code = code,
+                mitigation = response.okhttpResponse.header("cf-mitigated"),
+                html = runCatching { response.text.take(12_000) }.getOrDefault(""),
+                cloudflareServer = cloudflareServerHeader(response.okhttpResponse.header("Server")),
+                cloudflareRay = response.okhttpResponse.header("cf-ray") != null,
+            )
+            if (cloudflareDenial) attempted[normalizedCandidate] = true
+            if (trustedFallback && cloudflareDenial) {
+                cloudflareVerificationRequired = true
+                lastFailureMessage = "GoStrm : vérification Cloudflare requise (HTTP $code)"
+                Log.w(TAG, "Source de secours reconnue, mais accès HTTP $code : $normalizedCandidate")
+                AfterDarkBrowserCatalogue.startVerification(normalizedCandidate)
+                return normalizedCandidate
+            }
+            lastFailureMessage = "GoStrm : HTTP $code"
             Log.w(TAG, "Domaine rejeté : HTTP $code")
             return null
         }
@@ -316,6 +396,30 @@ internal class AfterDarkDomainResolver {
         const val DENIAL_COOLDOWN_MS = 5_000L
 
         // The Server and CF-Ray headers alone do not prove a challenge.
+        /** A published link is worth probing in a browser after a native
+         * connection failure or denial, never after a definite 404/410. */
+        internal fun browserProbeUseful(failure: String?): Boolean = failure != null &&
+            (failure.startsWith("GoStrm : connexion impossible") ||
+                failure.startsWith("GoStrm : HTTP 403") ||
+                failure.startsWith("GoStrm : HTTP 503"))
+
+        internal fun cloudflareServerHeader(header: String?): Boolean =
+            header?.contains("cloudflare", ignoreCase = true) == true
+
+        /** Trust only an existing registry-fallback domain when its HTTP result is
+         * a Cloudflare verification or an identifiable Cloudflare 403. A bare 403
+         * without Cloudflare evidence is NOT treated as a completed verification. */
+        internal fun mayUseTrustedFallbackWithCloudflare(
+            trustedFallback: Boolean,
+            code: Int,
+            mitigation: String?,
+            html: String,
+            cloudflareServer: Boolean,
+            cloudflareRay: Boolean,
+        ): Boolean = trustedFallback && (code == 403 || code == 503) &&
+            (isChallengeResponse(mitigation, html) ||
+                (code == 403 && cloudflareServer && cloudflareRay))
+
         internal fun isChallengeResponse(mitigation: String?, html: String): Boolean =
             mitigation?.trim()?.equals("challenge", ignoreCase = true) == true ||
                 (html.contains("/cdn-cgi/challenge-platform/", ignoreCase = true) &&
