@@ -1,4 +1,4 @@
-version = 72
+version = 73
 
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
@@ -19,5 +19,8 @@ cloudstream {
     tvTypes = listOf("Movie", "TvSeries")
     language = "fr"
     iconUrl = "$publishedIconBase/KeepLinkFrembed.png"
-    isCrossPlatform = true
+    // CS3D exécute les extensions Android .cs3 via dex2jar et des shims Android.
+    // Ne pas demander le JAR "cross-platform" du plugin Gradle : Frembed
+    // utilise volontairement android.webkit.WebView pour le parcours VIP.
+    isCrossPlatform = false
 }
