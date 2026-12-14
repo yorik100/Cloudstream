@@ -1,4 +1,4 @@
-version = 71
+version = 72
 
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
@@ -19,5 +19,5 @@ cloudstream {
     tvTypes = listOf("Movie", "TvSeries")
     language = "fr"
     iconUrl = "$publishedIconBase/KeepLinkFrembed.png"
-    isCrossPlatform = false
+    isCrossPlatform = true
 }

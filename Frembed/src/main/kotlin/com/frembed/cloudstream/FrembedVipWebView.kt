@@ -208,6 +208,16 @@ internal object FrembedVipWebView {
         if (context is Activity) foregroundActivity = WeakReference(context)
     }
 
+    /** CS3D runs the extension in a sandbox with a headless Android Activity.
+     * Its browser is a RemoteBrowser in the host app (Edge WebView2), and does
+     * NOT require android.R.id.content or an attached Android window.
+     */
+    private val isCs3dRuntime: Boolean by lazy {
+        runCatching {
+            Class.forName("android.webkit.RemoteBrowsers", false, WebView::class.java.classLoader)
+        }.isSuccess
+    }
+
     private fun activity(): Activity? {
         foregroundActivity?.get()?.let { active ->
             if (!active.isFinishing && !active.isDestroyed) return active
@@ -435,7 +445,12 @@ internal object FrembedVipWebView {
                     // loadLinks can start while CloudStream is still creating its
                     // player Activity. In v60 this returned null immediately, and
                     // three short retries could trigger "Aucun lien trouvé".
-                    val activityReady = withTimeoutOrNull(ACTIVITY_READY_WAIT_MS) {
+                    // On cs3d, the browser lives in a separate desktop host.
+                    // The sandbox Activity is deliberately not attached to any
+                    // Android View hierarchy; waiting for its content view can
+                    // never succeed. Remote WebView does work without a parent.
+                    val desktopBrowser = isCs3dRuntime
+                    val activityReady = desktopBrowser || withTimeoutOrNull(ACTIVITY_READY_WAIT_MS) {
                         var ready = false
                         while (!ready) {
                             val host = activity()?.takeUnless { it.isFinishing || it.isDestroyed }
@@ -445,6 +460,9 @@ internal object FrembedVipWebView {
                         }
                         true
                     } == true
+                    if (desktopBrowser) {
+                        Log.i(TAG, "cs3d détecté : navigateur WebView2 distant, sans Activity attachée")
+                    }
                     if (!activityReady) {
                         Log.w(TAG, "Impossible de trouver une Activity attachée après attente")
                         return@withContext null
@@ -488,19 +506,26 @@ internal object FrembedVipWebView {
 
                         try {
                             val activity = activity()?.takeUnless { it.isFinishing }
-                            if (activity == null) {
-                                Log.w(TAG, "Activity indisponible pour le navigateur VIP")
+                            val browserContext: Context? = if (desktopBrowser) {
+                                // The plugin's own context is already registered by
+                                // Plugin.load(context). In CS3D it is a headless
+                                // Activity, valid for a remote WebView constructor.
+                                contextRef?.get() ?: activity
+                            } else activity
+                            if (browserContext == null) {
+                                Log.w(TAG, "Context indisponible pour le navigateur VIP")
                                 finish(null, alternate)
                                 return@suspendCancellableCoroutine
                             }
 
-                            val parent = activity.findViewById<FrameLayout>(android.R.id.content)
-                            if (parent == null || !parent.isAttachedToWindow) {
+                            val parent = if (desktopBrowser) null else
+                                activity?.findViewById<FrameLayout>(android.R.id.content)
+                            if (!desktopBrowser && (parent == null || !parent.isAttachedToWindow)) {
                                 Log.w(TAG, "Conteneur CloudStream non disponible pour le VIP invisible")
                                 finish(null, alternate)
                                 return@suspendCancellableCoroutine
                             }
-                            val view = InputIsolatedWebView(activity)
+                            val view = InputIsolatedWebView(browserContext)
                             browser = view
                             view.apply {
                                 alpha = 0.0f
@@ -522,7 +547,7 @@ internal object FrembedVipWebView {
                             }
                             val playerOrigin = mainUrl.trimEnd('/')
                             val playerProbe = vipPlayerProbe(playerOrigin, request)
-                            runCatching {
+                            if (!desktopBrowser) runCatching {
                                 if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                                     WebViewCompat.addDocumentStartJavaScript(
                                         view, "$playerProbe(window);", setOf("*"),
@@ -533,7 +558,7 @@ internal object FrembedVipWebView {
                             // subframes / WebAudio too. Apply it before any title loads.
                             // Falling back to JS does not alter STREAM_MUSIC volume or
                             // the CloudStream player's sound.
-                            val nativeAudioMuted = runCatching {
+                            val nativeAudioMuted = if (desktopBrowser) false else runCatching {
                                 if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
                                     WebViewCompat.setAudioMuted(view, true)
                                     WebViewCompat.isAudioMuted(view)
@@ -543,7 +568,7 @@ internal object FrembedVipWebView {
                             // Install the HTML mute IN ADDITION to native muting. In
                             // practice some Chromium versions still play audio from
                             // sandboxed frames despite reporting native mute enabled.
-                            val silentDocumentStart = runCatching {
+                            val silentDocumentStart = if (desktopBrowser) false else runCatching {
                                 if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                                     WebViewCompat.addDocumentStartJavaScript(view, muteMediaScript, setOf("*"))
                                     true
@@ -731,11 +756,20 @@ internal object FrembedVipWebView {
                             // stop the WebView from running, and index 0 guarantees that
                             // the CloudStream player and its controls stay above it.
                             // No toolbar, foreground promotion or visibility ticker.
-                            parent.addView(view, 0, FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                            ))
-                            Log.i(TAG, "WebView VIP toujours invisible en arrière-plan, audio isolé")
+                            if (desktopBrowser) {
+                                // CS3D's RemoteBrowserHost supplies a hidden 1280x720
+                                // WebView2 page. No dialog and no Android view window.
+                                // Layout gives DOM controls a usable viewport while
+                                // their click() remains an exact JavaScript action.
+                                view.layout(0, 0, 1280, 720)
+                                Log.i(TAG, "WebView VIP WebView2 distante lancée sans fenêtre")
+                            } else {
+                                parent!!.addView(view, 0, FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                ))
+                                Log.i(TAG, "WebView VIP toujours invisible en arrière-plan, audio isolé")
+                            }
 
                             val installScan = """
                                 window.__frembedVipScan = function(phase, awaiting, previouslyVerified, previousLinkId, previousNextSignature, allowVipClick, nativeFallback) {
@@ -1105,7 +1139,10 @@ internal object FrembedVipWebView {
                                     SystemClock.uptimeMillis() - lastTapAt >= minClickDelay
                                 // Try exact-element DOM clicks first. Only use native screen
                                 // coordinates if two DOM attempts did not advance the stage.
-                                val nativeFallback = phaseAttemptCount >= 2
+                                // The CS3D browser is remote and offscreen: physical tap
+                                // coordinates cannot be trusted as Android viewport pixels.
+                                // Its exact JS e.click() works independently of geometry.
+                                val nativeFallback = !desktopBrowser && phaseAttemptCount >= 2
                                 val call = "window.__frembedVipScan($vipPhase,$awaitingPhase,$episodeLocked," +
                                     "${JSONObject.quote(previousLinkControlId)},${JSONObject.quote(pendingNextSignature)}," +
                                     "$allowVipClick,$nativeFallback)"
