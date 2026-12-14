@@ -13,6 +13,21 @@ internal class AfterDarkDomainResolver {
     @Volatile
     private var cachedOrigin: String? = null
 
+    private var lastCatalogueInvalidation = 0L
+
+    /** Avoid a permanent stale origin and simultaneous refresh storms. */
+    suspend fun invalidate(expectedOrigin: String): Boolean = resolutionMutex.withLock {
+        if (cachedOrigin != expectedOrigin) return@withLock false
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (lastCatalogueInvalidation != 0L && now - lastCatalogueInvalidation < 60_000L) {
+            return@withLock false
+        }
+        lastCatalogueInvalidation = now
+        cachedOrigin = null
+        Log.i(TAG, "Domaine invalidé après erreur catalogue")
+        true
+    }
+
     /**
      * Resolves the current AfterDark origin with the regular CloudStream HTTP
      * client. Only a successful resolution is cached, and only in RAM.
@@ -130,10 +145,7 @@ internal class AfterDarkDomainResolver {
         }.getOrNull() ?: return null
 
         if (response.okhttpResponse.code !in 200..299) return null
-        if (!looksLikeAfterDarkApplication(response.text)) {
-            Log.w(TAG, "Domaine $normalizedCandidate : HTTP 2xx mais page AfterDark non reconnue")
-            return null
-        }
+        val recognizableFrontend = looksLikeAfterDarkApplication(response.text)
 
         val finalOrigin = response.okhttpResponse.request.url.let { url ->
             val scheme = url.scheme
@@ -144,6 +156,31 @@ internal class AfterDarkDomainResolver {
         }
         if (isSourceOrigin(finalOrigin)) return null
 
+        // The HTML title and asset names are only hints, not mandatory when
+        // a real catalogue response confirms the application's identity.
+        if (!recognizableFrontend) {
+            val catalogue = try {
+                app.get(
+                    url = "$finalOrigin/api/explore/films",
+                    headers = SOURCE_HEADERS + ("Accept" to "application/json"),
+                    referer = "$finalOrigin/",
+                    cacheTime = 0,
+                    timeout = 5L,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return null
+            }
+            if (catalogue.okhttpResponse.code !in 200..299) return null
+            val items = runCatching { AfterDarkCatalogue.parse(catalogue.text, home = true) }
+                .getOrNull().orEmpty()
+            if (items.none { it.optString("title").isNotBlank() }) {
+                Log.w(TAG, "Domaine $finalOrigin : frontend et catalogue non reconnus")
+                return null
+            }
+            Log.i(TAG, "Domaine validé par le JSON du catalogue")
+        }
         return finalOrigin
     }
 

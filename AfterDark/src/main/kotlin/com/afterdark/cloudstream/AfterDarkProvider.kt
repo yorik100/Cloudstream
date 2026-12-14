@@ -56,7 +56,9 @@ class AfterDarkProvider : MainAPI() {
     private val tmdbApi = "https://api.themoviedb.org/3"
     private val tmdbApiKey = "f3d757824f08ea2cff45eb8f47ca3a1e"
     private val posterLookups = ConcurrentHashMap<TitleKey, String>()
-    private val posterSlots = Semaphore(8)
+    private val posterSlots = Semaphore(16)
+    private val posterMisses = ConcurrentHashMap<TitleKey, Long>()
+    private val posterBudgetMs = 2_000L
     private data class TitleKey(val type: String, val tmdb: Int)
 
     private val domainResolver = AfterDarkDomainResolver()
@@ -109,47 +111,92 @@ class AfterDarkProvider : MainAPI() {
 
     private suspend fun tmdbPoster(key: TitleKey): String? {
         posterLookups[key]?.let { return it }
+        if ((posterMisses[key] ?: 0L) > System.currentTimeMillis()) return null
         return posterSlots.withPermit {
             posterLookups[key]?.let { return@withPermit it }
+            if ((posterMisses[key] ?: 0L) > System.currentTimeMillis()) return@withPermit null
             // Portrait poster, never TMDB backdrop_path / GoStrm's wide banner.
             val response = try {
                 app.get(
                     url = "$tmdbApi/${key.type}/${key.tmdb}?api_key=$tmdbApiKey&language=fr-FR",
                     headers = mapOf("Accept" to "application/json"),
                     cacheTime = 86_400,
-                    timeout = 5L,
+                    timeout = 3L,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                Log.w(PROVIDER_TAG, "Affiche TMDB non disponible: ${key.type}-${key.tmdb}", error)
+                Log.w(PROVIDER_TAG, "Affiche TMDB non disponible: ${key.type}-${key.tmdb} (${error.javaClass.simpleName})")
                 return@withPermit null
             }
-            if (response.code !in 200..299) return@withPermit null
-            val path = runCatching { JSONObject(response.text).stringOrNull("poster_path") }
-                .getOrNull()
-            AfterDarkArtwork.imageUrl(path)?.also { posterLookups.putIfAbsent(key, it) }
+            if (response.code !in 200..299) {
+                if (response.code == 404) posterMisses[key] = System.currentTimeMillis() + 300_000L
+                return@withPermit null
+            }
+            val node = runCatching { JSONObject(response.text) }.getOrNull() ?: return@withPermit null
+            val image = AfterDarkArtwork.imageUrl(node.stringOrNull("poster_path"))
+            if (image != null) posterLookups.putIfAbsent(key, image)
+            else posterMisses[key] = System.currentTimeMillis() + 300_000L
+            image
         }
     }
 
-    private suspend fun cataloguePosters(items: List<JSONObject>): Map<TitleKey, String> = coroutineScope {
-        // Request posters in parallel. Keep a single 8-second budget for a
-        // catalogue page so image metadata cannot stall browsing indefinitely.
-        val keys = items.filter { it.inlinePoster() == null }
-            .mapNotNull { it.titleKey() }.distinct()
-        if (keys.isEmpty()) return@coroutineScope emptyMap()
-        val found = ConcurrentHashMap<TitleKey, String>()
-        val tasks = keys.map { key ->
-            async {
-                tmdbPoster(key)?.let { found[key] = it }
+    // One TMDB query can supply many posters during search. Match by type + TMDB ID,
+    // never by approximate title, and do not add any TMDB-only catalogue entries.
+    private suspend fun seedSearchPosters(query: String, wanted: Set<TitleKey>) {
+        if (wanted.isEmpty()) return
+        val params = GostrmProtocol.query(mapOf(
+            "api_key" to tmdbApiKey, "language" to "fr-FR", "query" to query, "page" to "1",
+        ))
+        try {
+            val response = app.get(
+                url = "$tmdbApi/search/multi?$params",
+                headers = mapOf("Accept" to "application/json"),
+                cacheTime = 3_600,
+                timeout = 2L,
+            )
+            if (response.code !in 200..299) return
+            val items = JSONObject(response.text).optJSONArray("results") ?: return
+            for (item in items.objects()) {
+                val key = TitleKey(item.optString("media_type"), item.optInt("id"))
+                if (key in wanted) AfterDarkArtwork.imageUrl(item.stringOrNull("poster_path"))?.let {
+                    posterLookups.putIfAbsent(key, it)
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            Log.w(PROVIDER_TAG, "Affiches TMDB groupées indisponibles")
+        }
+    }
+
+    private suspend fun cataloguePosters(
+        items: List<JSONObject>, query: String? = null,
+    ): Map<TitleKey, String> {
+        val started = System.nanoTime()
+        for (item in items) {
+            val key = item.titleKey() ?: continue
+            item.inlinePoster()?.let { posterLookups.putIfAbsent(key, it) }
+        }
+        val keys = items.mapNotNull { it.titleKey() }.distinct()
+        val missing = keys.filter { posterLookups[it] == null }
+        if (missing.isNotEmpty()) {
+            // Enrichment is optional and shares one short budget. Cached and inline
+            // posters are always available, even when TMDB is slow or offline.
+            withTimeoutOrNull(posterBudgetMs) {
+                if (query != null) {
+                    withTimeoutOrNull(900L) { seedSearchPosters(query, missing.toSet()) }
+                }
+                coroutineScope {
+                    val now = System.currentTimeMillis()
+                    missing.filter { posterLookups[it] == null && (posterMisses[it] ?: 0L) <= now }
+                        .take(32).map { key -> async { tmdbPoster(key) } }.awaitAll()
+                }
             }
         }
-        val complete = withTimeoutOrNull(8_000L) { tasks.awaitAll(); true } ?: false
-        if (!complete) {
-            tasks.forEach { it.cancel() }
-            Log.w(PROVIDER_TAG, "Affiches TMDB: délai de catalogue atteint, retour aux images disponibles")
-        }
-        found.toMap()
+        val found = keys.mapNotNull { key -> posterLookups[key]?.let { key to it } }.toMap()
+        Log.i(PROVIDER_TAG, "Affiches: ${found.size}/${keys.size} en ${(System.nanoTime() - started) / 1_000_000L} ms")
+        return found
     }
 
     private suspend fun apiText(
@@ -182,7 +229,7 @@ class AfterDarkProvider : MainAPI() {
             ?.replace(',', '.')?.toDoubleOrNull(),
     )
 
-    private fun JSONObject.toSearchResponse(tmdbPosters: Map<TitleKey, String>): SearchResponse? {
+    private fun JSONObject.toSearchResponse(tmdbPosters: Map<TitleKey, String>, origin: String): SearchResponse? {
         val id = stringOrNull("id") ?: return null
         val match = Regex("""^(movie|tv)-(\d+)$""").matchEntire(id) ?: return null
         val tmdb = match.groupValues[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
@@ -191,17 +238,18 @@ class AfterDarkProvider : MainAPI() {
         val meta = optJSONArray("meta")?.strings().orEmpty()
         val year = stringOrNull("year")?.toIntOrNull()
             ?: meta.firstOrNull { Regex("""\d{4}""").matches(it) }?.toIntOrNull()
+        // Never restore the old landscape banner when a portrait is not ready.
         val poster = inlinePoster() ?: tmdbPosters[TitleKey(type, tmdb)]
-            ?: stringOrNull("poster") ?: stringOrNull("image") ?: stringOrNull("backdrop")
-        val rating = if (isNull("rating")) score(meta) else Score.from10(optDouble("rating"))
+        val rating = optDouble("rating").takeIf { it.isFinite() && it in 0.0..10.0 }
+            ?.let { Score.from10(it) } ?: score(meta)
         return if (type == "movie") {
-            newMovieSearchResponse(title, watchUrl(type, tmdb), TvType.Movie) {
+            newMovieSearchResponse(title, "$origin/watch/$type-$tmdb", TvType.Movie) {
                 posterUrl = poster
                 this.year = year
                 this.score = rating
             }
         } else {
-            newTvSeriesSearchResponse(title, watchUrl(type, tmdb), TvType.TvSeries) {
+            newTvSeriesSearchResponse(title, "$origin/watch/$type-$tmdb", TvType.TvSeries) {
                 posterUrl = poster
                 this.year = year
                 this.score = rating
@@ -209,29 +257,84 @@ class AfterDarkProvider : MainAPI() {
         }
     }
 
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // /explore returns complete editorial rows; it has no page parameter.
-        if (page > 1 || ensureAfterDarkDomain() == null) {
-            return newHomePageResponse(request, emptyList<SearchResponse>(), false)
+    private class CatalogueFailure(message: String, val refreshOrigin: Boolean = false) : Exception(message)
+    private data class CatalogueResult(val origin: String, val items: List<JSONObject>)
+
+    private suspend fun readCatalogue(origin: String, path: String, home: Boolean): CatalogueResult {
+        val started = System.nanoTime()
+        val response = app.get(
+            url = "$origin$path", headers = apiHeaders, referer = "$origin/",
+            cacheTime = 0, timeout = 10L,
+        )
+        val route = path.substringBefore('?')
+        val mime = response.okhttpResponse.header("Content-Type")?.substringBefore(';').orEmpty()
+        Log.i(PROVIDER_TAG, "Catalogue $route HTTP ${response.code} type=$mime temps=${(System.nanoTime() - started) / 1_000_000L} ms")
+        if (response.code !in 200..299) {
+            throw CatalogueFailure("GoStrm : HTTP ${response.code} ($route)", response.code in setOf(404, 410))
         }
+        val parsed = try {
+            AfterDarkCatalogue.parse(response.text, home)
+        } catch (error: IllegalArgumentException) {
+            throw CatalogueFailure("GoStrm : ${error.message} ($route)", refreshOrigin = true)
+        }
+        val items = parsed.filter { it.titleKey() != null && it.stringOrNull("title") != null }
+        Log.i(PROVIDER_TAG, "Catalogue $route: ${items.size}/${parsed.size} titres reconnus")
+        if (parsed.isNotEmpty() && items.isEmpty()) {
+            throw CatalogueFailure("GoStrm : format des titres inconnu ($route)", refreshOrigin = true)
+        }
+        if (home && items.isEmpty()) {
+            throw CatalogueFailure("GoStrm : catalogue vide ($route)", refreshOrigin = true)
+        }
+        return CatalogueResult(origin, items.distinctBy { it.titleKey() })
+    }
+
+    private suspend fun catalogue(path: String, home: Boolean): CatalogueResult {
+        val origin = ensureAfterDarkDomain()
+            ?: throw ErrorLoadingException("Le lien AfterDark / GoStrm n'a pas été trouvé")
+        try {
+            return readCatalogue(origin, path, home)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: CatalogueFailure) {
+            Log.w(PROVIDER_TAG, error.message.orEmpty())
+            if (error.refreshOrigin && domainResolver.invalidate(origin)) {
+                // Refresh once, via the existing registry priority. Never retry
+                // access-denied responses via other domains or headers.
+                val refreshed = withTimeoutOrNull(8_000L) { ensureAfterDarkDomain() }
+                if (refreshed != null) {
+                    try {
+                        return readCatalogue(refreshed, path, home)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (retry: CatalogueFailure) {
+                        throw ErrorLoadingException(retry.message.orEmpty())
+                    } catch (_: Exception) {
+                        throw ErrorLoadingException("GoStrm : catalogue inaccessible après actualisation")
+                    }
+                }
+            }
+            throw ErrorLoadingException(error.message.orEmpty())
+        } catch (error: Exception) {
+            Log.w(PROVIDER_TAG, "Catalogue inaccessible: ${error.javaClass.simpleName}")
+            throw ErrorLoadingException("GoStrm : catalogue temporairement inaccessible")
+        }
+    }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        if (page > 1) return newHomePageResponse(request, emptyList<SearchResponse>(), false)
         val section = if (request.data == "series") "series" else "films"
-        val root = apiObject("/api/explore/$section")
-        val rows = (root.optJSONArray("rows") ?: JSONArray()).objects()
-        val cards = rows.flatMap { (it.optJSONArray("items") ?: JSONArray()).objects() }
-        val hero = (root.optJSONArray("hero") ?: JSONArray()).objects()
-        val rawItems = (cards + hero).toList()
-        val posters = cataloguePosters(rawItems)
-        val items = rawItems.mapNotNull { it.toSearchResponse(posters) }.distinctBy { it.url }
+        val result = catalogue("/api/explore/$section", home = true)
+        val posters = cataloguePosters(result.items)
+        val items = result.items.mapNotNull { it.toSearchResponse(posters, result.origin) }
         return newHomePageResponse(request, items, false)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        if (query.isBlank() || ensureAfterDarkDomain() == null) return emptyList()
+        if (query.isBlank()) return emptyList()
         val params = GostrmProtocol.query(mapOf("q" to query.trim(), "page" to "1"))
-        val rawItems = (apiObject("/api/search?$params").optJSONArray("items") ?: JSONArray())
-            .objects().toList()
-        val posters = cataloguePosters(rawItems)
-        return rawItems.mapNotNull { it.toSearchResponse(posters) }.distinctBy { it.url }
+        val result = catalogue("/api/search?$params", home = false)
+        val posters = cataloguePosters(result.items, query.trim())
+        return result.items.mapNotNull { it.toSearchResponse(posters, result.origin) }
     }
 
     override suspend fun load(url: String): LoadResponse {
