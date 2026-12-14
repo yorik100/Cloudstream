@@ -214,6 +214,18 @@ class AfterDarkProvider : MainAPI() {
         referer: String = "$mainUrl/",
         timeout: Long = 20L,
     ): String {
+        // Once the first-party WebView is verified, use that existing session
+        // for every API route. Do NOT repeat a native HTTP 403 and reopen the
+        // verification browser for each title or season.
+        // Preserve the native player's referer handling for stream/subtitle APIs.
+        // Their existing fallback still reuses the already verified WebView.
+        val catalogueOrMetadata = path.startsWith("/api/explore/") ||
+            path.startsWith("/api/search?") || path.startsWith("/api/titles/") ||
+            path.startsWith("/api/watch-title?")
+        if (catalogueOrMetadata && AfterDarkBrowserCatalogue.hasVerifiedSession(mainUrl)) {
+            return AfterDarkBrowserCatalogue.get(mainUrl, path)
+                ?: throw ErrorLoadingException("GoStrm : requête navigateur indisponible")
+        }
         val response = app.get(
             url = "$mainUrl$path",
             headers = requestHeaders(mainUrl),
@@ -282,16 +294,26 @@ class AfterDarkProvider : MainAPI() {
 
     private suspend fun readCatalogue(origin: String, path: String, home: Boolean): CatalogueResult {
         val started = System.nanoTime()
-        val response = app.get(
+        // Reuse the already verified browser instead of opening a new
+        // Cloudflare dialog for every home section or search.
+        val browserContent = if (AfterDarkBrowserCatalogue.hasVerifiedSession(origin)) {
+            AfterDarkBrowserCatalogue.get(origin, path)
+                ?: throw CatalogueFailure("GoStrm : session navigateur indisponible ($path)")
+        } else null
+        val response = if (browserContent == null) app.get(
             url = "$origin$path", headers = requestHeaders(origin), referer = "$origin/",
             cacheTime = 0, timeout = 10L,
-        )
+        ) else null
         val route = path.substringBefore('?')
-        val mime = response.okhttpResponse.header("Content-Type")?.substringBefore(';').orEmpty()
-        Log.i(PROVIDER_TAG, "Catalogue $route HTTP ${response.code} type=$mime temps=${(System.nanoTime() - started) / 1_000_000L} ms")
-        val raw = if (response.code in 200..299) {
+        val mime = response?.okhttpResponse?.header("Content-Type")?.substringBefore(';').orEmpty()
+        Log.i(PROVIDER_TAG, "Catalogue $route HTTP ${response?.code ?: 200} type=$mime " +
+            "transport=${if (browserContent != null) "WebView conservée" else "natif"} " +
+            "temps=${(System.nanoTime() - started) / 1_000_000L} ms")
+        val raw = if (browserContent != null) {
+            browserContent
+        } else if (response != null && response.code in 200..299) {
             response.text
-        } else {
+        } else if (response != null) {
             val challenge = isChallengeResponse(
                 response.code,
                 response.okhttpResponse.header("cf-mitigated"),
@@ -303,6 +325,8 @@ class AfterDarkProvider : MainAPI() {
             Log.w(PROVIDER_TAG, "Catalogue $route : vérification Cloudflare dans le navigateur")
             AfterDarkBrowserCatalogue.get(origin, path)
                 ?: throw CatalogueFailure("GoStrm : vérification Cloudflare non terminée ($route)")
+        } else {
+            throw CatalogueFailure("GoStrm : catalogue inaccessible ($route)")
         }
         val parsed = try {
             AfterDarkCatalogue.parse(raw, home)
