@@ -15,6 +15,11 @@ internal class AfterDarkDomainResolver {
 
     private var lastCatalogueInvalidation = 0L
 
+    @Volatile
+    var lastFailureMessage: String? = null
+        private set
+    private var lastDeniedAt = 0L
+
     /** Avoid a permanent stale origin and simultaneous refresh storms. */
     suspend fun invalidate(expectedOrigin: String): Boolean = resolutionMutex.withLock {
         if (cachedOrigin != expectedOrigin) return@withLock false
@@ -32,8 +37,8 @@ internal class AfterDarkDomainResolver {
      * Resolves the current AfterDark origin with the regular CloudStream HTTP
      * client. Only a successful resolution is cached, and only in RAM.
      *
-     * A failed attempt is deliberately not remembered: the next home-page or
-     * search request must try again.
+     * Ordinary failures are not remembered. An access denial is kept only
+     * for a short cooldown to avoid repeating simultaneous denied requests.
      */
     suspend fun resolve(): String? {
         cachedOrigin?.let { return it }
@@ -41,9 +46,19 @@ internal class AfterDarkDomainResolver {
         return resolutionMutex.withLock {
             cachedOrigin?.let { return@withLock it }
 
-            Log.i(TAG, "Diagnostic v117 : début résolution du domaine")
-            resolveWithClassicHttp()?.let { origin ->
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (lastDeniedAt != 0L && now - lastDeniedAt < DENIAL_COOLDOWN_MS) {
+                // The startup probe and home-page requests can arrive together.
+                // Do not immediately repeat a request the server has just refused.
+                return@withLock null
+            }
+            lastFailureMessage = null
+            val attempted = mutableSetOf<String>()
+            Log.i(TAG, "Diagnostic v118 : début résolution du domaine")
+            resolveWithClassicHttp(attempted)?.let { origin ->
                 cachedOrigin = origin
+                lastFailureMessage = null
+                lastDeniedAt = 0L
                 Log.i(TAG, "Domaine AfterDark obtenu depuis topsitestreaming.club : $origin")
                 return@withLock origin
             }
@@ -52,8 +67,10 @@ internal class AfterDarkDomainResolver {
                 TAG,
                 "topsitestreaming.club invalide ou indisponible, essai de KeepLinkAfterDark.txt",
             )
-            resolveFromKeepLink()?.let { origin ->
+            resolveFromKeepLink(attempted)?.let { origin ->
                 cachedOrigin = origin
+                lastFailureMessage = null
+                lastDeniedAt = 0L
                 Log.i(TAG, "Domaine AfterDark obtenu depuis KeepLinkAfterDark.txt : $origin")
                 return@withLock origin
             }
@@ -61,16 +78,23 @@ internal class AfterDarkDomainResolver {
             // A fresh install must still work when the announcement or GitHub
             // registry is unavailable. Validate the shipped origin as well.
             Log.i(TAG, "Validation du domaine de secours intégré : $DEFAULT_ORIGIN")
-            validateWithClassicHttp(DEFAULT_ORIGIN)?.let { origin ->
+            validateWithClassicHttp(DEFAULT_ORIGIN, attempted)?.let { origin ->
                 cachedOrigin = origin
+                lastFailureMessage = null
+                lastDeniedAt = 0L
                 return@withLock origin
             }
-            Log.w(TAG, "Aucun domaine GoStrm disponible")
+            if (lastFailureMessage != null) {
+                lastDeniedAt = android.os.SystemClock.elapsedRealtime()
+                Log.w(TAG, lastFailureMessage.orEmpty())
+            } else {
+                Log.w(TAG, "Aucun domaine GoStrm disponible")
+            }
             null
         }
     }
 
-    private suspend fun resolveWithClassicHttp(): String? {
+    private suspend fun resolveWithClassicHttp(attempted: MutableSet<String>): String? {
         val source = runCatching {
             app.get(
                 url = SOURCE_URL,
@@ -96,7 +120,7 @@ internal class AfterDarkDomainResolver {
         Log.i(TAG, "Registre : ${published.size} domaine(s) extrait(s) du bouton Voir le site")
         val publishedOrigin = published.singleOrNull() ?: return null
         Log.i(TAG, "Registre : candidat $publishedOrigin")
-        return validateWithClassicHttp(publishedOrigin)
+        return validateWithClassicHttp(publishedOrigin, attempted)
     }
 
     /**
@@ -104,7 +128,7 @@ internal class AfterDarkDomainResolver {
      * HTTPS origin published in KeepLinkAfterDark.txt, then validate the actual site
      * before accepting or caching it. Nothing is persisted on the device.
      */
-    private suspend fun resolveFromKeepLink(): String? {
+    private suspend fun resolveFromKeepLink(attempted: MutableSet<String>): String? {
         val response = runCatching {
             app.get(
                 url = KEEP_LINK_URL,
@@ -131,18 +155,24 @@ internal class AfterDarkDomainResolver {
         Log.i(TAG, "KeepLink : ${candidates.size} domaine(s) valide(s) syntaxiquement")
         for (candidate in candidates) {
             Log.i(TAG, "KeepLink : candidat $candidate")
-            validateWithClassicHttp(candidate)?.let { return it }
+            validateWithClassicHttp(candidate, attempted)?.let { return it }
         }
         return null
     }
 
-    private suspend fun validateWithClassicHttp(candidateOrigin: String): String? {
+    private suspend fun validateWithClassicHttp(
+        candidateOrigin: String, attempted: MutableSet<String>,
+    ): String? {
         val normalizedCandidate = normalizeOrigin(candidateOrigin) ?: run {
             Log.w(TAG, "Validation : origine syntaxiquement invalide")
             return null
         }
         if (isSourceOrigin(normalizedCandidate)) {
             Log.w(TAG, "Validation : le candidat est le registre lui-même")
+            return null
+        }
+        if (!attempted.add(normalizedCandidate)) {
+            Log.i(TAG, "Candidat déjà testé, requête ignorée : $normalizedCandidate")
             return null
         }
         Log.i(TAG, "Validation HTTP de $normalizedCandidate")
@@ -163,7 +193,24 @@ internal class AfterDarkDomainResolver {
             "type=${response.okhttpResponse.header("Content-Type")?.substringBefore(';').orEmpty()} " +
             "hôteFinal=${response.okhttpResponse.request.url.host}")
         if (response.okhttpResponse.code !in 200..299) {
-            Log.w(TAG, "Domaine rejeté : HTTP ${response.okhttpResponse.code}")
+            val code = response.okhttpResponse.code
+            if (code == 403 || code == 503) {
+                val mitigation = response.okhttpResponse.header("cf-mitigated")
+                val cloudflareServer = response.okhttpResponse.header("Server")
+                    ?.contains("cloudflare", ignoreCase = true) == true
+                val cloudflareRay = response.okhttpResponse.header("cf-ray") != null
+                val challenge = isChallengeResponse(mitigation, runCatching { response.text }.getOrDefault(""))
+                Log.w(TAG, "Réponse HTTP $code : challengeCloudflare=$challenge " +
+                    "serveurCloudflare=$cloudflareServer cfRayPrésent=$cloudflareRay")
+                if (code == 403 || challenge) {
+                    lastFailureMessage = if (challenge) {
+                        "GoStrm : vérification Cloudflare requise (HTTP $code)"
+                    } else {
+                        "GoStrm : accès refusé par le serveur (HTTP $code)"
+                    }
+                }
+            }
+            Log.w(TAG, "Domaine rejeté : HTTP $code")
             return null
         }
         val html = response.text
@@ -236,6 +283,14 @@ internal class AfterDarkDomainResolver {
         const val CLASSIC_TIMEOUT_SECONDS = 15L
         const val KEEP_LINK_TIMEOUT_SECONDS = 8L
         const val TAG = "AfterDarkResolver"
+        const val DENIAL_COOLDOWN_MS = 5_000L
+
+        // The Server and CF-Ray headers alone do not prove a challenge.
+        internal fun isChallengeResponse(mitigation: String?, html: String): Boolean =
+            mitigation?.trim()?.equals("challenge", ignoreCase = true) == true ||
+                (html.contains("/cdn-cgi/challenge-platform/", ignoreCase = true) &&
+                    (html.contains("cf_chl_opt", ignoreCase = true) ||
+                        html.contains("Just a moment", ignoreCase = true)))
 
         val SOURCE_HEADERS = mapOf(
             "User-Agent" to (

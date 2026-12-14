@@ -76,7 +76,9 @@ class AfterDarkProvider : MainAPI() {
 
     private suspend fun requireAfterDarkDomainForPlayback() {
         if (ensureAfterDarkDomain() == null) {
-            throw ErrorLoadingException("Le lien AfterDark / GoStrm n'a pas été trouvé")
+            throw ErrorLoadingException(
+                domainResolver.lastFailureMessage ?: "Le lien AfterDark / GoStrm n'a pas été trouvé",
+            )
         }
     }
 
@@ -290,7 +292,9 @@ class AfterDarkProvider : MainAPI() {
 
     private suspend fun catalogue(path: String, home: Boolean): CatalogueResult {
         val origin = ensureAfterDarkDomain()
-            ?: throw ErrorLoadingException("Le lien AfterDark / GoStrm n'a pas été trouvé")
+            ?: throw ErrorLoadingException(
+                domainResolver.lastFailureMessage ?: "Le lien AfterDark / GoStrm n'a pas été trouvé",
+            )
         try {
             return readCatalogue(origin, path, home)
         } catch (cancelled: CancellationException) {
