@@ -1,4 +1,4 @@
-version = 123
+version = 124
 
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
@@ -8,8 +8,8 @@ val publishedIconBase =
 dependencies {
     // CloudStream supplies coroutines at runtime; GoStrm uses native HTTP.
     compileOnly("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
-    // WebView-only native audio mute; never adjust CloudStream's playback volume.
-    implementation("androidx.webkit:webkit:1.11.0")
+    // AndroidX WebKit is accessed optionally via reflection when the host supplies it.
+    // CloudStream plugins cannot assume Gradle implementation libraries exist at runtime.
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

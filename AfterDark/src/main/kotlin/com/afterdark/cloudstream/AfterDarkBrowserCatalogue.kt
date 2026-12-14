@@ -16,8 +16,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -279,6 +277,61 @@ internal object AfterDarkBrowserCatalogue {
         })();
     """.trimIndent()
 
+    /**
+     * CloudStream loads the plugin in its own class loader: Gradle dependencies
+     * aren't necessarily packaged with the plugin at runtime. Avoid any typed
+     * AndroidX WebKit reference (including a WebViewFeature field access) here.
+     * If the host supplies androidx.webkit, keep its per-WebView native audio
+     * mute and the document-start hook; otherwise use standard Android WebView.
+     */
+    private fun configureAudio(web: WebView): Pair<Boolean, Boolean> {
+        val featureClass = try {
+            Class.forName("androidx.webkit.WebViewFeature")
+        } catch (_: Throwable) {
+            Log.i(TAG, "AndroidX WebKit absent : audio sans lecture automatique et mute JavaScript standard")
+            return false to false
+        }
+        val compatClass = try {
+            Class.forName("androidx.webkit.WebViewCompat")
+        } catch (_: Throwable) {
+            Log.i(TAG, "WebViewCompat absent : mute JavaScript standard")
+            return false to false
+        }
+        val checkFeature = runCatching {
+            featureClass.getMethod("isFeatureSupported", String::class.java)
+        }.getOrNull() ?: return false to false
+        fun supports(name: String) = runCatching {
+            checkFeature.invoke(null, name) == true
+        }.getOrDefault(false)
+        val native = if (supports("MUTE_AUDIO")) {
+            runCatching {
+                compatClass.getMethod("setAudioMuted", WebView::class.java, java.lang.Boolean.TYPE)
+                    .invoke(null, web, true)
+                compatClass.getMethod("isAudioMuted", WebView::class.java)
+                    .invoke(null, web) == true
+            }.onFailure { Log.w(TAG, "Mute natif WebView indisponible", it) }
+                .getOrDefault(false)
+        } else false
+        val documentStart = if (supports("DOCUMENT_START_SCRIPT")) {
+            runCatching {
+                compatClass.getMethod(
+                    "addDocumentStartJavaScript", WebView::class.java,
+                    String::class.java, java.util.Set::class.java,
+                ).invoke(null, web, muteMediaScript, setOf("*"))
+                true
+            }.onFailure { Log.w(TAG, "Script de mute document-start indisponible", it) }
+                .getOrDefault(false)
+        } else false
+        return native to documentStart
+    }
+
+    /** Standard framework fallback. Runs on the WebView's main thread. */
+    private fun injectMute(web: WebView?) {
+        if (web == null) return
+        runCatching { web.evaluateJavascript(muteMediaScript, null) }
+            .onFailure { Log.i(TAG, "Script de mute différé à la fin de la navigation") }
+    }
+
     /** Does not take any pointer, keyboard, hover or accessibility input. */
     private class PassiveWebView(context: Context) : WebView(context) {
         override fun dispatchTouchEvent(event: MotionEvent): Boolean = false
@@ -342,22 +395,12 @@ internal object AfterDarkBrowserCatalogue {
                     cacheMode = WebSettings.LOAD_DEFAULT
                 }
             }
-            // Exactly as in Frembed VIP: mute THIS WebView, not the native player.
-            val nativeMuted = runCatching {
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
-                    WebViewCompat.setAudioMuted(web, true)
-                    WebViewCompat.isAudioMuted(web)
-                } else false
-            }.onFailure { Log.w(TAG, "Coupure audio native non prise en charge", it) }
-                .getOrDefault(false)
-            val documentMuted = runCatching {
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                    WebViewCompat.addDocumentStartJavaScript(web, muteMediaScript, setOf("*"))
-                    true
-                } else false
-            }.onFailure { Log.w(TAG, "Mute document-start indisponible", it) }
-                .getOrDefault(false)
-            Log.i(TAG, "Audio WebView: natif=$nativeMuted documentStart=$documentMuted")
+            // A native mute is strictly confined to THIS WebView when supported.
+            // Framework mediaPlaybackRequiresUserGesture is always enabled;
+            // standard JS fallback runs on each navigation, not just at creation.
+            val (nativeMuted, documentMuted) = configureAudio(web)
+            Log.i(TAG, "Audio WebView: natif=$nativeMuted documentStart=$documentMuted " +
+                "secoursJS=true gesteMediaRequis=${web.settings.mediaPlaybackRequiresUserGesture}")
             cookieManager.setAcceptCookie(true)
             cookieManager.setAcceptThirdPartyCookies(web, true)
             web.webViewClient = object : WebViewClient() {
@@ -376,9 +419,15 @@ internal object AfterDarkBrowserCatalogue {
                         challengeAtMs = 0L
                     }
                     super.onPageStarted(view, url, favicon)
+                    if (!documentMuted) injectMute(view)
+                }
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    super.onPageCommitVisible(view, url)
+                    if (!documentMuted) injectMute(view)
                 }
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    if (!documentMuted) injectMute(view)
                     val uri = runCatching { Uri.parse(url) }.getOrNull()
                     pageReady = uri?.scheme == "https" && uri.host?.lowercase() == siteHost
                     if (pageReady) {
