@@ -41,6 +41,7 @@ internal class AfterDarkDomainResolver {
         return resolutionMutex.withLock {
             cachedOrigin?.let { return@withLock it }
 
+            Log.i(TAG, "Diagnostic v117 : début résolution du domaine")
             resolveWithClassicHttp()?.let { origin ->
                 cachedOrigin = origin
                 Log.i(TAG, "Domaine AfterDark obtenu depuis topsitestreaming.club : $origin")
@@ -59,6 +60,7 @@ internal class AfterDarkDomainResolver {
 
             // A fresh install must still work when the announcement or GitHub
             // registry is unavailable. Validate the shipped origin as well.
+            Log.i(TAG, "Validation du domaine de secours intégré : $DEFAULT_ORIGIN")
             validateWithClassicHttp(DEFAULT_ORIGIN)?.let { origin ->
                 cachedOrigin = origin
                 return@withLock origin
@@ -81,6 +83,7 @@ internal class AfterDarkDomainResolver {
             Log.w(TAG, "Échec du registre avec le client HTTP classique", error)
         }.getOrNull() ?: return null
 
+        Log.i(TAG, "Registre HTTP ${source.okhttpResponse.code} type=${source.okhttpResponse.header("Content-Type")?.substringBefore(';').orEmpty()} hôteFinal=${source.okhttpResponse.request.url.host}")
         if (source.okhttpResponse.code !in 200..299) {
             Log.w(TAG, "Registre AfterDark : HTTP ${source.okhttpResponse.code}")
             return null
@@ -89,8 +92,10 @@ internal class AfterDarkDomainResolver {
         // Only the directory's "Voir le site" button may publish an origin.
         // Read data-url, never data-smartlink, href or any other link.
         // An invalid or ambiguous target must fall back to GitHub.
-        val publishedOrigin = extractCurrentOrigins(source.text).singleOrNull()
-            ?: return null
+        val published = extractCurrentOrigins(source.text)
+        Log.i(TAG, "Registre : ${published.size} domaine(s) extrait(s) du bouton Voir le site")
+        val publishedOrigin = published.singleOrNull() ?: return null
+        Log.i(TAG, "Registre : candidat $publishedOrigin")
         return validateWithClassicHttp(publishedOrigin)
     }
 
@@ -115,22 +120,32 @@ internal class AfterDarkDomainResolver {
             Log.w(TAG, "Lecture de KeepLinkAfterDark.txt impossible", error)
         }.getOrNull() ?: return null
 
+        Log.i(TAG, "KeepLink HTTP ${response.okhttpResponse.code} type=${response.okhttpResponse.header("Content-Type")?.substringBefore(';').orEmpty()}")
         if (response.okhttpResponse.code !in 200..299) return null
 
-        for (candidate in response.text.lineSequence()
+        val candidates = response.text.lineSequence()
             .map(String::trim)
             .filter(String::isNotEmpty)
             .mapNotNull(::normalizeOrigin)
-            .distinct()
-        ) {
+            .distinct().toList()
+        Log.i(TAG, "KeepLink : ${candidates.size} domaine(s) valide(s) syntaxiquement")
+        for (candidate in candidates) {
+            Log.i(TAG, "KeepLink : candidat $candidate")
             validateWithClassicHttp(candidate)?.let { return it }
         }
         return null
     }
 
     private suspend fun validateWithClassicHttp(candidateOrigin: String): String? {
-        val normalizedCandidate = normalizeOrigin(candidateOrigin) ?: return null
-        if (isSourceOrigin(normalizedCandidate)) return null
+        val normalizedCandidate = normalizeOrigin(candidateOrigin) ?: run {
+            Log.w(TAG, "Validation : origine syntaxiquement invalide")
+            return null
+        }
+        if (isSourceOrigin(normalizedCandidate)) {
+            Log.w(TAG, "Validation : le candidat est le registre lui-même")
+            return null
+        }
+        Log.i(TAG, "Validation HTTP de $normalizedCandidate")
 
         val response = runCatching {
             app.get(
@@ -144,17 +159,33 @@ internal class AfterDarkDomainResolver {
             Log.w(TAG, "Validation HTTP classique impossible pour $normalizedCandidate", error)
         }.getOrNull() ?: return null
 
-        if (response.okhttpResponse.code !in 200..299) return null
-        val recognizableFrontend = looksLikeAfterDarkApplication(response.text)
+        Log.i(TAG, "Validation $normalizedCandidate HTTP ${response.okhttpResponse.code} " +
+            "type=${response.okhttpResponse.header("Content-Type")?.substringBefore(';').orEmpty()} " +
+            "hôteFinal=${response.okhttpResponse.request.url.host}")
+        if (response.okhttpResponse.code !in 200..299) {
+            Log.w(TAG, "Domaine rejeté : HTTP ${response.okhttpResponse.code}")
+            return null
+        }
+        val html = response.text
+        val recognizableFrontend = looksLikeAfterDarkApplication(html)
+        Log.i(TAG, "Validation HTML : taille=${html.length} frontendReconnu=$recognizableFrontend " +
+            "titreReconnu=${APPLICATION_TITLE.containsMatchIn(html)} " +
+            "assetIndex=${html.contains("/assets/index-", ignoreCase = true)} " +
+            "script=${html.contains("<script", ignoreCase = true)}")
 
         val finalOrigin = response.okhttpResponse.request.url.let { url ->
             val scheme = url.scheme
             val host = url.host.lowercase().removePrefix("www.")
-            if (scheme != "https" || host.isBlank()) return null
-            if (url.port != 443) return null
+            if (scheme != "https" || host.isBlank() || url.port != 443) {
+                Log.w(TAG, "Domaine rejeté : redirection finale incompatible (schéma=$scheme, port=${url.port})")
+                return null
+            }
             "https://$host"
         }
-        if (isSourceOrigin(finalOrigin)) return null
+        if (isSourceOrigin(finalOrigin)) {
+            Log.w(TAG, "Domaine rejeté : redirection vers le registre")
+            return null
+        }
 
         // The HTML title and asset names are only hints, not mandatory when
         // a real catalogue response confirms the application's identity.
@@ -169,18 +200,27 @@ internal class AfterDarkDomainResolver {
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                Log.w(TAG, "Validation catalogue impossible : ${error.javaClass.simpleName}", error)
                 return null
             }
-            if (catalogue.okhttpResponse.code !in 200..299) return null
+            Log.i(TAG, "Validation catalogue HTTP ${catalogue.okhttpResponse.code} " +
+                "type=${catalogue.okhttpResponse.header("Content-Type")?.substringBefore(';').orEmpty()}")
+            if (catalogue.okhttpResponse.code !in 200..299) {
+                Log.w(TAG, "Domaine rejeté : HTTP ${catalogue.okhttpResponse.code} sur le catalogue")
+                return null
+            }
             val items = runCatching { AfterDarkCatalogue.parse(catalogue.text, home = true) }
+                .onFailure { error -> Log.w(TAG, "Validation catalogue : JSON non reconnu (${error.javaClass.simpleName})") }
                 .getOrNull().orEmpty()
+            Log.i(TAG, "Validation catalogue : ${items.size} éléments lus")
             if (items.none { it.optString("title").isNotBlank() }) {
                 Log.w(TAG, "Domaine $finalOrigin : frontend et catalogue non reconnus")
                 return null
             }
             Log.i(TAG, "Domaine validé par le JSON du catalogue")
         }
+        Log.i(TAG, "Domaine validé : $finalOrigin")
         return finalOrigin
     }
 
