@@ -2,10 +2,8 @@ package com.afterdark.cloudstream
 
 import android.app.Activity
 import android.app.Application
-import android.app.Dialog
 import android.content.Context
 import android.content.ContextWrapper
-import android.graphics.Color
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
@@ -13,8 +11,13 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -23,9 +26,6 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.TextView
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -41,14 +41,19 @@ import kotlin.coroutines.Continuation
 /**
  * The browser handles the site's normal Cloudflare verification, and makes
  * same-origin catalogue requests using the verified session. The video player
- * remains native. Once a response succeeds, the WebView is hidden, NOT
- * destroyed or navigated to about:blank. Subsequent JSON requests reuse it.
+ * remains native. The browser stays attached behind the host UI at alpha=0,
+ * without any foreground dialog, focus, touch input or audio. Successful
+ * JSON requests keep the browser alive for subsequent API calls.
  *
+ * A challenge requiring human interaction cannot be completed in this
+ * non-interactive mode. We time out instead of opening UI or looping.
  * No automatic challenge clicks, token generation or external proxy are used.
  */
 internal object AfterDarkBrowserCatalogue {
     private const val TAG = "AfterDarkBrowser"
-    private const val TIMEOUT_MS = 90_000L
+    private const val TIMEOUT_MS = 29_000L
+    private const val CHALLENGE_WAIT_MS = 14_000L
+    private const val MAX_PASSIVE_RETRIES = 2
     private const val POLL_MS = 350L
     private const val CACHE_TTL_MS = 120_000L
     private val mutex = Mutex()
@@ -144,7 +149,7 @@ internal object AfterDarkBrowserCatalogue {
                     suspendCancellableCoroutine<String?> { continuation ->
                         val owner = activity()
                         if (owner == null) {
-                            Log.w(TAG, "Aucune activité visible pour la vérification")
+                            Log.w(TAG, "Aucune activité CloudStream utilisable pour la WebView en arrière-plan")
                             continuation.resume(null)
                             return@suspendCancellableCoroutine
                         }
@@ -162,7 +167,7 @@ internal object AfterDarkBrowserCatalogue {
                             }
                             requested.request(path, continuation)
                         } catch (error: Exception) {
-                            Log.w(TAG, "Ouverture du navigateur impossible", error)
+                            Log.w(TAG, "Création de la WebView invisible impossible", error)
                             if (continuation.isActive) continuation.resume(null)
                         }
                     }
@@ -171,20 +176,67 @@ internal object AfterDarkBrowserCatalogue {
         }
     }
 
+    // Layered audio isolation: native per-WebView muting covers WebAudio and
+    // subframes when supported; the document-start script also mutes media.
+    // Never touch the device-wide music stream (CloudStream's video player).
+    private val muteMediaScript = """
+        (() => {
+          if (window.__afterdarkSilent) return;
+          window.__afterdarkSilent = true;
+          const mute = el => {
+            try {
+              if (!el.defaultMuted) el.defaultMuted = true;
+              if (!el.muted) el.muted = true;
+              if (el.volume !== 0) el.volume = 0;
+            } catch (_) {}
+          };
+          const scan = node => {
+            try {
+              if (node instanceof HTMLMediaElement) mute(node);
+              if (node.querySelectorAll) node.querySelectorAll('audio,video').forEach(mute);
+            } catch (_) {}
+          };
+          document.addEventListener('play', e => {
+            if (e.target instanceof HTMLMediaElement) mute(e.target);
+          }, true);
+          document.addEventListener('volumechange', e => {
+            if (e.target instanceof HTMLMediaElement) mute(e.target);
+          }, true);
+          const install = () => {
+            scan(document);
+            if (!document.documentElement) return;
+            new MutationObserver(list => {
+              for (const change of list) {
+                if (change.type === 'attributes') scan(change.target);
+                for (const node of change.addedNodes) scan(node);
+              }
+            }).observe(document.documentElement, {
+              subtree:true, childList:true, attributes:true,
+              attributeFilter:['src','autoplay','muted']
+            });
+          };
+          if (document.readyState === 'loading')
+            document.addEventListener('DOMContentLoaded', install, {once:true});
+          else install();
+          setInterval(() => scan(document), 750);
+        })();
+    """.trimIndent()
+
+    /** Does not take any pointer, keyboard, hover or accessibility input. */
+    private class PassiveWebView(context: Context) : WebView(context) {
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean = false
+        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean = false
+        override fun dispatchHoverEvent(event: MotionEvent): Boolean = false
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean = false
+        override fun onCheckIsTextEditor(): Boolean = false
+    }
+
     private class Session(val activity: Activity, val origin: String) {
         private val siteHost: String = Uri.parse(origin).host!!.lowercase()
         private val cookieManager = CookieManager.getInstance()
-        private val message = TextView(activity).apply {
-            text = "GoStrm · Vérification Cloudflare. Complétez-la si elle apparaît."
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(20, 12, 12, 12)
-        }
-        private val retry = Button(activity).apply { text = "Réessayer" }
-        private val cancelButton = Button(activity).apply { text = "Annuler" }
-        private val web = WebView(activity)
-        private val dialog: Dialog
+        private val web = PassiveWebView(activity)
+        private val parent = activity.findViewById<FrameLayout>(android.R.id.content)
+            ?: error("Conteneur CloudStream introuvable pour la WebView invisible")
         private var pageReady = false
         private var navigationEpoch = 0
         private var nextId = 0
@@ -209,35 +261,46 @@ internal object AfterDarkBrowserCatalogue {
             var waitingChallenge = false
             var clearanceAtChallenge: String? = null
             var responseInFlight = false
+            var challengeAtMs = 0L
+            var passiveRetries = 0
         }
 
         init {
-            val root = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(Color.BLACK)
+            web.apply {
+                alpha = 0f
+                visibility = View.VISIBLE // Invisible alpha, not GONE: renderer stays alive.
+                isClickable = false
+                isLongClickable = false
+                isFocusable = false
+                isFocusableInTouchMode = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    loadsImagesAutomatically = true
+                    mediaPlaybackRequiresUserGesture = true
+                    javaScriptCanOpenWindowsAutomatically = false
+                    setSupportMultipleWindows(false)
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                }
             }
-            retry.setOnClickListener {
-                val p = pending ?: return@setOnClickListener
-                p.waitingChallenge = false
-                p.launched = false
-                pageReady = false
-                message.text = "GoStrm · Actualisation demandée…"
-                web.reload() // Only when the user explicitly taps Retry.
-            }
-            cancelButton.setOnClickListener { dispose() }
-            val heading = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                addView(message, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                addView(retry, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-                addView(cancelButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            }
-            web.setBackgroundColor(Color.BLACK)
-            web.settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                loadsImagesAutomatically = true
-                cacheMode = WebSettings.LOAD_DEFAULT
-            }
+            // Exactly as in Frembed VIP: mute THIS WebView, not the native player.
+            val nativeMuted = runCatching {
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
+                    WebViewCompat.setAudioMuted(web, true)
+                    WebViewCompat.isAudioMuted(web)
+                } else false
+            }.onFailure { Log.w(TAG, "Coupure audio native non prise en charge", it) }
+                .getOrDefault(false)
+            val documentMuted = runCatching {
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    WebViewCompat.addDocumentStartJavaScript(web, muteMediaScript, setOf("*"))
+                    true
+                } else false
+            }.onFailure { Log.w(TAG, "Mute document-start indisponible", it) }
+                .getOrDefault(false)
+            Log.i(TAG, "Audio WebView: natif=$nativeMuted documentStart=$documentMuted")
             cookieManager.setAcceptCookie(true)
             cookieManager.setAcceptThirdPartyCookies(web, true)
             web.webViewClient = object : WebViewClient() {
@@ -253,6 +316,7 @@ internal object AfterDarkBrowserCatalogue {
                         launched = false
                         responseInFlight = false
                         waitingChallenge = false
+                        challengeAtMs = 0L
                     }
                     super.onPageStarted(view, url, favicon)
                 }
@@ -261,7 +325,7 @@ internal object AfterDarkBrowserCatalogue {
                     val uri = runCatching { Uri.parse(url) }.getOrNull()
                     pageReady = uri?.scheme == "https" && uri.host?.lowercase() == siteHost
                     if (pageReady) {
-                        message.text = "GoStrm · Consultation du catalogue…"
+                        // A passive Cloudflare redirect may have completed.
                         pending?.let(::launchFetch)
                     }
                 }
@@ -272,18 +336,20 @@ internal object AfterDarkBrowserCatalogue {
                     if (request?.isForMainFrame == true) Log.i(TAG, "WebView navigation HTTP ${response?.statusCode}")
                 }
             }
-            web.webChromeClient = WebChromeClient()
-            root.addView(heading)
-            root.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            dialog = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
-                setContentView(root)
-                setCancelable(true)
-                setOnCancelListener { dispose() }
-                show()
+            web.webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?, isDialog: Boolean, isUserGesture: Boolean,
+                    resultMsg: android.os.Message?,
+                ): Boolean = false // No pop-ups or foreground browser windows.
             }
-            // Exactly one initial navigation per session, never per API call.
+            // Insert at index 0 so native CloudStream controls are ABOVE it.
+            // Full geometry is deliberate: script, fetch and cookies keep working.
+            parent.addView(web, 0, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ))
             web.loadUrl("$origin/")
-            Log.i(TAG, "Session WebView créée, une seule navigation initiale")
+            Log.i(TAG, "WebView lancée derrière CloudStream, alpha=0, entrée bloquée, sans fenêtre")
         }
 
         private fun clearance(): String? = cookieManager.getCookie("$origin/")
@@ -305,10 +371,6 @@ internal object AfterDarkBrowserCatalogue {
             check(pending == null) { "Appel catalogue concurrent malgré le mutex" }
             val p = Pending(++nextId, path, continuation)
             pending = p
-            if (!verified) {
-                if (!dialog.isShowing) dialog.show()
-                message.text = "GoStrm · Vérification Cloudflare. Complétez-la si elle apparaît."
-            }
             if (pageReady) launchFetch(p)
             startPoller()
         }
@@ -342,10 +404,19 @@ internal object AfterDarkBrowserCatalogue {
                     if (closed) { poller = null; return }
                     if (p.waitingChallenge && pageReady) {
                         val currentClearance = clearance()
-                        if (currentClearance != null && currentClearance != p.clearanceAtChallenge) {
+                        if (currentClearance != null && currentClearance != p.clearanceAtChallenge &&
+                            p.passiveRetries < MAX_PASSIVE_RETRIES) {
+                            p.passiveRetries++
                             p.waitingChallenge = false
                             p.launched = false
+                            Log.i(TAG, "Cloudflare : nouvelle session reconnue, essai passif ${p.passiveRetries}")
                             launchFetch(p)
+                        } else if (p.challengeAtMs > 0L &&
+                            SystemClock.elapsedRealtime() - p.challengeAtMs >= CHALLENGE_WAIT_MS) {
+                            Log.w(TAG, "Cloudflare : vérification interactive requise; " +
+                                "WebView cachée, aucun rechargement ni clic automatique")
+                            finish(p, null, keepSession = verified)
+                            return
                         }
                     }
                     if (p.launched && !p.waitingChallenge && pageReady && !p.responseInFlight) {
@@ -377,7 +448,7 @@ internal object AfterDarkBrowserCatalogue {
                 verified = true
                 cache[p.path] = Cached(body, SystemClock.elapsedRealtime())
                 while (cache.size > 48) cache.remove(cache.keys.first())
-                Log.i(TAG, "JSON reçu : HTTP $status, session conservée, WebView masquée")
+                Log.i(TAG, "JSON reçu : HTTP $status, session déjà invisible en arrière-plan")
                 finish(p, body, keepSession = true)
                 return
             }
@@ -387,9 +458,9 @@ internal object AfterDarkBrowserCatalogue {
             if ((status == 403 || status == 503) && challenge) {
                 p.waitingChallenge = true
                 p.clearanceAtChallenge = clearance()
-                if (!dialog.isShowing) dialog.show()
-                message.text = "GoStrm · Vérification requise. Effectuez-la, ou appuyez sur Réessayer."
-                Log.w(TAG, "HTTP $status depuis WebView ; attente de vérification, sans rechargement automatique")
+                p.challengeAtMs = SystemClock.elapsedRealtime()
+                Log.w(TAG, "HTTP $status depuis WebView : challenge passif, " +
+                    "attente limitée de la validation, sans interface ni rechargement")
                 return
             }
             if (status != 0) {
@@ -397,12 +468,9 @@ internal object AfterDarkBrowserCatalogue {
                 finish(p, null, keepSession = verified)
                 return
             }
-            // Network/fetch error: show a clear prompt instead of infinite polling.
-            if (!dialog.isShowing) dialog.show()
-            p.waitingChallenge = true
-            p.clearanceAtChallenge = clearance()
-            message.text = "GoStrm · Requête impossible. Appuyez sur Réessayer ou Annuler."
-            Log.w(TAG, "Requête WebView échouée, attente d'une action utilisateur")
+            // No foreground error dialog in silent/background mode.
+            Log.w(TAG, "Requête WebView échouée : fermeture sans boucle")
+            finish(p, null, keepSession = verified)
         }
 
         private fun finish(p: Pending, value: String?, keepSession: Boolean) {
@@ -410,7 +478,11 @@ internal object AfterDarkBrowserCatalogue {
             pending = null
             poller?.let(handler::removeCallbacks)
             poller = null
-            if (keepSession) dialog.hide()
+            // The browser is long-lived: do not accumulate full JSON answers
+            // on its window object over repeated movie/episode requests.
+            if (keepSession) web.evaluateJavascript(
+                "if(window.__afterdarkResponses){delete window.__afterdarkResponses[${p.id}];}", null,
+            )
             if (p.continuation.isActive) p.continuation.resume(value)
             if (!keepSession) dispose()
         }
@@ -428,11 +500,9 @@ internal object AfterDarkBrowserCatalogue {
             poller = null
             val p = pending
             pending = null
-            dialog.setOnCancelListener(null)
-            runCatching { dialog.dismiss() }
             runCatching { web.stopLoading() }
-            runCatching { web.loadUrl("about:blank") }
-            runCatching { web.removeAllViews() }
+            runCatching { web.onPause() }
+            runCatching { (web.parent as? ViewGroup)?.removeView(web) }
             runCatching { web.destroy() }
             cache.clear()
             if (session === this) session = null
