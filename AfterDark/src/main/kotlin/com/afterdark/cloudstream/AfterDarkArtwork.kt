@@ -11,17 +11,4 @@ internal object AfterDarkArtwork {
             value.contains('\\') || value.contains('?') || value.contains('#')) return null
         return "https://image.tmdb.org/t/p/$size$value"
     }
-
-    /** Local, fail-open artwork choice. This function performs no HTTP requests
-     * and cannot block Home or Search if TMDB is unavailable.
-     */
-    fun posterForItem(
-        portraitPath: String?,
-        cachedPortrait: String?,
-        originalPoster: String?,
-        originalImage: String?,
-        originalBackdrop: String?,
-    ): String? = imageUrl(portraitPath) ?: cachedPortrait
-        ?: originalPoster ?: originalImage ?: originalBackdrop
-
 }
