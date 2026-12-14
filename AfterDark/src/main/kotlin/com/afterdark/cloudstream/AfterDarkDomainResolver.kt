@@ -20,6 +20,13 @@ internal class AfterDarkDomainResolver {
         private set
     private var lastDeniedAt = 0L
 
+    @Volatile
+    var cloudflareVerificationRequired = false
+        private set
+    // The directory can be healthy even while the target site denies HTTP access.
+    private var registryHealthy = false
+    private var registryPublishedOrigin: String? = null
+
     /** Avoid a permanent stale origin and simultaneous refresh storms. */
     suspend fun invalidate(expectedOrigin: String): Boolean = resolutionMutex.withLock {
         if (cachedOrigin != expectedOrigin) return@withLock false
@@ -53,8 +60,11 @@ internal class AfterDarkDomainResolver {
                 return@withLock null
             }
             lastFailureMessage = null
+            cloudflareVerificationRequired = false
+            registryHealthy = false
+            registryPublishedOrigin = null
             val attempted = mutableSetOf<String>()
-            Log.i(TAG, "Diagnostic v118 : début résolution du domaine")
+            Log.i(TAG, "Diagnostic v119 : début résolution du domaine")
             resolveWithClassicHttp(attempted)?.let { origin ->
                 cachedOrigin = origin
                 lastFailureMessage = null
@@ -63,10 +73,22 @@ internal class AfterDarkDomainResolver {
                 return@withLock origin
             }
 
-            Log.w(
-                TAG,
-                "topsitestreaming.club invalide ou indisponible, essai de KeepLinkAfterDark.txt",
-            )
+            // The registry has already published the correct first-party host.
+            // Its Cloudflare challenge is NOT a reason to run domain fallbacks.
+            // Let catalogue/search use normal, user-assisted verification.
+            if (registryHealthy && cloudflareVerificationRequired) {
+                registryPublishedOrigin?.let { published ->
+                    cachedOrigin = published
+                    lastFailureMessage = "GoStrm : vérification Cloudflare requise"
+                    Log.w(TAG, "Registre valide ; GoStrm demande une vérification Cloudflare : $published")
+                    return@withLock published
+                }
+            }
+            Log.w(TAG, if (registryHealthy) {
+                "Registre fonctionnel, mais accès GoStrm non confirmé : essai de KeepLinkAfterDark.txt"
+            } else {
+                "Registre inaccessible ou publication absente : essai de KeepLinkAfterDark.txt"
+            })
             resolveFromKeepLink(attempted)?.let { origin ->
                 cachedOrigin = origin
                 lastFailureMessage = null
@@ -88,7 +110,7 @@ internal class AfterDarkDomainResolver {
                 lastDeniedAt = android.os.SystemClock.elapsedRealtime()
                 Log.w(TAG, lastFailureMessage.orEmpty())
             } else {
-                Log.w(TAG, "Aucun domaine GoStrm disponible")
+                Log.w(TAG, "Aucun domaine GoStrm accessible")
             }
             null
         }
@@ -119,7 +141,9 @@ internal class AfterDarkDomainResolver {
         val published = extractCurrentOrigins(source.text)
         Log.i(TAG, "Registre : ${published.size} domaine(s) extrait(s) du bouton Voir le site")
         val publishedOrigin = published.singleOrNull() ?: return null
+        registryHealthy = true
         Log.i(TAG, "Registre : candidat $publishedOrigin")
+        registryPublishedOrigin = publishedOrigin
         return validateWithClassicHttp(publishedOrigin, attempted)
     }
 
@@ -180,7 +204,7 @@ internal class AfterDarkDomainResolver {
         val response = runCatching {
             app.get(
                 url = "$normalizedCandidate/",
-                headers = SOURCE_HEADERS,
+                headers = SOURCE_HEADERS + AfterDarkBrowserCatalogue.clearanceHeaders(normalizedCandidate),
                 cacheTime = 0,
                 timeout = CLASSIC_TIMEOUT_SECONDS,
             )
@@ -202,6 +226,7 @@ internal class AfterDarkDomainResolver {
                 val challenge = isChallengeResponse(mitigation, runCatching { response.text }.getOrDefault(""))
                 Log.w(TAG, "Réponse HTTP $code : challengeCloudflare=$challenge " +
                     "serveurCloudflare=$cloudflareServer cfRayPrésent=$cloudflareRay")
+                if (challenge) cloudflareVerificationRequired = true
                 if (code == 403 || challenge) {
                     lastFailureMessage = if (challenge) {
                         "GoStrm : vérification Cloudflare requise (HTTP $code)"
@@ -268,6 +293,7 @@ internal class AfterDarkDomainResolver {
             Log.i(TAG, "Domaine validé par le JSON du catalogue")
         }
         Log.i(TAG, "Domaine validé : $finalOrigin")
+        cloudflareVerificationRequired = false
         return finalOrigin
     }
 

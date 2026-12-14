@@ -201,6 +201,14 @@ class AfterDarkProvider : MainAPI() {
         return found
     }
 
+    /** A browser clearance is bound to the browser's UA. Match both when present. */
+    private fun requestHeaders(origin: String): Map<String, String> =
+        apiHeaders + AfterDarkBrowserCatalogue.clearanceHeaders(origin)
+
+    private fun isChallengeResponse(code: Int, mitigation: String?, html: String): Boolean =
+        code in setOf(403, 503) &&
+            AfterDarkDomainResolver.isChallengeResponse(mitigation, html)
+
     private suspend fun apiText(
         path: String,
         referer: String = "$mainUrl/",
@@ -208,15 +216,25 @@ class AfterDarkProvider : MainAPI() {
     ): String {
         val response = app.get(
             url = "$mainUrl$path",
-            headers = apiHeaders,
+            headers = requestHeaders(mainUrl),
             referer = referer,
             cacheTime = 0,
             timeout = timeout,
         )
-        if (response.code !in 200..299) {
-            throw ErrorLoadingException("GoStrm : HTTP ${response.code}")
+        if (response.code in 200..299) return response.text
+
+        val isChallenge = isChallengeResponse(
+            response.code,
+            response.okhttpResponse.header("cf-mitigated"),
+            if (response.code == 403 || response.code == 503) response.text.take(12_000) else "",
+        )
+        if (isChallenge && path.startsWith("/api/")) {
+            Log.w(PROVIDER_TAG, "GoStrm ${response.code} challenge: navigateur pour ${path.substringBefore('?')}")
+            val content = AfterDarkBrowserCatalogue.get(mainUrl, path)
+            if (content != null) return content
+            throw ErrorLoadingException("GoStrm : vérification Cloudflare non terminée")
         }
-        return response.text
+        throw ErrorLoadingException("GoStrm : HTTP ${response.code}")
     }
 
     private suspend fun apiObject(path: String, timeout: Long = 20L): JSONObject =
@@ -265,17 +283,29 @@ class AfterDarkProvider : MainAPI() {
     private suspend fun readCatalogue(origin: String, path: String, home: Boolean): CatalogueResult {
         val started = System.nanoTime()
         val response = app.get(
-            url = "$origin$path", headers = apiHeaders, referer = "$origin/",
+            url = "$origin$path", headers = requestHeaders(origin), referer = "$origin/",
             cacheTime = 0, timeout = 10L,
         )
         val route = path.substringBefore('?')
         val mime = response.okhttpResponse.header("Content-Type")?.substringBefore(';').orEmpty()
         Log.i(PROVIDER_TAG, "Catalogue $route HTTP ${response.code} type=$mime temps=${(System.nanoTime() - started) / 1_000_000L} ms")
-        if (response.code !in 200..299) {
-            throw CatalogueFailure("GoStrm : HTTP ${response.code} ($route)", response.code in setOf(404, 410))
+        val raw = if (response.code in 200..299) {
+            response.text
+        } else {
+            val challenge = isChallengeResponse(
+                response.code,
+                response.okhttpResponse.header("cf-mitigated"),
+                if (response.code in setOf(403, 503)) response.text.take(12_000) else "",
+            )
+            if (!challenge) {
+                throw CatalogueFailure("GoStrm : HTTP ${response.code} ($route)", response.code in setOf(404, 410))
+            }
+            Log.w(PROVIDER_TAG, "Catalogue $route : vérification Cloudflare dans le navigateur")
+            AfterDarkBrowserCatalogue.get(origin, path)
+                ?: throw CatalogueFailure("GoStrm : vérification Cloudflare non terminée ($route)")
         }
         val parsed = try {
-            AfterDarkCatalogue.parse(response.text, home)
+            AfterDarkCatalogue.parse(raw, home)
         } catch (error: IllegalArgumentException) {
             throw CatalogueFailure("GoStrm : ${error.message} ($route)", refreshOrigin = true)
         }
