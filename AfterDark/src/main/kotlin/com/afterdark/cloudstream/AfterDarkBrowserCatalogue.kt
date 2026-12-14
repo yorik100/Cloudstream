@@ -27,7 +27,10 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.lang.ref.WeakReference
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -58,6 +61,11 @@ internal object AfterDarkBrowserCatalogue {
     private const val CACHE_TTL_MS = 120_000L
     private val mutex = Mutex()
     private val handler = Handler(Looper.getMainLooper())
+    private val verificationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // These are accessed exclusively on the main thread. A queued warmup
+    // is started once the host Activity has actually resumed.
+    private var requestedVerificationOrigin: String? = null
+    private var attemptedVerificationOrigin: String? = null
     private var contextRef: WeakReference<Context>? = null
     private var lastActivity: WeakReference<Activity>? = null
     private var registeredApplication: Application? = null
@@ -67,7 +75,10 @@ internal object AfterDarkBrowserCatalogue {
     private val lifecycle = object : Application.ActivityLifecycleCallbacks {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
         override fun onActivityStarted(activity: Activity) = Unit
-        override fun onActivityResumed(activity: Activity) { lastActivity = WeakReference(activity) }
+        override fun onActivityResumed(activity: Activity) {
+            lastActivity = WeakReference(activity)
+            launchVerificationIfPossible()
+        }
         override fun onActivityPaused(activity: Activity) {
             if (lastActivity?.get() === activity) lastActivity = null
         }
@@ -88,6 +99,52 @@ internal object AfterDarkBrowserCatalogue {
             registeredApplication = app
         }
         if (context is Activity) lastActivity = WeakReference(context)
+        handler.post { launchVerificationIfPossible() }
+    }
+
+    /**
+     * Called immediately when the directory has confirmed the GoStrm origin
+     * but the native HTTP probe has hit a genuine Cloudflare challenge.
+     * Never blocks the resolver or opens foreground UI.
+     */
+    fun startVerification(origin: String) {
+        val normalized = canonicalOrigin(origin) ?: return
+        handler.post {
+            if (requestedVerificationOrigin != normalized) {
+                requestedVerificationOrigin = normalized
+                attemptedVerificationOrigin = null
+            }
+            Log.i(TAG, "Registre valide : vérification anticipée demandée pour $normalized")
+            launchVerificationIfPossible()
+        }
+    }
+
+    /** One automatic attempt per published origin, no reload/retry loop. */
+    private fun launchVerificationIfPossible() {
+        val origin = requestedVerificationOrigin ?: return
+        if (attemptedVerificationOrigin == origin) return
+        if (activity() == null) {
+            Log.i(TAG, "Vérification anticipée différée : activité CloudStream non disponible")
+            return
+        }
+        attemptedVerificationOrigin = origin
+        verificationScope.launch {
+            // A successful first-party JSON response also primes the 2-minute
+            // cache for the upcoming Films home section.
+            val result = try {
+                get(origin, "/api/explore/films")
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Vérification anticipée : erreur", error)
+                null
+            }
+            if (result != null) {
+                Log.i(TAG, "Vérification anticipée réussie : JSON films en cache")
+            } else {
+                Log.w(TAG, "Vérification anticipée non aboutie ; aucune relance automatique")
+            }
+        }
     }
 
     private fun activity(): Activity? {

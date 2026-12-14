@@ -64,7 +64,7 @@ internal class AfterDarkDomainResolver {
             registryHealthy = false
             registryPublishedOrigin = null
             val attempted = mutableSetOf<String>()
-            Log.i(TAG, "Diagnostic v119 : début résolution du domaine")
+            Log.i(TAG, "Diagnostic v122 : début résolution du domaine")
             resolveWithClassicHttp(attempted)?.let { origin ->
                 cachedOrigin = origin
                 lastFailureMessage = null
@@ -81,6 +81,10 @@ internal class AfterDarkDomainResolver {
                     cachedOrigin = published
                     lastFailureMessage = "GoStrm : vérification Cloudflare requise"
                     Log.w(TAG, "Registre valide ; GoStrm demande une vérification Cloudflare : $published")
+                    // Do not wait for the first home/catalogue request: begin the
+                    // first-party browser verification as soon as the registry
+                    // positively identifies the host and reports a challenge.
+                    AfterDarkBrowserCatalogue.startVerification(published)
                     return@withLock published
                 }
             }
