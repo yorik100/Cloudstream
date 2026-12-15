@@ -29,23 +29,33 @@ internal object AnimeSamaMedia {
         val uri = runCatching { URI(url) }.getOrNull() ?: return Status.INVALID
         if (uri.scheme !in setOf("https", "http") || uri.host.isNullOrBlank() || uri.userInfo != null)
             return Status.INVALID
-        return try {
-            val response = http.get(url, headers = headers + ("Range" to "bytes=0-511"),
+        suspend fun probe(ranged: Boolean): Pair<Status, Int> {
+            val requestHeaders = if (ranged) headers + ("Range" to "bytes=0-511")
+                else headers - "Range"
+            val response = http.get(url, headers = requestHeaders,
                 referer = referer, allowRedirects = !sameSite, cacheTime = 0, timeout = 8L)
             try {
-                when {
-                    response.code == 429 -> Status.LIMITED
-                    !response.isSuccessful -> Status.INVALID
+                return when {
+                    response.code == 429 -> Status.LIMITED to response.code
+                    !response.isSuccessful -> Status.INVALID to response.code
                     else -> {
                         val prefix = withContext(Dispatchers.IO) {
                             response.okhttpResponse.peekBody(512).bytes().toString(Charsets.ISO_8859_1)
                         }
-                        if (matches(prefix, format)) Status.VALID else Status.INVALID
+                        (if (matches(prefix, format)) Status.VALID else Status.INVALID) to response.code
                     }
                 }
             } finally {
                 response.body.close()
             }
+        }
+        return try {
+            val (status, code) = probe(ranged = true)
+            // Several CDNs reject Range requests even though the same source
+            // plays on the website. Do not confuse 403/405/416 for dead media.
+            if (status == Status.INVALID && code in setOf(400, 403, 405, 416)) {
+                probe(ranged = false).first
+            } else status
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

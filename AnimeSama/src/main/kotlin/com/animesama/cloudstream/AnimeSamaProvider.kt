@@ -353,30 +353,58 @@ class AnimeSamaProvider : MainAPI() {
         val filmPage = pagePath.split('/').drop(3).firstOrNull()
             ?.startsWith("film", ignoreCase = true) == true
         var result = AnimeSamaParser.season(html, singleFilm = filmPage)
-        if (!result.hasAvailability && (!result.valid || result.count == 0 ||
-                (result.token.isNullOrBlank() && result.players.any { row -> row.any { it.id != null } }))) {
-            // Some deployments split the published token and eps arrays across
-            // the inline season page and one or more related same-origin scripts.
-            // Parse the combined declarations, otherwise a source ID from one
-            // script cannot be resolved using the token on the original page.
-            val scriptUrls = Jsoup.parse(html, "$url/").select("script[src]")
-                .mapNotNull { element -> element.absUrl("src").takeIf(String::isNotBlank) }
-                .filter { candidate ->
-                    val uri = runCatching { URI(candidate) }.getOrNull()
-                    uri?.host == URI(origin).host && uri.scheme == "https" &&
-                        Regex("""(?:episodes?|lecteurs?|players?|videos?|saisons?)(?:[-._][^/]*)?\.js$""", RegexOption.IGNORE_CASE)
-                            .containsMatchIn(uri.path.orEmpty())
-                }.distinct().take(5)
-            if (scriptUrls.isNotEmpty()) {
-                val combined = StringBuilder(html)
-                for (scriptUrl in scriptUrls) {
-                    val js = getHtml(scriptUrl, "$url/") ?: continue
-                    if (js.length > 500_000) continue
-                    combined.append("\n<script>").append(js).append("</script>")
-                    val parsed = AnimeSamaParser.season(combined.toString(), singleFilm = filmPage)
+        // An available reader 1 does NOT prove that the season HTML contains
+        // readers 2/3. On some published seasons the remaining epsN arrays are
+        // provided by a separate same-origin script. v17 skipped these scripts
+        // as soon as the inline HTML exposed one valid reader.
+        val scriptUrls = Jsoup.parse(html, "$url/").select("script[src]")
+            .mapNotNull { element -> element.absUrl("src").takeIf(String::isNotBlank) }
+            .filter { candidate ->
+                val uri = runCatching { URI(candidate) }.getOrNull() ?: return@filter false
+                val target = uri.path.orEmpty()
+                val namedReaderScript = Regex(
+                    """(?:episodes?|lecteurs?|players?|videos?|saisons?)(?:[-._][^/]*)?\.js$""",
+                    RegexOption.IGNORE_CASE,
+                ).containsMatchIn(target)
+                val seasonScript = target.startsWith("$pagePath/") && target.endsWith(".js", true)
+                uri.host.equals(URI(origin).host, true) && uri.scheme == "https" &&
+                    (namedReaderScript || seasonScript)
+            }.distinct().take(8)
+        if (scriptUrls.isNotEmpty()) {
+            // Fetch in parallel with a small limit: a slow auxiliary script
+            // must not consume the entire 60-second reader resolution budget.
+            val scriptBodies = coroutineScope {
+                val slots = Semaphore(3)
+                scriptUrls.map { scriptUrl ->
+                    async {
+                        slots.withPermit {
+                            withTimeoutOrNull(8_000L) { getHtml(scriptUrl, "$url/") }
+                        }
+                    }
+                }.awaitAll()
+            }
+            val combined = StringBuilder(html)
+            var addedScripts = 0
+            for (js in scriptBodies) {
+                if (js == null || js.length > 500_000 ||
+                    !Regex("""\beps\d+\s*=""").containsMatchIn(js) &&
+                    !js.contains("epsJeton") && !js.contains("__EPISODE_NUMBERS")) continue
+                combined.append("\n<script>").append(js).append("</script>")
+                addedScripts++
+            }
+            if (addedScripts > 0) {
+                val parsed = AnimeSamaParser.season(combined.toString(), singleFilm = filmPage)
+                // Prefer the combined page only when it keeps all existing
+                // episode slots and actually adds declared reader slots.
+                // Never let an unrelated script replace the season list.
+                val before = result.players.sumOf { row -> row.map { it.rank }.distinct().size }
+                val after = parsed.players.sumOf { row -> row.map { it.rank }.distinct().size }
+                if (parsed.count >= result.count && (after > before ||
+                        !result.valid && parsed.valid || result.token.isNullOrBlank() && !parsed.token.isNullOrBlank())) {
                     result = parsed
-                    if (parsed.valid && !parsed.token.isNullOrBlank()) break
                 }
+                Log.i(TAG, "Scripts saison examinés=$addedScripts lecteursDéclarésAvant=$before " +
+                    "lecteursDéclarésAprès=$after")
             }
         }
         if (result.count == 0) {
@@ -570,8 +598,11 @@ class AnimeSamaProvider : MainAPI() {
                 ExtractorLinkType.VIDEO -> AnimeSamaMedia.Format.VIDEO
                 else -> continue
             }
-            if (AnimeSamaMedia.check(app, link.url, link.referer, link.headers, format) !=
-                AnimeSamaMedia.Status.VALID) continue
+            val mediaStatus = AnimeSamaMedia.check(app, link.url, link.referer, link.headers, format)
+            if (mediaStatus != AnimeSamaMedia.Status.VALID) {
+                Log.i(TAG, "Validation $label : ${uri.host} média=${link.type} statut=$mediaStatus")
+                continue
+            }
             // Preserve specialized link classes. Standard extractor links can
             // also show the reader number and whether this is the backup.
             val accepted = if (directType != null || link.javaClass != ExtractorLink::class.java) {
@@ -591,6 +622,8 @@ class AnimeSamaProvider : MainAPI() {
             }
         }
         if (emitted) tracks.forEach(subtitleCallback)
+        else Log.i(TAG, "Aucun lien exploitable $label : hébergeur=${uri.host} " +
+            "candidatsExtracteur=${links.size} typeDirect=${directType != null}")
         return emitted
     }
 
@@ -666,6 +699,11 @@ class AnimeSamaProvider : MainAPI() {
             Log.w(TAG, "Lecture : page de saison introuvable ${playback.page}")
             return@coroutineScope false
         }
+        val declared = page.players.getOrNull(playback.episodeIndex).orEmpty()
+        Log.i(TAG, "Épisode ${playback.episodeIndex + 1} : lecteurs publiés=" +
+            declared.map { "${it.rank}:${when { it.removed -> "retiré"; it.signed -> "signé"; it.id != null -> "id"; it.url != null -> "lien"; else -> "vide" }}" }
+                .joinToString(",").ifBlank { "aucun" } +
+            " csrf=${!page.csrf.isNullOrBlank()} token=${!page.token.isNullOrBlank()}")
         val safeSubtitle: (SubtitleFile) -> Unit = { track ->
             session.subtitle(track.lang, track.url, track)
         }
@@ -708,7 +746,8 @@ class AnimeSamaProvider : MainAPI() {
                 when (player.play(playback.episodeIndex, session.acceptedRanks(), onePerReader = true) { rank, source ->
                     if (session.hasRank(rank)) true
                     else emitSigned(rank, source, safeSubtitle, forReader(rank))
-                }) {
+                }.also { state -> Log.i(TAG, "Résolution lecteurs signés : $state " +
+                    "rangsAcceptés=${session.acceptedRanks().sorted()}") }) {
                     AnimeSamaPlayer.Result.PLAYED, AnimeSamaPlayer.Result.UNAVAILABLE -> break
                     AnimeSamaPlayer.Result.LIMITED -> {
                         Log.w(TAG, "Quota atteint, conservation des sources déjà vérifiées")
@@ -758,8 +797,12 @@ class AnimeSamaProvider : MainAPI() {
         // This worker is independent of the host's loadLinks job, but bounded
         // to 60 seconds. Finish all scheduled direct extractors too.
         directJobs.forEach { it.join() }
-        val count = session.acceptedRanks().size
-        Log.i(TAG, "Résolution terminée : $count lecteur(s) distinct(s) pour ${playback.page} épisode=${playback.episodeIndex + 1}")
+        val acceptedRanks = session.acceptedRanks()
+        val missing = page.players.getOrNull(playback.episodeIndex).orEmpty()
+            .filterNot { it.removed || it.rank in acceptedRanks }.map { it.rank }.distinct().sorted()
+        val count = acceptedRanks.size
+        Log.i(TAG, "Résolution terminée : $count lecteur(s) distinct(s) pour ${playback.page} " +
+            "épisode=${playback.episodeIndex + 1} acceptés=${acceptedRanks.sorted()} manquants=$missing")
         count > 0
     }
 

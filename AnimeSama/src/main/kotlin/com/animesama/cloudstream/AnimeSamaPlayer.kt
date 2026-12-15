@@ -1,5 +1,6 @@
 package com.animesama.cloudstream
 
+import android.util.Log
 import com.lagradost.nicehttp.Requests
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
@@ -230,6 +231,7 @@ internal class AnimeSamaPlayer(
                     val frame = try {
                         sign(page.episodeNumber(index), player.rank, csrf)
                     } catch (stop: Stop) {
+                        Log.i("AnimeSamaPlayer", "Signature lecteur ${player.rank} : ${stop.reason}")
                         slots.release()
                         // A stale signing session must not cancel readers that
                         // already obtained their frame. Respect rate limits.
@@ -238,17 +240,21 @@ internal class AnimeSamaPlayer(
                         break
                     }
                     if (frame == null) {
+                        Log.i("AnimeSamaPlayer", "Lecteur ${player.rank} : signature sans URL exploitable")
                         slots.release()
                         continue
                     }
                     val session = AnimeSamaPlayer(http, origin, path, page.copy(cookies = cookies.toMap()))
                     launch {
                         try {
-                            attempt {
+                            var accepted = 0
+                            val delivered = attempt {
                                 session.reader(frame, onePerReader) { source ->
-                                    emit(player.rank, source).also { if (it) found.set(true) }
+                                    emit(player.rank, source).also { if (it) { found.set(true); accepted++ } }
                                 }
                             }
+                            Log.i("AnimeSamaPlayer", "Lecteur ${player.rank} : " +
+                                "sourcesAcceptées=$accepted erreur=${delivered == null}")
                         } finally {
                             slots.release()
                         }
