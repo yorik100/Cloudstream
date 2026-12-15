@@ -1,0 +1,107 @@
+package com.animesama.cloudstream
+
+import com.animesama.cloudstream.AnimeSamaParser.Edition
+import com.animesama.cloudstream.AnimeSamaParser.Kind
+import com.animesama.cloudstream.AnimeSamaParser.SeasonPage
+
+/** The site's saisonN is a route. Its published caption can describe a
+ * numbered season, an independent work or a whole collection of films. */
+internal object AnimeSamaCatalog {
+    private val regular = Regex("""^(?:saison|season|partie|part|saga|arc)\s*[-_. ]*\d+\b""", RegexOption.IGNORE_CASE)
+    private val film = Regex("""^(?:films?|movies?)(?:\b|\d|_)""", RegexOption.IGNORE_CASE)
+    private val bonus = Regex("""^(?:oav|ova|ona|sp[eé]cia(?:l|ux)|specials?|hors[- ]s[eé]rie|spin[- ]off)s?(?:\b|\d|_)""", RegexOption.IGNORE_CASE)
+    private val generic = Regex("""(?i)^(?:films?|movies?)$""")
+    private val placeholder = Regex("""(?i)^(?:(?:[ée]pisode|ep\.?|film|movie)\s*[-#: ]*\s*)?\d+$""")
+
+    fun classify(input: List<Edition>): List<Edition> {
+        // Keep works with all named arcs together (e.g. Steins;Gate). When
+        // numbered seasons coexist with separately titled works, split those out.
+        val numbered = input.any { it.season > 0 && regular.containsMatchIn(it.name) }
+        val editions = input.map { e ->
+            val kind = when {
+                film.containsMatchIn(e.group) || film.containsMatchIn(e.name) -> Kind.FILM
+                bonus.containsMatchIn(e.group) || bonus.containsMatchIn(e.name) -> Kind.SPECIAL
+                e.season == 0 || (numbered && !regular.containsMatchIn(e.name) &&
+                    !e.name.contains("saga ", true) && !e.name.contains("arc ", true)) -> Kind.NAMED
+                else -> Kind.SERIES
+            }
+            e.copy(kind = kind)
+        }
+        // Separate film1 / film2 routes can both be labelled simply "Film".
+        // Use the same ordinal in every language, never the reader index.
+        val genericFilms = editions.filter { it.kind == Kind.FILM && generic.matches(it.name) }
+        return editions.map { e ->
+            if (e.kind != Kind.FILM || !generic.matches(e.name)) return@map e
+            val groups = genericFilms.filter { it.name.equals(e.name, true) }.map { it.group }.distinct()
+            val caption = if (e.name.endsWith('s', true)) "Films" else "Film"
+            val name = if (groups.size > 1) "$caption ${groups.indexOf(e.group) + 1}" else caption
+            e.copy(name = name)
+        }
+    }
+
+    fun candidates(published: List<Edition>): List<Edition> {
+        val result = published.toMutableList()
+        for ((group, variants) in published.groupBy { it.group }) {
+            val langs = variants.map { it.lang }
+            val missing = when {
+                "vostfr" in langs && langs.none { it.startsWith("vf") } -> "vf"
+                "vostfr" !in langs && langs.any { it.startsWith("vf") } -> "vostfr"
+                else -> continue
+            }
+            result += variants.first().copy(path = "$group/$missing", lang = missing)
+        }
+        return result
+    }
+
+    fun cards(editions: List<Edition>): List<Edition> =
+        editions.groupBy { it.key() }.values.map { group ->
+            group.minBy { if (it.season > 0) it.season else Int.MAX_VALUE }
+        }.sortedBy { it.kind != Kind.SERIES }
+
+    // Always retain a language's complete, named season selector on the
+    // main series. Direct film, OAV and spin-off cards open only their page.
+    fun select(editions: List<Edition>, key: String?): List<Edition> =
+        editions.filter { key == null || it.key() == key || key == "series-${it.lang}" }.distinctBy { it.path }
+
+    fun caption(e: Edition, count: Int?): String = when {
+        e.kind == Kind.FILM && count != null && count > 1 && generic.matches(e.name) -> "Films"
+        e.kind == Kind.NAMED && count == 1 -> "Film · ${e.name}"
+        else -> e.name
+    }
+
+    fun display(title: String, e: Edition, count: Int?): String {
+        val lang = e.lang.uppercase()
+        if (e.kind == Kind.SERIES) return "$lang · $title"
+        val label = caption(e, count)
+        return if (label.equals(title, true)) "$lang · $title" else "$lang · $label · $title"
+    }
+
+    /** CloudStream keys a TV episode by (season, number). Reserve ordinary
+     * seasons first, then allocate positive, non-colliding slots for extras,
+     * including both languages when a saved link points to a title root. */
+    fun seasonNumbers(editions: List<Edition>): Map<String, Int> {
+        if (editions.size == 1 && editions[0].kind != Kind.SERIES) return mapOf(editions[0].path to 1)
+        val assigned = mutableMapOf<String, Int>()
+        val used = mutableSetOf<Int>()
+        var next = (editions.maxOfOrNull { it.season } ?: 0) + 1
+        for (edition in editions.sortedBy { it.kind != Kind.SERIES }) {
+            val index = if (edition.season > 0 && used.add(edition.season)) edition.season else next++
+            assigned[edition.path] = index
+        }
+        return assigned
+    }
+
+    fun itemLabel(e: Edition, page: SeasonPage, index: Int): String {
+        val number = page.episodeNumber(index)
+        val lang = e.lang.uppercase()
+        val name = page.itemNames.getOrNull(index)?.takeUnless { it.isBlank() || placeholder.matches(it) }
+        val collection = e.kind == Kind.FILM && page.count > 1
+        val label = when {
+            collection -> "Film $number" + (name?.let { " · $it" } ?: "")
+            e.isMovie(page.count) -> name ?: caption(e, page.count)
+            e.kind == Kind.SPECIAL -> "${e.name} $number" + (name?.let { " · $it" } ?: "")
+            else -> "Épisode $number · ${name ?: e.name}"
+        }
+        return "$label · $lang"
+    }
+}

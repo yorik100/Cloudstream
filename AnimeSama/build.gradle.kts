@@ -1,4 +1,4 @@
-version = 11
+version = 12
 
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
@@ -14,7 +14,7 @@ dependencies {
 }
 
 cloudstream {
-    description = "Anime-Sama · saisons, VO/VOSTFR, VF et lecteurs de secours"
+    description = "Anime-Sama · séries, films, OAV et séries dérivées en VF et VOSTFR"
     authors = listOf("yorik100")
     status = 3
     tvTypes = listOf("Anime", "AnimeMovie")

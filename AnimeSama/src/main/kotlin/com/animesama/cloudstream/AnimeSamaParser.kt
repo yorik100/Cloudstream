@@ -6,7 +6,23 @@ import java.net.URI
 
 /** Own parsing of the site's published HTML and season manifests. No scripts executed. */
 internal object AnimeSamaParser {
-    data class Edition(val name: String, val path: String, val lang: String, val group: String, val season: Int)
+    enum class Kind { SERIES, FILM, SPECIAL, NAMED }
+    data class Edition(
+        val name: String, val path: String, val lang: String, val group: String, val season: Int,
+        val kind: Kind = Kind.SERIES,
+    ) {
+        fun key() = when (kind) {
+            Kind.SERIES -> "series-$lang"
+            Kind.FILM -> "film-$group-$lang"
+            else -> "extra-$group-$lang"
+        }
+
+        fun isMovie(count: Int?) = when (kind) {
+            Kind.FILM -> count == 1 || (count == null && !name.equals("Films", true))
+            Kind.NAMED -> count == 1
+            else -> false
+        }
+    }
     data class Work(val title: String, val description: String?, val poster: String?, val year: Int?, val editions: List<Edition>)
     data class Entry(val number: Int, val language: String, val pagePath: String, val label: String)
     data class Player(val rank: Int, val id: String?, val url: String?, val host: String?, val removed: Boolean,
@@ -25,6 +41,8 @@ internal object AnimeSamaParser {
         val hasAvailability: Boolean = false,
         val csrf: String? = null,
         val cookies: Map<String, String> = emptyMap(),
+        val itemNames: List<String> = emptyList(),
+        val linkedEditions: Set<String> = emptySet(),
     ) {
         fun episodeNumber(index: Int) = episodeNumbers.getOrNull(index) ?: index + 1
 
@@ -102,7 +120,9 @@ internal object AnimeSamaParser {
             .find(group.lowercase())?.groupValues?.get(1)?.toIntOrNull() ?: 0
         val name = if (group.startsWith("film", true)) "Film" else
             if (seasonNumber > 0) "Saison $seasonNumber" else group.replace('-', ' ')
-        return Edition(name, relative.trim('/'), parts.last().lowercase(), group, seasonNumber)
+        return AnimeSamaCatalog.classify(listOf(
+            Edition(name, relative.trim('/'), parts.last().lowercase(), group, seasonNumber)
+        )).single()
     }
 
     fun safeSeason(path: String, work: String, base: String): String? {
@@ -137,7 +157,7 @@ internal object AnimeSamaParser {
         fun add(name: String, raw: String) {
             val season = safeSeason(raw, path, origin) ?: return
             if (season.startsWith("scan", true)) return
-            val language = season.substringAfterLast('/')
+            val language = season.substringAfterLast('/').lowercase()
             val group = season.substringBeforeLast('/')
             if (entries.any { it.path == season }) return
             val seasonNumber = Regex("""saison[-_]?(\d+)""").find(group.lowercase())?.groupValues?.get(1)?.toIntOrNull()
@@ -158,7 +178,22 @@ internal object AnimeSamaParser {
                 if (el.hasAttr(key)) add(el.text(), el.attr(key))
             }
         }
-        return Work(title, description, poster, year, entries)
+        return Work(title, description, poster, year, AnimeSamaCatalog.classify(entries))
+    }
+
+    /** Keep indices aligned with epsN, including slots without a reader. */
+    fun withPageDetails(page: SeasonPage, html: String, origin: String, pagePath: String): SeasonPage {
+        val doc = Jsoup.parse(html, "$origin$pagePath/")
+        val work = "/catalogue/" + pagePath.split('/')[2]
+        val links = doc.select("a[href]:not(.hidden):not([hidden]):not([aria-disabled=true])")
+            .mapNotNull { safeSeason(it.absUrl("href"), work, origin) }.toSet()
+        val options = doc.select("#selectEpisodes option").map { it.text().trim() }
+        val names = if (options.size == page.count) options else {
+            // Some older film pages use one named newSPF call per film.
+            Regex("""\bnewSPF?\s*\(\s*["']([^"']+)["']\s*\)""").findAll(html)
+                .map { it.groupValues[1].trim() }.toList().takeIf { it.size == page.count }.orEmpty()
+        }
+        return page.copy(itemNames = names, linkedEditions = links)
     }
 
     /** Parse episode numbers actually published by the season listing.

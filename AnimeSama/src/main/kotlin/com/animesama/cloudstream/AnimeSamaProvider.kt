@@ -7,6 +7,9 @@ import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.SeasonData
+import com.animesama.cloudstream.AnimeSamaParser.Edition
+import com.animesama.cloudstream.AnimeSamaParser.Kind
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
@@ -56,6 +59,9 @@ class AnimeSamaProvider : MainAPI() {
     private data class CachedSeason(val at: Long, val value: AnimeSamaParser.SeasonPage)
     private val seasonCache = ConcurrentHashMap<String, CachedSeason>()
     private var sitemapCache: Pair<Long, List<String>>? = null
+    // A named spin-off can share its parent's slug and be absent from the sitemap.
+    // Keep only public cards discovered in this session, never playback data.
+    private val namedCards = linkedMapOf<String, Pair<String, SearchResponse>>()
 
     internal suspend fun prepareDomain() {
         runCatching { resolve() }.onFailure { Log.w(TAG, "Résolution initiale impossible") }
@@ -63,7 +69,10 @@ class AnimeSamaProvider : MainAPI() {
 
     private suspend fun resolve(failed: String? = null): String {
         val current = domain.resolve(failed)
-        if (current != mainUrl) sitemapCache = null
+        if (current != mainUrl) {
+            sitemapCache = null
+            synchronized(namedCards) { namedCards.clear() }
+        }
         mainUrl = current
         return current
     }
@@ -113,44 +122,6 @@ class AnimeSamaProvider : MainAPI() {
         throw ErrorLoadingException("Page Anime-Sama inaccessible")
     }
 
-    private fun AnimeSamaParser.Edition.isFilm() =
-        group.startsWith("film", true) || group.startsWith("movie", true) ||
-            name.trim().startsWith("film", true)
-
-    private fun AnimeSamaParser.Edition.key(): String {
-        val kind = if (isFilm()) "film-$group" else "series"
-        return "$kind-${lang.lowercase()}"
-    }
-
-    private fun AnimeSamaParser.Edition.display(title: String): String {
-        val suffix = if (isFilm()) " · ${name.ifBlank { "Film" }}" else ""
-        return "$title$suffix · ${lang.uppercase()}"
-    }
-
-    private fun candidates(info: AnimeSamaParser.Work): List<AnimeSamaParser.Edition> {
-        val editions = info.editions.toMutableList()
-        // Some titles publish only the default language on their landing page.
-        for ((group, variants) in info.editions.groupBy { it.group }) {
-            val langs = variants.map { it.lang.lowercase() }
-            val missing = when {
-                "vostfr" in langs && langs.none { it.startsWith("vf") } -> "vf"
-                "vostfr" !in langs && langs.any { it.startsWith("vf") } -> "vostfr"
-                else -> continue
-            }
-            editions += variants.first().copy(path = "$group/$missing", lang = missing)
-        }
-        return editions
-    }
-
-    /** Pick a concrete published season for a series card (prefer S1 over S2).
-     * This only changes the public URL; all matching seasons still load below.
-     */
-    private fun representative(editions: List<AnimeSamaParser.Edition>): AnimeSamaParser.Edition =
-        editions.minWithOrNull(compareBy<AnimeSamaParser.Edition> {
-            if (it.season > 0) 0 else 1
-        }.thenBy { if (it.season > 0) it.season else Int.MAX_VALUE })
-            ?: throw IllegalArgumentException("Éditions vides")
-
     private val detailsLimit = Semaphore(6)
     private fun preview(banner: String?, film: Boolean): String? {
         if (banner.isNullOrBlank()) return banner
@@ -164,45 +135,68 @@ class AnimeSamaProvider : MainAPI() {
         return "https://image.tmdb.org/t/p/w342/$poster"
     }
 
+    private fun cachedSeason(origin: String, path: String, edition: Edition) =
+        seasonCache["$origin$path/${edition.path}"]?.takeIf {
+            System.currentTimeMillis() - it.at < 120_000L
+        }?.value
+
+    private suspend fun cardsFor(
+        origin: String, path: String, title: String, banner: String?, editions: List<Edition>,
+    ): List<SearchResponse> = AnimeSamaCatalog.cards(editions).map { edition ->
+        // Each card always points at a real page, even for named saisonN routes.
+        val url = "$origin$path/${edition.path}"
+        val count = cachedSeason(origin, path, edition)?.count
+            ?: editions.firstNotNullOfOrNull { other ->
+                if (other.group == edition.group) cachedSeason(origin, path, other)?.count else null
+            }
+        val movie = edition.isMovie(count)
+        val label = AnimeSamaCatalog.display(title, edition, count)
+        val cover = preview(banner, movie)
+        val card: SearchResponse = if (movie) {
+            newMovieSearchResponse(label, url, TvType.AnimeMovie) { posterUrl = cover }
+        } else {
+            newTvSeriesSearchResponse(label, url, TvType.Anime) { posterUrl = cover }
+        }
+        if (edition.kind != Kind.SERIES) {
+            val alternate = normalize(edition.name)
+            if (alternate.length >= 6 && alternate != normalize(title)) synchronized(namedCards) {
+                namedCards[url] = alternate to card
+                if (namedCards.size > 256) namedCards.remove(namedCards.keys.first())
+            }
+        }
+        card
+    }
+
     private suspend fun editionCards(origin: String, path: String, info: AnimeSamaParser.Work,
                                      fallback: AnimeSamaParser.Card): List<SearchResponse> = coroutineScope {
-        val title = info.title.ifBlank { fallback.title }
-        val banner = info.poster ?: fallback.poster
-        // Explicit links remain visible even if a player page is offline.
-        val visible = info.editions.groupBy { it.key() }
-            .values.map(::representative)
-        val published = visible.map { it.key() }.toSet()
-        val missing = candidates(info).filter { it.key() !in published }
+        val published = info.editions
+        val explicit = published.map { it.key() }.toSet()
+        val missing = AnimeSamaCatalog.candidates(published).filter { it.key() !in explicit }
             .groupBy { it.key() }
-        // Some titles list only VO. Check the language switcher on the
-        // published season, without parsing any players or episode scripts.
+        suspend fun inspect(edition: Edition) = readSeason(origin, "$path/${edition.path}")
+        // Check the switch for each distinct title, with one time budget per
+        // group (not per season). Start it only after waiting for a free slot.
         val extra = missing.values.map { variants -> async {
-            withTimeoutOrNull(3500L) {
-                variants.firstOrNull { candidate ->
-                    val source = info.editions.first { it.group == candidate.group }
-                    val route = "$path/${source.path}"
-                    val html = detailsLimit.withPermit {
-                        getHtml(origin + route, "$origin$path", route)
-                    } ?: return@firstOrNull false
-                    val doc = Jsoup.parse(html, "$origin$route/")
-                    doc.select("a[href]:not(.hidden):not([hidden]):not([aria-disabled=true])").any { link ->
-                        AnimeSamaParser.safeSeason(link.absUrl("href"), path, origin) == candidate.path
+            detailsLimit.withPermit {
+                withTimeoutOrNull(8_000L) {
+                    variants.sortedBy { it.season }.firstOrNull { candidate ->
+                        val source = published.first { it.group == candidate.group }
+                        val page = inspect(source)
+                        if (page != null) candidate.path in page.linkedEditions
+                        else source.kind != Kind.SERIES && inspect(candidate)?.valid == true
                     }
                 }
             }
-        } }.awaitAll().filterNotNull()
-        (visible + extra).map { edition ->
-            // Real Anime-Sama URL. An internal ?edition= query is not a site route;
-            // it breaks "Ouvrir dans le navigateur" and cannot be loaded directly.
-            val url = "$origin$path/${edition.path}"
-            val label = edition.display(title)
-            val cover = preview(banner, edition.isFilm())
-            if (edition.isFilm()) {
-                newMovieSearchResponse(label, url, TvType.AnimeMovie) { posterUrl = cover }
-            } else {
-                newTvSeriesSearchResponse(label, url, TvType.Anime) { posterUrl = cover }
-            }
-        }
+        } }
+        // When both languages are already published, still distinguish a
+        // single film from a list of films on the same page.
+        val knownGroups = missing.values.flatten().map { it.group }.toSet()
+        published.filter { it.group !in knownGroups && it.kind in setOf(Kind.FILM, Kind.NAMED) }
+            .distinctBy { it.group }.map { edition -> async {
+                detailsLimit.withPermit { withTimeoutOrNull(8_000L) { inspect(edition) } }
+            } }.awaitAll()
+        cardsFor(origin, path, info.title.ifBlank { fallback.title }, info.poster ?: fallback.poster,
+            published + extra.awaitAll().filterNotNull())
     }
 
     private suspend fun expand(cards: List<AnimeSamaParser.Card>, origin: String): List<SearchResponse> =
@@ -267,10 +261,18 @@ class AnimeSamaProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         if (query.isBlank()) return emptyList()
         val origin = resolve()
-        val wanted = normalize(query)
+        val work = AnimeSamaParser.workForLoad(query.trim())
+        val wanted = normalize(work?.substringAfterLast('/') ?: query)
+        if (wanted.isBlank()) return emptyList()
+        if (work == null) {
+            val known = synchronized(namedCards) {
+                namedCards.values.filter { it.first == wanted }.map { it.second }
+            }
+            if (known.isNotEmpty()) return known
+        }
         // Exact-title shortcut. A direct slug is cheap and makes searches work
         // even while the public sitemap is temporarily unavailable.
-        val directSlug = wanted.replace(' ', '-').takeIf {
+        val directSlug = work?.substringAfterLast('/') ?: wanted.replace(' ', '-').takeIf {
             it.length in 4..100 && it.matches(Regex("[a-z0-9-]+"))
         }
         if (directSlug != null) {
@@ -380,7 +382,8 @@ class AnimeSamaProvider : MainAPI() {
         }
         seasonCache.entries.filter { now - it.value.at >= 120_000L }.forEach { seasonCache.remove(it.key, it.value) }
         // The CSRF value only works with the cookie set by this exact GET.
-        val metadata = result.copy(csrf = null)
+        result = AnimeSamaParser.withPageDetails(result, html, origin, pagePath)
+        val metadata = result.copy(csrf = null, token = null)
         seasonCache[url] = CachedSeason(now, metadata)
         return if (fresh) result.copy(cookies = fetched.cookies) else metadata
     }
@@ -396,47 +399,22 @@ class AnimeSamaProvider : MainAPI() {
         // that internal query again in the search result or LoadResponse URL.
         val legacyKey = URI(url).rawQuery?.split('&')?.firstOrNull { it.startsWith("edition=") }
             ?.substringAfter('=')
-        val available = candidates(info)
+        val available = AnimeSamaCatalog.candidates(info.editions)
         val directEdition = directEditionPath?.let { route ->
-            available.firstOrNull { it.path == route }
-                ?: AnimeSamaParser.editionForPath(route)
+            available.firstOrNull { it.path == route } ?: AnimeSamaParser.editionForPath(route)
         }
         val selectedKey = directEdition?.key() ?: legacyKey
-        val editions = (available + listOfNotNull(directEdition))
-            .filter { selectedKey == null || it.key() == selectedKey }
-            .distinctBy { it.path }
+        val editions = AnimeSamaCatalog.select(available + listOfNotNull(directEdition), selectedKey)
         if (editions.isEmpty()) throw ErrorLoadingException("Édition Anime-Sama introuvable")
-        // Film metadata is already known from the catalogue edition. It is a
-        // single playable work and must not disappear merely because a player
-        // script was unavailable at fiche-loading time. Video links are still
-        // resolved lazily by loadLinks(), never invented here.
-        val onlyFilmEdition = editions.size == 1 && editions[0].isFilm()
-        // Use the requested real season/film URL whenever it was supplied,
-        // otherwise the first published, concrete edition URL.
-        val published = editions.filter { candidate ->
-            info.editions.any { it.path == candidate.path }
-        }
-        val responseUrl = "$origin$path/${directEditionPath ?: representative(published.ifEmpty { editions }).path}"
-        val responseTitle = if (selectedKey == null) info.title else editions.first().display(info.title)
-        if (onlyFilmEdition) {
-            val edition = editions.single()
-            Log.i(TAG, "Film reconnu depuis le catalogue : $path/${edition.path} (résolution des lecteurs différée)")
-            return newMovieLoadResponse(
-                responseTitle, responseUrl, TvType.AnimeMovie,
-                Playback("$path/${edition.path}", 0).encode(),
-            ) {
-                posterUrl = info.poster
-                plot = info.description
-                year = info.year
-            }
-        }
+
         // Avoid opening dozens of season requests at once for very long anime.
         val seasons = editions.chunked(6).flatMap { batch ->
             coroutineScope {
                 batch.map { edition -> async {
                     val pagePath = "$path/${edition.path}"
                     val seasonPage = withTimeoutOrNull(12_000L) { readSeason(origin, pagePath) }
-                    seasonPage?.let { edition to it }
+                    seasonPage?.takeIf { page -> page.players.indices.any(page::showEpisode) }
+                        ?.let { edition to it }
                 } }.awaitAll()
             }
         }.filterNotNull()
@@ -445,32 +423,47 @@ class AnimeSamaProvider : MainAPI() {
                 "domaine=${URI(origin).host}; aucune liste d'épisodes fiable disponible")
             throw ErrorLoadingException("Anime-Sama : manifestes d'épisodes introuvables dans les saisons")
         }
-        val onlyFilm = seasons.all { it.first.isFilm() }
-        if (onlyFilm && seasons.size == 1 && seasons.first().second.count == 1) {
-            val edition = seasons.first().first
+        val loaded = seasons.map { it.first }
+        val selected = directEdition ?: AnimeSamaCatalog.cards(loaded).first()
+        val responseUrl = if (selectedKey == null) origin + path else "$origin$path/${selected.path}"
+        val responseTitle = if (selectedKey == null) info.title else AnimeSamaCatalog.display(
+            info.title, selected, seasons.firstOrNull { it.first.path == selected.path }?.second?.count,
+        )
+        val confirmed = info.editions.map { it.path }.toMutableSet()
+        for (edition in available) {
+            val page = cachedSeason(origin, path, edition) ?: continue
+            if (page.valid) confirmed += edition.path
+            confirmed += page.linkedEditions
+        }
+        val related = cardsFor(origin, path, info.title, info.poster, available.filter {
+            it.path in confirmed && it.key() != selectedKey
+        })
+        // A single film *route* may actually contain many numbered films.
+        // Decide from the manifest before choosing CloudStream's response type.
+        val single = seasons.singleOrNull()
+        if (single != null && single.first.isMovie(single.second.count) && single.second.showEpisode(0)) {
             return newMovieLoadResponse(responseTitle, responseUrl, TvType.AnimeMovie,
-                Playback("$path/${edition.path}", 0).encode()) {
+                Playback("$path/${single.first.path}", 0).encode()) {
                 posterUrl = info.poster
                 plot = info.description
                 year = info.year
+                recommendations = related
             }
         }
-        val episodes = seasons.flatMap { (edition, seasonPage) ->
-            seasonPage.players.mapIndexedNotNull { episodeIndex, _ ->
-                // Show only episodes which have explicitly declared sources,
-                // or an episode tile published by the season page. Missing
-                // tokens must not make an otherwise valid episode disappear.
-                if (!seasonPage.showEpisode(episodeIndex)) return@mapIndexedNotNull null
-                val file = edition.isFilm()
-                val number = seasonPage.episodeNumber(episodeIndex)
-                val label = when {
-                    file -> "${edition.name} · ${edition.lang.uppercase()}"
-                    else -> "Épisode $number · ${edition.lang.uppercase()} · ${edition.name}"
-                }
-                newEpisode(Playback("$path/${edition.path}", episodeIndex).encode()) {
-                    name = label
-                    season = edition.season
-                    episode = number
+
+        val numbers = AnimeSamaCatalog.seasonNumbers(editions)
+        val labels = seasons.sortedBy { numbers.getValue(it.first.path) }.map { (edition, page) ->
+            val label = AnimeSamaCatalog.caption(edition, page.count)
+            SeasonData(numbers.getValue(edition.path), "$label · ${edition.lang.uppercase()}", null)
+        }
+        val episodes = seasons.flatMap { (edition, page) ->
+            page.players.indices.mapNotNull { index ->
+                if (!page.showEpisode(index)) return@mapNotNull null
+                // Keep the original index, even when some VF entries have no sources.
+                newEpisode(Playback("$path/${edition.path}", index).encode()) {
+                    name = AnimeSamaCatalog.itemLabel(edition, page, index)
+                    season = numbers.getValue(edition.path)
+                    episode = page.episodeNumber(index)
                 }
             }
         }.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }, { it.name ?: "" }))
@@ -480,6 +473,8 @@ class AnimeSamaProvider : MainAPI() {
             posterUrl = info.poster
             plot = info.description
             year = info.year
+            seasonNames = labels
+            recommendations = related
         }
     }
 
