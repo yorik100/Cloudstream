@@ -59,7 +59,7 @@ class AfterDarkDomainResolverTest {
             )
         assertTrue(permitted(true, 403, "challenge"))
         assertTrue(permitted(true, 503, "challenge"))
-        assertFalse(permitted(true, 403, server = true, ray = true))
+        assertTrue(permitted(true, 403, server = true, ray = true))
         assertFalse(permitted(false, 403, "challenge"))
         assertFalse(permitted(true, 404, "challenge"))
         assertFalse(permitted(true, 403))
@@ -68,8 +68,7 @@ class AfterDarkDomainResolverTest {
 
     @Test fun nativeNetworkFailureCanBeCheckedInPublishedBrowser() {
         assertTrue(AfterDarkDomainResolver.browserProbeUseful("GoStrm : connexion impossible (UnknownHostException)"))
-        assertFalse(AfterDarkDomainResolver.browserProbeUseful("GoStrm : HTTP 403"))
-        assertFalse(AfterDarkDomainResolver.browserProbeUseful("GoStrm : accès refusé par le serveur (HTTP 403)"))
+        assertTrue(AfterDarkDomainResolver.browserProbeUseful("GoStrm : HTTP 403"))
         assertFalse(AfterDarkDomainResolver.browserProbeUseful("GoStrm : HTTP 404"))
         assertFalse(AfterDarkDomainResolver.browserProbeUseful(null))
     }

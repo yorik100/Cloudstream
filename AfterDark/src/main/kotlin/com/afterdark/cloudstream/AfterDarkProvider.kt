@@ -57,7 +57,8 @@ class AfterDarkProvider : MainAPI() {
     private val tmdbApiKey = "f3d757824f08ea2cff45eb8f47ca3a1e"
     private val homeRequests = AfterDarkHomeRequests<String, JSONObject>()
 
-    private val apiHeaders = AfterDarkDomainResolver.SOURCE_HEADERS + mapOf(
+    private val domainResolver = AfterDarkDomainResolver()
+    private val apiHeaders = (AfterDarkDomainResolver.SOURCE_HEADERS - "User-Agent") + mapOf(
         "Accept" to "application/json,application/x-ndjson;q=0.9,*/*;q=0.8",
     )
 
@@ -82,27 +83,68 @@ class AfterDarkProvider : MainAPI() {
         "series" to "Séries populaires",
     )
 
-    /** Require positive browser-session evidence. Domain discovery never probes
-     * the GoStrm origin with the native HTTP client. */
+    private val homeRetryMutex = Mutex()
+    private var lastHomeFailureOrigin: String? = null
+    private var lastHomeFailureSeenAtMs = 0L
+
+    /** The published origin alone is NOT proof that the site accepts us.
+     * CloudStream's own ErrorLoadingException screen supplies a Retry action.
+     * After a failure has been visible for at least 2 seconds, a new first
+     * home-page request can restart discovery + WebView validation from zero.
+     * The mutex makes Film and Series requests share that one restart.
+     */
     private suspend fun catalogueOrigin(retryFromHome: Boolean = false): String {
-        @Suppress("UNUSED_VARIABLE") val retryRequested = retryFromHome
-        val origin = ensureAfterDarkDomain() ?: throw ErrorLoadingException(
+        var origin = ensureAfterDarkDomain() ?: throw ErrorLoadingException(
             domainResolver.lastFailureMessage ?: "GoStrm : domaine introuvable",
         )
-        val state = withTimeoutOrNull(240_000L) {
-            var current = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
-            while (current == AfterDarkBrowserCatalogue.CatalogueVerification.WAITING) {
-                delay(250L)
-                current = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
+        if (domainResolver.isNativeValidated(origin)) return origin
+
+        if (retryFromHome) {
+            homeRetryMutex.withLock {
+                val state = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
+                if (state == AfterDarkBrowserCatalogue.CatalogueVerification.FAILED) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (lastHomeFailureOrigin != origin) {
+                        lastHomeFailureOrigin = origin
+                        lastHomeFailureSeenAtMs = now
+                    } else if (now - lastHomeFailureSeenAtMs >= 2_000L) {
+                        lastHomeFailureSeenAtMs = now
+                        Log.i(PROVIDER_TAG, "Retry CloudStream : redécouverte et nouvelle vérification GoStrm")
+                        AfterDarkBrowserCatalogue.resetForRetry(origin)
+                        domainResolver.resetForRetry()
+                        origin = ensureAfterDarkDomain() ?: throw ErrorLoadingException(
+                            domainResolver.lastFailureMessage ?: "GoStrm : redécouverte impossible",
+                        )
+                    }
+                }
             }
-            current
         }
-        if (state == AfterDarkBrowserCatalogue.CatalogueVerification.VERIFIED) return origin
-        val reason = domainResolver.lastFailureMessage
-            ?: AfterDarkBrowserCatalogue.catalogueFailureMessage(origin)
-            ?: if (state == null) "GoStrm : délai de vérification dépassé"
-               else "GoStrm : accès non confirmé"
-        throw ErrorLoadingException(reason)
+
+        val result = withTimeoutOrNull(240_000L) {
+            var state = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
+            while (state == AfterDarkBrowserCatalogue.CatalogueVerification.WAITING) {
+                delay(250L)
+                state = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
+            }
+            state
+        }
+        if (result == AfterDarkBrowserCatalogue.CatalogueVerification.VERIFIED ||
+            domainResolver.isNativeValidated(origin)
+        ) {
+            return origin
+        }
+        if (retryFromHome) {
+            homeRetryMutex.withLock {
+                if (lastHomeFailureOrigin != origin) {
+                    lastHomeFailureOrigin = origin
+                    lastHomeFailureSeenAtMs = android.os.SystemClock.elapsedRealtime()
+                }
+            }
+        }
+        val reason = AfterDarkBrowserCatalogue.catalogueFailureMessage(origin)
+            ?: domainResolver.lastFailureMessage
+            ?: if (result == null) "GoStrm : vérification expirée" else "GoStrm : accès non confirmé"
+        throw ErrorLoadingException("$reason. Réessayer pour relancer la vérification.")
     }
 
     private fun JSONObject.stringOrNull(key: String): String? =
@@ -628,8 +670,6 @@ class AfterDarkProvider : MainAPI() {
     }
 
     private companion object {
-        // Share discovery state and its mutex across provider instances in this classloader.
-        val domainResolver = AfterDarkDomainResolver()
         const val PROVIDER_TAG = "AfterDarkProvider"
         const val LOAD_LINKS_HOST_MS = 210_000L
         const val LOAD_LINKS_WORK_MS = 200_000L
