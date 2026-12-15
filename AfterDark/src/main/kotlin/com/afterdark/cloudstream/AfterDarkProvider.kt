@@ -61,6 +61,10 @@ class AfterDarkProvider : MainAPI() {
     private val apiHeaders = (AfterDarkDomainResolver.SOURCE_HEADERS - "User-Agent") + mapOf(
         "Accept" to "application/json,application/x-ndjson;q=0.9,*/*;q=0.8",
     )
+    // Stream hosts are distinct from the first-party GoStrm API. Keep the
+    // existing media/extractor UA for those hosts, but NEVER fetch it from
+    // apiHeaders, which intentionally has no User-Agent since v133.
+    private val mediaUserAgent = AfterDarkDomainResolver.SOURCE_HEADERS.getValue("User-Agent")
 
     private suspend fun ensureAfterDarkDomain(): String? = domainResolver.resolve()?.also {
         mainUrl = it
@@ -224,25 +228,68 @@ class AfterDarkProvider : MainAPI() {
         nativeDecode: suspend (com.lagradost.nicehttp.NiceResponse) -> T,
         browserDecode: (String) -> T,
     ): T {
-        // Once the first-party WebView is verified, use that existing session
-        // for every API route. Do NOT repeat a native HTTP 403 and reopen the
-        // verification browser for each title or season.
-        // Preserve the native player's referer handling for stream/subtitle APIs.
-        // Their existing fallback still reuses the already verified WebView.
-        val catalogueOrMetadata = path.startsWith("/api/explore/") ||
-            path.startsWith("/api/search?") || path.startsWith("/api/titles/") ||
-            path.startsWith("/api/watch-title?")
-        if (catalogueOrMetadata && AfterDarkBrowserCatalogue.hasVerifiedSession(mainUrl)) {
-            return browserDecode(AfterDarkBrowserCatalogue.get(mainUrl, path)
-                ?: throw ErrorLoadingException("GoStrm : requête navigateur indisponible"))
+        // There are two independent ways to access GoStrm:
+        // 1. a verified first-party WebView session (if one exists),
+        // 2. native HTTPS, which was used to validate the site in v134.
+        //
+        // The v134 playback bug was falling back to CloudStream app.get()
+        // after successful native HTTPS validation. That reintroduced the
+        // different HTTP client/headers which had already returned HTTP 403.
+        // A successful domain probe is only useful for playback if the same
+        // transport is also used for /api/watch-title and /api/streams.
+        val endpoint = path.substringBefore('?')
+        val origin = mainUrl
+        if (AfterDarkBrowserCatalogue.hasVerifiedSession(origin)) {
+            val content = AfterDarkBrowserCatalogue.get(origin, path)
+            if (content != null) {
+                Log.i(PROVIDER_TAG, "GoStrm $endpoint via WebView vérifiée, chars=${content.length}")
+                return browserDecode(content)
+            }
+            Log.w(PROVIDER_TAG, "GoStrm $endpoint : session WebView sans réponse, transport natif suivant")
         }
+
+        if (domainResolver.isNativeValidated(origin)) {
+            // Exactly the first-party HTTPS transport that succeeded during
+            // domain validation. No CloudStream-wide User-Agent override.
+            // Cache stays disabled for signed playback data.
+            val response = try {
+                AfterDarkNativeHttps.get(
+                    url = "$origin$path",
+                    timeoutSeconds = timeout,
+                    maxBodyBytes = 4 * 1024 * 1024,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(PROVIDER_TAG, "GoStrm $endpoint : HTTPS natif impossible", error)
+                throw ErrorLoadingException("GoStrm $endpoint : connexion HTTPS impossible")
+            }
+            Log.i(PROVIDER_TAG, "GoStrm $endpoint via HTTPS natif HTTP ${response.statusCode} " +
+                "type=${response.contentType.orEmpty().substringBefore(';')} chars=${response.body.length} " +
+                "cfMitigated=${response.mitigation.orEmpty()} cfRayPresent=${response.rayId != null}")
+            if (response.statusCode !in 200..299) {
+                // A 200 on / does not prove that the /api/* endpoints work.
+                // Report the *actual* failing endpoint, without an extra
+                // blind retry or a silent 'no links'.
+                throw ErrorLoadingException("GoStrm $endpoint : HTTP ${response.statusCode}")
+            }
+            if (response.body.isBlank()) {
+                throw ErrorLoadingException("GoStrm $endpoint : réponse vide")
+            }
+            return browserDecode(response.body)
+        }
+
+        // For origins verified only through the browser, retain the original
+        // fallback behavior, including the challenge-detection diagnostics.
+        // This path is not used for a native-validated origin.
         val response = app.get(
-            url = "$mainUrl$path",
-            headers = requestHeaders(mainUrl),
+            url = "$origin$path",
+            headers = requestHeaders(origin),
             referer = referer,
             cacheTime = 0,
             timeout = timeout,
         )
+        Log.i(PROVIDER_TAG, "GoStrm $endpoint via app.get HTTP ${response.code}")
         if (response.code in 200..299) return nativeDecode(response)
 
         val isChallenge = isChallengeResponse(
@@ -251,12 +298,12 @@ class AfterDarkProvider : MainAPI() {
             if (response.code == 403 || response.code == 503) response.text.take(12_000) else "",
         )
         if (isChallenge && path.startsWith("/api/")) {
-            Log.w(PROVIDER_TAG, "GoStrm ${response.code} challenge: navigateur pour ${path.substringBefore('?')}")
-            val content = AfterDarkBrowserCatalogue.get(mainUrl, path)
+            Log.w(PROVIDER_TAG, "GoStrm ${response.code} challenge: navigateur pour $endpoint")
+            val content = AfterDarkBrowserCatalogue.get(origin, path)
             if (content != null) return browserDecode(content)
-            throw ErrorLoadingException("GoStrm : vérification Cloudflare non terminée")
+            throw ErrorLoadingException("GoStrm $endpoint : vérification Cloudflare non terminée")
         }
-        throw ErrorLoadingException("GoStrm : HTTP ${response.code}")
+        throw ErrorLoadingException("GoStrm $endpoint : HTTP ${response.code}")
     }
 
     private suspend fun apiObject(path: String, timeout: Long = 20L): JSONObject =
@@ -428,7 +475,11 @@ class AfterDarkProvider : MainAPI() {
                 },
                 browserDecode = { GostrmProtocol.parseStreams(it, origin) },
             ).sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
-            if (sources.isEmpty()) return@withTimeoutOrNull
+            if (sources.isEmpty()) {
+                Log.w(PROVIDER_TAG, "GoStrm /api/streams : aucune source exploitable " +
+                    "pour ${request.type}-${request.tmdbId}, vérifier JSON/NDJSON et disponibilité")
+                return@withTimeoutOrNull
+            }
 
             Log.i(PROVIDER_TAG, "GoStrm ${request.sessionKey}: ${sources.size} sources")
             val seenSubtitles = HashSet<ParsedSubtitle>()
@@ -488,7 +539,7 @@ class AfterDarkProvider : MainAPI() {
                 !AfterDarkSourcePolicy.isEmbed(source) && (directType(source) != null || source.proxied)
             fun sourceHeaders(source: ParsedSource): Map<String, String> = LinkedHashMap(source.headers).apply {
                 if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
-                    put("User-Agent", apiHeaders.getValue("User-Agent"))
+                    put("User-Agent", mediaUserAgent)
                 }
             }
             val emissionLock = Mutex()
@@ -528,7 +579,7 @@ class AfterDarkProvider : MainAPI() {
                 val sourceReferer = source.referer ?: "$mainUrl/"
                 val sourceHeaders = LinkedHashMap<String, String>(source.headers)
                 if (sourceHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
-                    sourceHeaders["User-Agent"] = apiHeaders.getValue("User-Agent")
+                    sourceHeaders["User-Agent"] = mediaUserAgent
                 }
 
                 val nativePriorityEmbed = isKnownNativeEmbed
@@ -538,7 +589,7 @@ class AfterDarkProvider : MainAPI() {
                         AfterDarkNativeEmbedResolver.resolve(
                             source = source,
                             referer = sourceReferer,
-                            userAgent = apiHeaders.getValue("User-Agent"),
+                            userAgent = mediaUserAgent,
                         )
                     }.onFailure {
                         if (it is CancellationException) throw it
@@ -665,6 +716,9 @@ class AfterDarkProvider : MainAPI() {
                 }
             }
 
+        }
+        if (!emitted) {
+            Log.w(PROVIDER_TAG, "loadLinks : aucune URL vidéo émise après récupération et validation des sources")
         }
         return emitted
     }
