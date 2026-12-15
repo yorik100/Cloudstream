@@ -78,7 +78,7 @@ internal class AfterDarkDomainResolver {
             // true: the same trusted domain was denied by Cloudflare already.
             // Avoid sending another identical request via KeepLink/default.
             val attempted = mutableMapOf<String, Boolean>()
-            Log.i(TAG, "Diagnostic v134 : début résolution du domaine")
+            Log.i(TAG, "Diagnostic v135 : début résolution du domaine")
             resolveWithClassicHttp(attempted)?.let { origin ->
                 cachedOrigin = origin
                 lastFailureMessage = null
@@ -171,7 +171,7 @@ internal class AfterDarkDomainResolver {
         val response = try {
             app.get(
                 url = "$origin/api/explore/films",
-                headers = mapOf("Accept" to "application/json"),
+                headers = NATIVE_VALIDATION_HEADERS + ("Accept" to "application/json"),
                 cacheTime = 0,
                 timeout = CLASSIC_TIMEOUT_SECONDS,
             )
@@ -322,7 +322,7 @@ internal class AfterDarkDomainResolver {
         val response = runCatching {
             app.get(
                 url = "$normalizedCandidate/",
-                headers = SOURCE_HEADERS + AfterDarkBrowserCatalogue.clearanceHeaders(normalizedCandidate),
+                headers = NATIVE_VALIDATION_HEADERS,
                 cacheTime = 0,
                 timeout = CLASSIC_TIMEOUT_SECONDS,
             )
@@ -349,10 +349,12 @@ internal class AfterDarkDomainResolver {
                 Log.w(TAG, "Réponse HTTP $code : challengeCloudflare=$challenge " +
                     "serveurCloudflare=$cloudflareServer cfRayPrésent=$cloudflareRay " +
                     "cf-mitigated=${mitigation.orEmpty()} cf-ray=${response.okhttpResponse.header("cf-ray").orEmpty()} " +
-                    "titreErreur=$title")
+                    "titreErreur=$title codeCloudflare=${AfterDarkHttpErrorDiagnostic.cloudflareCode(errorHtml) ?: "non indiqué"}")
                 if (code == 403 && !challenge) {
                     lastFailureMessage = ACCESS_DENIED_403
-                    Log.w(TAG, "HTTP 403 sans challenge identifié : accès refusé, pas de vérification automatique")
+                    val errorCode = AfterDarkHttpErrorDiagnostic.cloudflareCode(errorHtml)
+                    Log.w(TAG, "HTTP 403 sans challenge identifié : accès refusé, pas de vérification automatique ; " +
+                        "codeCloudflare=${errorCode ?: "non indiqué"}")
                     return null
                 }
                 if (challenge) cloudflareVerificationRequired = true
@@ -414,7 +416,7 @@ internal class AfterDarkDomainResolver {
             val catalogue = try {
                 app.get(
                     url = "$finalOrigin/api/explore/films",
-                    headers = SOURCE_HEADERS + ("Accept" to "application/json"),
+                    headers = NATIVE_VALIDATION_HEADERS + ("Accept" to "application/json"),
                     referer = "$finalOrigin/",
                     cacheTime = 0,
                     timeout = 5L,
@@ -493,6 +495,14 @@ internal class AfterDarkDomainResolver {
                 (html.contains("/cdn-cgi/challenge-platform/", ignoreCase = true) &&
                     (html.contains("cf_chl_opt", ignoreCase = true) ||
                         html.contains("Just a moment", ignoreCase = true)))
+
+        // A native HTTP request must identify the native client, not claim
+        // to be Chrome or borrow a browser's security clearance cookies.
+        internal val NATIVE_VALIDATION_HEADERS = mapOf(
+            "User-Agent" to "AfterDark/135 (CloudStream plugin)",
+            "Accept" to "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+            "Accept-Language" to "fr-FR,fr;q=0.9,en;q=0.7",
+        )
 
         val SOURCE_HEADERS = mapOf(
             "User-Agent" to (
