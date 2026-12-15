@@ -182,7 +182,7 @@ internal class AnimeSamaPlayer(
         return playerUrl(response.optString("url"))
     }
 
-    private suspend fun reader(frame: String, emit: suspend (Source) -> Boolean) {
+    private suspend fun reader(frame: String, onePerReader: Boolean, emit: suspend (Source) -> Boolean) {
         val player = request(frame, origin + path) ?: return
         val body = Jsoup.parse(player.text).body()
 
@@ -190,6 +190,7 @@ internal class AnimeSamaPlayer(
         // playlist immediately, even when the native resolver is slow or down.
         val backup = attempt { fallback(player.location ?: body.attr("data-fallback-url"), frame) }
         val backupAccepted = backup != null && backup.type != Type.EMBED && playable(backup) && emit(backup)
+        if (onePerReader && backupAccepted) return
         val endpoint = absolute(body.attr("data-resolve-url"))
         val token = body.attr("data-resolve-token")
         if (endpoint != null && local(endpoint) && endpoint.rawPath == "/api/player/resolve" && token.isNotBlank()) {
@@ -200,6 +201,7 @@ internal class AnimeSamaPlayer(
                 for (source in candidates(data, frame)) {
                     if (backupAccepted && source.url == backup?.url) continue
                     if (playable(source) && emit(source.copy(variant = variant))) {
+                        if (onePerReader) return
                         variant++
                     }
                 }
@@ -211,11 +213,13 @@ internal class AnimeSamaPlayer(
     }
 
     suspend fun play(
-        index: Int, skip: Set<Int> = emptySet(), emit: suspend (Int, Source) -> Boolean,
+        index: Int, skip: Set<Int> = emptySet(), onePerReader: Boolean = false,
+        emit: suspend (Int, Source) -> Boolean,
     ): Result {
         val csrf = page.csrf ?: return Result.UNAVAILABLE
         val row = page.players.getOrNull(index) ?: return Result.UNAVAILABLE
         val found = AtomicBoolean(false)
+        var expired = false
         // Sign serially so that a quota or expired session stops further requests.
         // Each frame has its own cookie snapshot. Slow hosts can finish independently.
         try {
@@ -223,7 +227,16 @@ internal class AnimeSamaPlayer(
                 val slots = Semaphore(3)
                 for (player in row.filter { it.signed && !it.removed && it.rank !in skip }.distinctBy { it.rank }) {
                     slots.acquire()
-                    val frame = sign(page.episodeNumber(index), player.rank, csrf)
+                    val frame = try {
+                        sign(page.episodeNumber(index), player.rank, csrf)
+                    } catch (stop: Stop) {
+                        slots.release()
+                        // A stale signing session must not cancel readers that
+                        // already obtained their frame. Respect rate limits.
+                        if (stop.reason != Result.EXPIRED) throw stop
+                        expired = true
+                        break
+                    }
                     if (frame == null) {
                         slots.release()
                         continue
@@ -232,7 +245,7 @@ internal class AnimeSamaPlayer(
                     launch {
                         try {
                             attempt {
-                                session.reader(frame) { source ->
+                                session.reader(frame, onePerReader) { source ->
                                     emit(player.rank, source).also { if (it) found.set(true) }
                                 }
                             }
@@ -245,6 +258,7 @@ internal class AnimeSamaPlayer(
         } catch (stop: Stop) {
             return stop.reason
         }
+        if (expired) return Result.EXPIRED
         return if (found.get()) Result.PLAYED else Result.UNAVAILABLE
     }
 

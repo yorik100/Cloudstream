@@ -27,6 +27,9 @@ import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.async
@@ -56,6 +59,7 @@ class AnimeSamaProvider : MainAPI() {
     )
 
     private val domain = AnimeSamaDomainResolver()
+    private val sourceSessions = AnimeSamaSourceSessions<Playback>()
     private data class CachedSeason(val at: Long, val value: AnimeSamaParser.SeasonPage)
     private val seasonCache = ConcurrentHashMap<String, CachedSeason>()
     private var sitemapCache: Pair<Long, List<String>>? = null
@@ -525,7 +529,7 @@ class AnimeSamaProvider : MainAPI() {
 
     private suspend fun emitSource(
         source: String, label: String, referer: String,
-        subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit,
+        subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Boolean,
     ): Boolean {
         val uri = runCatching { URI(source) }.getOrNull() ?: return false
         if (uri.scheme !in setOf("https", "http") || uri.host.isNullOrBlank() || uri.userInfo != null) return false
@@ -563,7 +567,7 @@ class AnimeSamaProvider : MainAPI() {
                 AnimeSamaMedia.Status.VALID) continue
             // Preserve specialized link classes. Standard extractor links can
             // also show the reader number and whether this is the backup.
-            if (directType != null || link.javaClass != ExtractorLink::class.java) {
+            val accepted = if (directType != null || link.javaClass != ExtractorLink::class.java) {
                 callback(link)
             } else {
                 callback(newExtractorLink(link.source, "Anime-Sama · $label · ${link.name}", link.url, link.type) {
@@ -574,7 +578,10 @@ class AnimeSamaProvider : MainAPI() {
                     audioTracks = link.audioTracks
                 })
             }
-            emitted = true
+            if (accepted) {
+                emitted = true
+                break // One working source per published reader.
+            }
         }
         if (emitted) tracks.forEach(subtitleCallback)
         return emitted
@@ -582,13 +589,10 @@ class AnimeSamaProvider : MainAPI() {
 
     private suspend fun emitSigned(
         rank: Int, source: AnimeSamaPlayer.Source,
-        subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit,
+        subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Boolean,
     ): Boolean {
-        val label = when {
-            source.backup -> "Lecteur $rank · Secours"
-            source.variant > 1 -> "Lecteur $rank · Variante ${source.variant}"
-            else -> "Lecteur $rank"
-        }
+        // Stable logical name: backup and native candidates belong to the same reader.
+        val label = "Lecteur $rank"
         val type = when (source.type) {
             AnimeSamaPlayer.Type.EMBED ->
                 return emitSource(source.url, label, source.referer, subtitleCallback, callback)
@@ -597,10 +601,11 @@ class AnimeSamaProvider : MainAPI() {
         }
         // The site's /player/media URLs have no extension. Use the format
         // returned by the player and keep its HTTP context for the stream.
-        callback(newExtractorLink(this.name, "Anime-Sama · $label · ${source.type}", source.url, type) {
+        val accepted = callback(newExtractorLink(this.name, "Anime-Sama · $label", source.url, type) {
             referer = source.referer
             headers = source.headers
         })
+        if (!accepted) return false
         for (track in source.subtitles) {
             subtitleCallback(newSubtitleFile(track.language, track.url) {
                 if (URI(track.url).rawAuthority == URI(source.url).rawAuthority) {
@@ -615,8 +620,20 @@ class AnimeSamaProvider : MainAPI() {
         data: String, isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
-    ): Boolean {
-        val playback = Playback.decode(data) ?: return false
+    ): Boolean = coroutineScope {
+        val playback = Playback.decode(data) ?: return@coroutineScope false
+        val session = sourceSessions.begin(playback, currentCoroutineContext()[Job]!!)
+        try {
+            loadEpisodeLinks(playback, session, subtitleCallback, callback)
+        } finally {
+            session.close()
+        }
+    }
+
+    private suspend fun loadEpisodeLinks(
+        playback: Playback, session: AnimeSamaSourceSessions<Playback>.Session,
+        subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit,
+    ): Boolean = coroutineScope {
         var origin = resolve()
         var initial = readSeason(origin, playback.page, fresh = true)
         if (initial == null && getHtml("$origin/")?.contains("catalogue", true) != true) {
@@ -625,27 +642,51 @@ class AnimeSamaProvider : MainAPI() {
         }
         var page = initial ?: run {
             Log.w(TAG, "Lecture : page de saison introuvable ${playback.page}")
-            return false
-        }
-        // A single episode can mix signed readers, old IDs and direct URLs.
-        // Never deduplicate by host: two readers may share the same CDN.
-        val seen = mutableSetOf<String>()
-        val subtitles = mutableSetOf<Pair<String, String>>()
-        val safeCallback: (ExtractorLink) -> Unit = { link ->
-            synchronized(seen) { if (seen.add(link.url)) callback(link) }
+            return@coroutineScope false
         }
         val safeSubtitle: (SubtitleFile) -> Unit = { track ->
-            synchronized(seen) { if (subtitles.add(track.lang to track.url)) subtitleCallback(track) }
+            session.subtitle(track.lang, track.url) { subtitleCallback(track) }
         }
+        fun forReader(rank: Int): (ExtractorLink) -> Boolean = { link ->
+            session.publish(rank, link.url) {
+                callback(link)
+                Log.i(TAG, "Source ajoutée : lecteur $rank")
+            }
+        }
+        val directSlots = Semaphore(3)
+        val scheduled = mutableSetOf<Pair<Int, String>>()
+        val directJobs = mutableListOf<Job>()
+        val referer = origin + playback.page + "/"
+        fun schedule(rank: Int, url: String) {
+            if (session.hasRank(rank) || !scheduled.add(rank to url)) return
+            directJobs += launch {
+                directSlots.withPermit {
+                    if (!session.hasRank(rank)) {
+                        try {
+                            emitSource(url, "Lecteur $rank", referer, safeSubtitle, forReader(rank))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Log.w(TAG, "Lecteur $rank indisponible (${error.javaClass.simpleName})")
+                        }
+                    }
+                }
+            }
+        }
+        fun schedulePublishedDirect() {
+            // Direct readers are independent of signed reader resolution.
+            for (reader in page.players.getOrNull(playback.episodeIndex).orEmpty()) {
+                if (!reader.removed) reader.url?.let { schedule(reader.rank, it) }
+            }
+        }
+        schedulePublishedDirect()
         var limited = false
         if (page.players.getOrNull(playback.episodeIndex)?.any { it.signed } == true) {
-            val completed = mutableSetOf<Int>()
             for (attempt in 0..1) {
                 val player = AnimeSamaPlayer(app, origin, playback.page, page)
-                when (player.play(playback.episodeIndex, completed.toSet()) { rank, source ->
-                    val ok = emitSigned(rank, source, safeSubtitle, safeCallback)
-                    if (ok) synchronized(completed) { completed.add(rank) }
-                    ok
+                when (player.play(playback.episodeIndex, session.acceptedRanks(), onePerReader = true) { rank, source ->
+                    if (session.hasRank(rank)) true
+                    else emitSigned(rank, source, safeSubtitle, forReader(rank))
                 }) {
                     AnimeSamaPlayer.Result.PLAYED, AnimeSamaPlayer.Result.UNAVAILABLE -> break
                     AnimeSamaPlayer.Result.LIMITED -> {
@@ -656,51 +697,49 @@ class AnimeSamaProvider : MainAPI() {
                     AnimeSamaPlayer.Result.EXPIRED -> {
                         if (attempt != 0) break
                         page = readSeason(origin, playback.page, fresh = true) ?: break
+                        schedulePublishedDirect()
                     }
                 }
             }
         }
-        if (page.players.getOrNull(playback.episodeIndex).orEmpty().none { it.usable(page.token) })
-            return seen.isNotEmpty()
-        val referer = origin + playback.page + "/"
-        Log.i(TAG, "Lecture ${playback.page} épisode=${playback.episodeIndex + 1}: " +
-            "total=${page.count} lecteurs=${page.players.getOrNull(playback.episodeIndex)?.size ?: 0} " +
-            "jetonPrésent=${!page.token.isNullOrBlank()}")
-        val links = linkedMapOf<String, Int>()
         var refreshed = false
-        // Resolve IDs in order, respecting quotas. Restart from the new manifest once.
-        restart@ while (true) {
+        val resolvedIds = mutableSetOf<Pair<Int, String>>()
+        // Resolve legacy IDs without waiting for already scheduled extractors.
+        // Stop issuing new ID requests on a server quota response.
+        restart@ while (!limited) {
             val row = page.players.getOrNull(playback.episodeIndex).orEmpty()
-            for (player in row) {
-                if (!player.usable(page.token) || player.rank in links.values) continue
-                val url = player.url ?: run {
-                    if (limited) null else player.id?.let { id ->
-                        page.token?.let { token -> linkFromPage(origin, playback.page + "/", token, id) }
-                    }
-                } ?: continue
-                when (url) {
-                    RATE_LIMIT -> limited = true
+            for (reader in row) {
+                if (reader.removed || session.hasRank(reader.rank)) continue
+                if (reader.url != null) {
+                    schedule(reader.rank, reader.url)
+                    continue
+                }
+                val id = reader.id ?: continue
+                val token = page.token ?: continue
+                if (reader.rank to id in resolvedIds) continue
+                when (val url = linkFromPage(origin, playback.page + "/", token, id)) {
+                    RATE_LIMIT -> { limited = true; break@restart }
                     TOKEN_EXPIRED -> if (!refreshed) {
                         refreshed = true
                         page = readSeason(origin, playback.page, fresh = true) ?: break@restart
+                        schedulePublishedDirect()
                         continue@restart
-                    } else limited = true
-                    else -> links.putIfAbsent(url, player.rank)
+                    } else break@restart
+                    null -> resolvedIds.add(reader.rank to id)
+                    else -> {
+                        resolvedIds.add(reader.rank to id)
+                        schedule(reader.rank, url)
+                    }
                 }
             }
             break
         }
-        for (batch in links.entries.filterNot { it.key in seen }.chunked(3)) {
-            coroutineScope {
-                batch.map { (url, rank) -> async {
-                    emitSource(url, "Lecteur $rank", referer, safeSubtitle, safeCallback)
-                } }.awaitAll()
-            }
-        }
-        if (seen.isEmpty()) {
-            Log.w(TAG, "Aucun flux valide pour ${playback.page} épisode=${page.episodeNumber(playback.episodeIndex)}")
-        }
-        return seen.isNotEmpty()
+        // No detached jobs: continue sending additional readers while playback
+        // starts, as long as the application keeps this loadLinks request alive.
+        directJobs.forEach { it.join() }
+        val count = session.acceptedRanks().size
+        Log.i(TAG, "Résolution terminée : $count lecteur(s) distinct(s) pour ${playback.page} épisode=${playback.episodeIndex + 1}")
+        count > 0
     }
 
     private companion object {
