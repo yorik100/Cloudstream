@@ -323,26 +323,31 @@ class AnimeSamaProvider : MainAPI() {
             Log.w(TAG, "Saison inaccessible ou redirigée : $pagePath (aucun HTML exploitable)")
             return null
         }
-        var result = AnimeSamaParser.season(html)
-        if (!result.valid || result.count == 0) {
-            // Older pages keep season arrays in a same-origin script instead
-            // of inline HTML. Inspect only scripts identified as episode
-            // manifests; never fetch every per-episode player link here.
+        val filmPage = pagePath.split('/').drop(3).firstOrNull()
+            ?.startsWith("film", ignoreCase = true) == true
+        var result = AnimeSamaParser.season(html, singleFilm = filmPage)
+        if (!result.valid || result.count == 0 || result.token.isNullOrBlank()) {
+            // Some deployments split the published token and eps arrays across
+            // the inline season page and one or more related same-origin scripts.
+            // Parse the combined declarations, otherwise a source ID from one
+            // script cannot be resolved using the token on the original page.
             val scriptUrls = Jsoup.parse(html, "$url/").select("script[src]")
                 .mapNotNull { element -> element.absUrl("src").takeIf(String::isNotBlank) }
                 .filter { candidate ->
                     val uri = runCatching { URI(candidate) }.getOrNull()
                     uri?.host == URI(origin).host && uri.scheme == "https" &&
-                        Regex("""(?:episodes?|lecteurs?|players?)(?:[-._][^/]*)?\.js$""", RegexOption.IGNORE_CASE)
+                        Regex("""(?:episodes?|lecteurs?|players?|videos?|saisons?)(?:[-._][^/]*)?\.js$""", RegexOption.IGNORE_CASE)
                             .containsMatchIn(uri.path.orEmpty())
-                }.take(3)
-            val scripts = (listOf("$url/episodes.js") + scriptUrls).distinct()
-            for (scriptUrl in scripts) {
-                val js = getHtml(scriptUrl, "$url/") ?: continue
-                val parsed = AnimeSamaParser.season(js, result.token)
-                if (parsed.valid) {
+                }.distinct().take(5)
+            if (scriptUrls.isNotEmpty()) {
+                val combined = StringBuilder(html)
+                for (scriptUrl in scriptUrls) {
+                    val js = getHtml(scriptUrl, "$url/") ?: continue
+                    if (js.length > 500_000) continue
+                    combined.append("\n<script>").append(js).append("</script>")
+                    val parsed = AnimeSamaParser.season(combined.toString(), singleFilm = filmPage)
                     result = parsed
-                    break
+                    if (parsed.valid && !parsed.token.isNullOrBlank()) break
                 }
             }
         }
@@ -350,11 +355,15 @@ class AnimeSamaProvider : MainAPI() {
             Log.w(TAG, "Page de saison sans épisodes reconnus : $pagePath " +
                 "tailleHTML=${html.length} epsVars=${Regex("""\beps[0-9]+\s*=""").findAll(html).count()} " +
                 "scripts=${Jsoup.parse(html).select("script[src]").size} " +
-                "lecteursDéclarés=${result.valid} jetonPrésent=${!result.token.isNullOrBlank()}")
+                "lecteursDéclarés=${result.valid} jetonPrésent=${!result.token.isNullOrBlank()} " +
+                "creerListe=${Regex("""\bcreerListe\s*\(""").containsMatchIn(html)} " +
+                "languesDispo=${html.contains("languesDispo")}")
             return null
         }
         if (!result.valid) {
-            Log.i(TAG, "Saison avec ${result.count} épisodes affichés, mais lecteurs absents du HTML : $pagePath")
+            Log.i(TAG, "Saison avec ${result.count} épisodes déclarés, " +
+                "mais aucun lecteur disponible dans la réponse HTML : $pagePath; " +
+                "jetonPrésent=${!result.token.isNullOrBlank()}")
         }
         seasonCache.entries.filter { now - it.value.at >= 120_000L }.forEach { seasonCache.remove(it.key, it.value) }
         seasonCache[url] = CachedSeason(now, result)
@@ -438,14 +447,15 @@ class AnimeSamaProvider : MainAPI() {
                 // tokens must not make an otherwise valid episode disappear.
                 if (row.isNotEmpty() && row.none { it.declared() }) return@mapIndexedNotNull null
                 val file = edition.isFilm()
+                val number = seasonPage.episodeNumbers.getOrNull(episodeIndex) ?: episodeIndex + 1
                 val label = when {
                     file -> "${edition.name} · ${edition.lang.uppercase()}"
-                    else -> "Épisode ${episodeIndex + 1} · ${edition.lang.uppercase()} · ${edition.name}"
+                    else -> "Épisode $number · ${edition.lang.uppercase()} · ${edition.name}"
                 }
                 newEpisode(Playback("$path/${edition.path}", episodeIndex).encode()) {
                     name = label
                     season = edition.season
-                    episode = episodeIndex + 1
+                    episode = seasonPage.episodeNumbers.getOrNull(episodeIndex) ?: episodeIndex + 1
                 }
             }
         }.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }, { it.name ?: "" }))
@@ -480,7 +490,11 @@ class AnimeSamaProvider : MainAPI() {
         return try {
             val result = app.get(url, referer = origin + pagePath, headers = headers, timeout = 10L, cacheTime = 0)
             if (result.code == 429) return RATE_LIMIT
-            val obj = runCatching { JSONObject(result.text) }.getOrNull() ?: return null
+            val obj = runCatching { JSONObject(result.text) }.getOrNull()
+            if (obj == null) {
+                Log.w(TAG, "Réponse de /api/lien.php non JSON : HTTP ${result.code}")
+                return null
+            }
             when (obj.optString("erreur")) {
                 "absent" -> return null
                 "trop" -> { Log.w(TAG, "Quota du site atteint : aucun nouvel essai automatique"); return RATE_LIMIT }
@@ -544,12 +558,18 @@ class AnimeSamaProvider : MainAPI() {
             origin = resolve(origin)
             initial = readSeason(origin, playback.page)
         }
-        var page = initial ?: return false
+        var page = initial ?: run {
+            Log.w(TAG, "Lecture : page de saison introuvable ${playback.page}")
+            return false
+        }
         if (page.players.getOrNull(playback.episodeIndex).isNullOrEmpty() ||
             (page.token.isNullOrBlank() && page.players.getOrNull(playback.episodeIndex)?.any { it.id != null } == true)) {
             page = readSeason(origin, playback.page, fresh = true) ?: return false
         }
         val referer = origin + playback.page + "/"
+        Log.i(TAG, "Lecture ${playback.page} épisode=${playback.episodeIndex + 1}: " +
+            "total=${page.count} lecteurs=${page.players.getOrNull(playback.episodeIndex)?.size ?: 0} " +
+            "jetonPrésent=${!page.token.isNullOrBlank()}")
         val links = linkedMapOf<String, Int>()
         var refreshed = false
         var limited = false
@@ -575,6 +595,10 @@ class AnimeSamaProvider : MainAPI() {
             }
             break
         }
+        if (links.isEmpty()) {
+            Log.w(TAG, "Aucun lien joueur résolu pour ${playback.page} " +
+                "épisode=${playback.episodeIndex + 1} (ne pas confondre avec une fiche vide)")
+        }
         val safeCallback: (ExtractorLink) -> Unit = { synchronized(callback) { callback(it) } }
         val safeSubtitle: (SubtitleFile) -> Unit = { synchronized(subtitleCallback) { subtitleCallback(it) } }
         var found = false
@@ -586,6 +610,9 @@ class AnimeSamaProvider : MainAPI() {
                 } }.awaitAll()
             }
             if (results.any { it }) found = true
+        }
+        if (!found && links.isNotEmpty()) {
+            Log.w(TAG, "${links.size} adresses reçues mais aucun extracteur CloudStream compatible")
         }
         return found
     }

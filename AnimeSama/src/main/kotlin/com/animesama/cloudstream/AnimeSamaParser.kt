@@ -16,12 +16,22 @@ internal object AnimeSamaParser {
         // current session has already obtained a fresh URL-resolving token.
         fun declared() = !removed && (url != null || id != null)
     }
-    data class SeasonPage(val valid: Boolean, val token: String?, val count: Int, val players: List<List<Player>>)
+    data class SeasonPage(
+        val valid: Boolean,
+        val token: String?,
+        val count: Int,
+        val players: List<List<Player>>,
+        val episodeNumbers: List<Int> = emptyList(),
+    )
     data class Card(val slug: String, val title: String, val poster: String?)
 
     private val slug = Regex("[a-z0-9][a-z0-9._-]{0,130}")
     private val panel = Regex("""panneauAnime\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)""")
     private val epsArray = Regex("""\b(?:(?:var|const|let)\s+|(?:window|globalThis)\s*\.\s*)?eps(\d+)\s*=\s*\[([^]]*)]""", RegexOption.DOT_MATCHES_ALL)
+    // Anime-Sama's newer season pages publish the *episode list* separately
+    // from eps1/eps2 (the player declarations). These calls are static page
+    // data, not JS we execute. See creerListe(1, 24), newSPF("Film"), etc.
+    private val episodeCall = Regex("""\b(resetListe|creerListe|newSPF|newSP|finirListe)\s*\(([^)]*)\)""")
     // Keep nulls and sparse slots so indices always refer to the original episode.
     private val slot = Regex(""",\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|[^,]*)""")
     private val langs = setOf("vostfr", "vf", "vf1", "vf2", "vo", "vosteng", "va")
@@ -137,7 +147,53 @@ internal object AnimeSamaParser {
         return Work(title, description, poster, year, entries)
     }
 
-    fun season(html: String, fallbackToken: String? = null): SeasonPage {
+    /** Parse episode numbers actually published by the season listing.
+     * Never assume that episode 62 in an arc is episode 1.
+     * `finirListe(n)` needs a known player count to determine its endpoint.
+     */
+    internal fun publishedEpisodeNumbers(html: String, knownCount: Int): List<Int> {
+        val code = html.replace(Regex("""<!--[\s\S]*?-->"""), "")
+            .replace(Regex("""/\*[\s\S]*?\*/"""), "")
+            .replace(Regex("""(?m)^\s*//.*$"""), "")
+        val list = mutableListOf<Int>()
+        var specials = 0
+        val callMatches = episodeCall.findAll(code).take(10000)
+        for (match in callMatches) {
+            // Ignore helper function declarations; only top-level invocations
+            // on the published season page describe actual episode tiles.
+            if (code.substring(0, match.range.first).takeLast(24).trimEnd().endsWith("function")) continue
+            val fn = match.groupValues[1]
+            val args = match.groupValues[2].split(',').map(String::trim)
+            fun number(i: Int) = args.getOrNull(i)?.toIntOrNull()?.takeIf { it in 1..5000 }
+            when (fn) {
+                "resetListe" -> { list.clear(); specials = 0 }
+                "creerListe" -> {
+                    val from = number(0) ?: continue
+                    val to = number(1) ?: continue
+                    if (to < from || to - from > 5000) continue
+                    for (n in from..to) if (list.size < 5000) list += n
+                }
+                "finirListe" -> {
+                    val from = number(0) ?: continue
+                    if (knownCount <= 0) continue
+                    val end = from + (knownCount - list.size - specials) - 1
+                    if (end < from || end - from > 5000) continue
+                    for (n in from..end) if (list.size < 5000) list += n
+                }
+                "newSP", "newSPF" -> {
+                    // A named special or movie adds a single *published* tile.
+                    // Its displayed label may not be a numeric episode.
+                    if (list.size < 5000) {
+                        list += (number(0) ?: ((list.lastOrNull() ?: 0) + 1))
+                        specials++
+                    }
+                }
+            }
+        }
+        return list.take(5000)
+    }
+
+    fun season(html: String, fallbackToken: String? = null, singleFilm: Boolean = false): SeasonPage {
         val token = Regex("""\b(?:(?:var|const|let)\s+|(?:window|globalThis)\s*\.\s*)?epsJeton\s*=\s*['\"]([^'\"]+)['\"]""")
             .find(html)?.groupValues?.getOrNull(1) ?: fallbackToken
         val metadata = Regex("""\b(?:var|const|let)\s+epsMeta\s*=\s*(\{[\s\S]*?\})\s*;""")
@@ -150,7 +206,20 @@ internal object AnimeSamaParser {
             }.toList()
             rank to values
         }.sortedBy { it.first }.toList()
-        val count = arrays.maxOfOrNull { it.second.size } ?: 0
+        // If a *single-film* page serializes sources without eps1=..., the
+        // published lien markers still identify its player IDs. Do not apply
+        // this shortcut to multi-episode seasons (there is no mapping then).
+        val filmPlayers = if (singleFilm && arrays.isEmpty() && !token.isNullOrBlank()) {
+            val scripts = Regex("""<script\b[^>]*>([\s\S]*?)</script\s*>""", RegexOption.IGNORE_CASE)
+                .findAll(html).map { it.groupValues[1] }.joinToString("\n")
+            Regex("""["']lien:([0-9]{1,14})["']""")
+                .findAll(scripts).map { it.groupValues[1] }.distinct().take(6)
+                .mapIndexed { rank, id -> Player(rank + 1, id, null, null, false) }
+                .toList()
+        } else emptyList()
+        val playerCount = arrays.maxOfOrNull { it.second.size } ?: if (filmPlayers.isNotEmpty()) 1 else 0
+        val published = publishedEpisodeNumbers(html, playerCount)
+        val count = maxOf(playerCount, published.size)
         val entries = (0 until count).map { index ->
             arrays.mapNotNull { (rank, a) ->
                 val raw = a.getOrNull(index)?.trim().orEmpty()
@@ -166,8 +235,11 @@ internal object AnimeSamaParser {
                 } else null
             }
         }
-        val valid = entries.any { row -> row.any { it.declared() } }
-        if (valid) return SeasonPage(true, token, count, entries)
+        val rows = if (filmPlayers.isNotEmpty() && entries.isNotEmpty()) {
+            listOf(filmPlayers) + entries.drop(1)
+        } else entries
+        val valid = rows.any { row -> row.any { it.declared() } }
+        if (valid) return SeasonPage(true, token, count, rows, published)
         // Modern film/episode pages can declare their episode tiles in HTML,
         // before any player is selected. These are only a navigational index:
         // no fictitious player or media URL is invented.
@@ -184,8 +256,13 @@ internal object AnimeSamaParser {
                     .matchEntire(element.text().trim())?.groupValues?.getOrNull(1)?.toIntOrNull()
             raw?.takeIf { it in 1..5000 }
         }
-        val episodeCount = numbers.maxOrNull() ?: 0
-        return SeasonPage(false, token, episodeCount, List(episodeCount) { emptyList() })
+        // The list call is authoritative for season-page indexing, unlike
+        // a generic page button containing an unrelated number.
+        val episodeCount = if (count > 0) count else numbers.maxOrNull() ?: 0
+        val episodeRows = if (episodeCount > rows.size) {
+            rows + List(episodeCount - rows.size) { emptyList() }
+        } else rows
+        return SeasonPage(false, token, episodeCount, episodeRows, published)
     }
 
     fun catalogue(html: String, origin: String): List<Card> {
