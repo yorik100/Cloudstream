@@ -39,7 +39,7 @@ import java.net.URI
 import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.CopyOnWriteArrayList
 
 class AnimeSamaProvider : MainAPI() {
     override var name = "Anime-Sama"
@@ -482,6 +482,7 @@ class AnimeSamaProvider : MainAPI() {
         val path = runCatching { URI(url).path }.getOrNull().orEmpty()
         return when {
             path.endsWith(".m3u8", true) -> ExtractorLinkType.M3U8
+            path.endsWith(".mpd", true) -> ExtractorLinkType.DASH
             path.endsWith(".mp4", true) || path.endsWith(".mkv", true) || path.endsWith(".webm", true) -> ExtractorLinkType.VIDEO
             else -> null
         }
@@ -527,40 +528,65 @@ class AnimeSamaProvider : MainAPI() {
         val uri = runCatching { URI(source) }.getOrNull() ?: return false
         if (uri.scheme !in setOf("https", "http") || uri.host.isNullOrBlank() || uri.userInfo != null) return false
         val directType = mediaType(source)
+        val links = CopyOnWriteArrayList<ExtractorLink>()
+        val tracks = CopyOnWriteArrayList<SubtitleFile>()
         if (directType != null) {
-            callback(newExtractorLink(
-                source = this.name,
-                name = "Anime-Sama · $label",
-                url = source,
-                type = directType,
-            ) {
+            links.add(newExtractorLink(this.name, "Anime-Sama · $label", source, directType) {
                 this.referer = referer
                 quality = getQualityFromName(label)
                 headers = AnimeSamaDomainResolver.HEADERS
             })
-            return true
-        }
-        val emitted = AtomicBoolean(false)
-        return withTimeoutOrNull(9_000L) {
-            try {
-                loadExtractor(source, referer, subtitleCallback) { extracted ->
-                    emitted.set(true)
-                    callback(extracted)
+        } else {
+            // Extractor callbacks cannot suspend. Keep the original links (quality,
+            // headers and audio tracks) and check their media after extraction.
+            withTimeoutOrNull(9_000L) {
+                try {
+                    loadExtractor(source, referer, subtitleCallback = { tracks.add(it) }) { links.add(it) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w(TAG, "Extracteur $label indisponible (${error.javaClass.simpleName})")
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w(TAG, "Extracteur $label indisponible (${error.javaClass.simpleName})")
             }
-            emitted.get()
-        } ?: emitted.get()
+        }
+        var emitted = false
+        for (link in links.distinctBy { it.url }) {
+            val format = when (link.type) {
+                ExtractorLinkType.M3U8 -> AnimeSamaMedia.Format.HLS
+                ExtractorLinkType.DASH -> AnimeSamaMedia.Format.DASH
+                ExtractorLinkType.VIDEO -> AnimeSamaMedia.Format.VIDEO
+                else -> continue
+            }
+            if (AnimeSamaMedia.check(app, link.url, link.referer, link.headers, format) !=
+                AnimeSamaMedia.Status.VALID) continue
+            // Preserve specialized link classes. Standard extractor links can
+            // also show the reader number and whether this is the backup.
+            if (directType != null || link.javaClass != ExtractorLink::class.java) {
+                callback(link)
+            } else {
+                callback(newExtractorLink(link.source, "Anime-Sama · $label · ${link.name}", link.url, link.type) {
+                    this.referer = link.referer
+                    headers = link.headers
+                    quality = link.quality
+                    extractorData = link.extractorData
+                    audioTracks = link.audioTracks
+                })
+            }
+            emitted = true
+        }
+        if (emitted) tracks.forEach(subtitleCallback)
+        return emitted
     }
 
     private suspend fun emitSigned(
         rank: Int, source: AnimeSamaPlayer.Source,
         subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val label = "Lecteur $rank"
+        val label = when {
+            source.backup -> "Lecteur $rank · Secours"
+            source.variant > 1 -> "Lecteur $rank · Variante ${source.variant}"
+            else -> "Lecteur $rank"
+        }
         val type = when (source.type) {
             AnimeSamaPlayer.Type.EMBED ->
                 return emitSource(source.url, label, source.referer, subtitleCallback, callback)
@@ -569,7 +595,7 @@ class AnimeSamaProvider : MainAPI() {
         }
         // The site's /player/media URLs have no extension. Use the format
         // returned by the player and keep its HTTP context for the stream.
-        callback(newExtractorLink(this.name, "Anime-Sama · $label", source.url, type) {
+        callback(newExtractorLink(this.name, "Anime-Sama · $label · ${source.type}", source.url, type) {
             referer = source.referer
             headers = source.headers
         })
@@ -599,37 +625,47 @@ class AnimeSamaProvider : MainAPI() {
             Log.w(TAG, "Lecture : page de saison introuvable ${playback.page}")
             return false
         }
+        // A single episode can mix signed readers, old IDs and direct URLs.
+        // Never deduplicate by host: two readers may share the same CDN.
+        val seen = mutableSetOf<String>()
+        val subtitles = mutableSetOf<Pair<String, String>>()
+        val safeCallback: (ExtractorLink) -> Unit = { link ->
+            synchronized(seen) { if (seen.add(link.url)) callback(link) }
+        }
+        val safeSubtitle: (SubtitleFile) -> Unit = { track ->
+            synchronized(seen) { if (subtitles.add(track.lang to track.url)) subtitleCallback(track) }
+        }
+        var limited = false
         if (page.players.getOrNull(playback.episodeIndex)?.any { it.signed } == true) {
+            val completed = mutableSetOf<Int>()
             for (attempt in 0..1) {
                 val player = AnimeSamaPlayer(app, origin, playback.page, page)
-                when (player.play(playback.episodeIndex) { rank, source ->
-                    emitSigned(rank, source, subtitleCallback, callback)
+                when (player.play(playback.episodeIndex, completed.toSet()) { rank, source ->
+                    val ok = emitSigned(rank, source, safeSubtitle, safeCallback)
+                    if (ok) synchronized(completed) { completed.add(rank) }
+                    ok
                 }) {
-                    AnimeSamaPlayer.Result.PLAYED -> return true
+                    AnimeSamaPlayer.Result.PLAYED, AnimeSamaPlayer.Result.UNAVAILABLE -> break
                     AnimeSamaPlayer.Result.LIMITED -> {
-                        Log.w(TAG, "Quota de lecture atteint, arrêt des essais")
-                        return false
+                        Log.w(TAG, "Quota atteint, conservation des sources déjà vérifiées")
+                        limited = true
+                        break
                     }
                     AnimeSamaPlayer.Result.EXPIRED -> {
                         if (attempt != 0) break
-                        page = readSeason(origin, playback.page, fresh = true) ?: return false
+                        page = readSeason(origin, playback.page, fresh = true) ?: break
                     }
-                    AnimeSamaPlayer.Result.UNAVAILABLE -> break
                 }
             }
-            // Mixed manifests can still contain direct URLs or old lien: IDs.
-            if (page.players.getOrNull(playback.episodeIndex).orEmpty().none { it.usable(page.token) }) {
-                Log.w(TAG, "Aucun lecteur disponible pour ${playback.page} épisode=${page.episodeNumber(playback.episodeIndex)}")
-                return false
-            }
         }
+        if (page.players.getOrNull(playback.episodeIndex).orEmpty().none { it.usable(page.token) })
+            return seen.isNotEmpty()
         val referer = origin + playback.page + "/"
         Log.i(TAG, "Lecture ${playback.page} épisode=${playback.episodeIndex + 1}: " +
             "total=${page.count} lecteurs=${page.players.getOrNull(playback.episodeIndex)?.size ?: 0} " +
             "jetonPrésent=${!page.token.isNullOrBlank()}")
         val links = linkedMapOf<String, Int>()
         var refreshed = false
-        var limited = false
         // Resolve IDs in order, respecting quotas. Restart from the new manifest once.
         restart@ while (true) {
             val row = page.players.getOrNull(playback.episodeIndex).orEmpty()
@@ -652,26 +688,17 @@ class AnimeSamaProvider : MainAPI() {
             }
             break
         }
-        if (links.isEmpty()) {
-            Log.w(TAG, "Aucun lien joueur résolu pour ${playback.page} " +
-                "épisode=${playback.episodeIndex + 1} (ne pas confondre avec une fiche vide)")
-        }
-        val safeCallback: (ExtractorLink) -> Unit = { synchronized(callback) { callback(it) } }
-        val safeSubtitle: (SubtitleFile) -> Unit = { synchronized(subtitleCallback) { subtitleCallback(it) } }
-        var found = false
-        for (batch in links.entries.chunked(3)) {
-            val results = coroutineScope {
+        for (batch in links.entries.filterNot { it.key in seen }.chunked(3)) {
+            coroutineScope {
                 batch.map { (url, rank) -> async {
-                    val label = if (rank == 1) "Lecteur 1" else "Secours $rank"
-                    emitSource(url, label, referer, safeSubtitle, safeCallback)
+                    emitSource(url, "Lecteur $rank", referer, safeSubtitle, safeCallback)
                 } }.awaitAll()
             }
-            if (results.any { it }) found = true
         }
-        if (!found && links.isNotEmpty()) {
-            Log.w(TAG, "${links.size} adresses reçues mais aucun extracteur CloudStream compatible")
+        if (seen.isEmpty()) {
+            Log.w(TAG, "Aucun flux valide pour ${playback.page} épisode=${page.episodeNumber(playback.episodeIndex)}")
         }
-        return found
+        return seen.isNotEmpty()
     }
 
     private companion object {

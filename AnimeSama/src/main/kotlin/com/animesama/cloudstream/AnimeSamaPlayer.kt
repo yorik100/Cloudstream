@@ -2,11 +2,13 @@ package com.animesama.cloudstream
 
 import com.lagradost.nicehttp.Requests
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.net.URI
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** One anonymous session per playback. Signed addresses never enter the episode cache. */
 internal class AnimeSamaPlayer(
@@ -21,6 +23,7 @@ internal class AnimeSamaPlayer(
     data class Source(
         val url: String, val type: Type, val referer: String,
         val headers: Map<String, String>, val subtitles: List<Subtitle> = emptyList(),
+        val variant: Int = 1, val backup: Boolean = false,
     )
     private data class Reply(val text: String, val location: String? = null) {
         fun json() = runCatching { JSONObject(text) }.getOrNull()
@@ -114,32 +117,45 @@ internal class AnimeSamaPlayer(
         return sources.distinctBy { it.url }
     }
 
-    // Some successful API responses point to a 502 page. Read a bounded
-    // prefix even when the server ignores Range, then close the connection.
-    private suspend fun playable(source: Source): Boolean = attempt {
-        val response = http.get(source.url, headers = source.headers + ("Range" to "bytes=0-511"),
-            referer = source.referer, allowRedirects = !local(URI(source.url)), cacheTime = 0, timeout = 8L)
-        try {
-            if (response.code == 429 && local(URI(source.url))) throw Stop(Result.LIMITED)
-            if (!response.isSuccessful) return@attempt false
-            val prefix = withContext(Dispatchers.IO) {
-                response.okhttpResponse.peekBody(64).bytes().toString(Charsets.ISO_8859_1)
-            }
-            when (source.type) {
-                Type.HLS -> prefix.trimStart().startsWith("#EXTM3U")
-                Type.MP4 -> prefix.startsWith("ftyp", 4) || prefix.startsWith("styp", 4)
-                Type.EMBED -> false
-            }
-        } finally {
-            response.body.close()
+    private suspend fun playable(source: Source): Boolean {
+        val format = when (source.type) {
+            Type.HLS -> AnimeSamaMedia.Format.HLS
+            Type.MP4 -> AnimeSamaMedia.Format.MP4
+            Type.EMBED -> return false
         }
-    } == true
+        val sameSite = local(URI(source.url))
+        val status = AnimeSamaMedia.check(http, source.url, source.referer, source.headers, format, sameSite)
+        if (sameSite && status == AnimeSamaMedia.Status.LIMITED) throw Stop(Result.LIMITED)
+        return status == AnimeSamaMedia.Status.VALID
+    }
 
-    private suspend fun fallback(location: String): Source? {
-        val embed = absolute(location) ?: return null
-        if (local(embed)) return null
+    // Follow only the declared player route. Never pass the session cookie or
+    // the signed frame URL to an external host, even after multiple redirects.
+    private suspend fun fallback(raw: String, frame: String): Source? {
+        var embed = absolute(raw, frame) ?: return null
+        val visited = mutableSetOf(frame)
+        while (true) {
+            val sameSite = local(embed)
+            if (sameSite && playerUrl(embed.toString()) == null) return null
+            val direct = when {
+                embed.path.endsWith(".m3u8", true) -> Type.HLS
+                embed.path.endsWith(".mp4", true) -> Type.MP4
+                else -> null
+            }
+            if (direct != null) {
+                return Source(embed.toString(), direct, if (sameSite) frame else "$origin/",
+                    mediaHeaders(embed), backup = true)
+            }
+            if (!sameSite) break
+            val url = embed.toString()
+            if (visited.size > 3 || !visited.add(url)) return null
+            val response = request(url, frame) ?: return null
+            val next = response.location ?: Jsoup.parse(response.text).select("iframe[src]")
+                .singleOrNull()?.attr("src") ?: return null
+            embed = absolute(next, url) ?: return null
+        }
         if (embed.host != "ansembed.net" && !embed.host.endsWith(".ansembed.net")) {
-            return Source(embed.toString(), Type.EMBED, "$origin/", headers)
+            return Source(embed.toString(), Type.EMBED, "$origin/", headers, backup = true)
         }
         // This player is not registered in CloudStream. Only read the file
         // inside its JW Player source list, never arbitrary links or scripts.
@@ -155,53 +171,81 @@ internal class AnimeSamaPlayer(
             else -> return null
         }
         val host = "https://${embed.rawAuthority}"
-        return Source(media.toString(), type, "$host/", headers + ("Origin" to host))
+        return Source(media.toString(), type, "$host/", headers + ("Origin" to host), backup = true)
     }
 
-    private suspend fun reader(episode: Int, rank: Int, csrf: String, emit: suspend (Source) -> Boolean): Boolean {
+    private suspend fun sign(episode: Int, rank: Int, csrf: String): String? {
         val signUrl = "$origin/api/player/sign/" + path.removePrefix("/catalogue/")
         val response = request(signUrl, origin + path,
-            JSONObject().put("ep", episode).put("lecteur", rank), csrf)?.json() ?: return false
-        if (!response.optBoolean("ok")) return false
-        val frame = playerUrl(response.optString("url")) ?: return false
-        val player = request(frame, origin + path) ?: return false
+            JSONObject().put("ep", episode).put("lecteur", rank), csrf)?.json() ?: return null
+        if (!response.optBoolean("ok")) return null
+        return playerUrl(response.optString("url"))
+    }
+
+    private suspend fun reader(frame: String, emit: suspend (Source) -> Boolean) {
+        val player = request(frame, origin + path) ?: return
         val body = Jsoup.parse(player.text).body()
 
-        // The site's resolver can spend over 10 seconds on a failed lookup
-        // for an embed whose own playlist works. Try that playlist first.
-        // Leave other third-party embeds to CloudStream if native resolution fails.
-        val location = player.location ?: playerUrl(body.attr("data-fallback-url"))?.let { url ->
-            request(url, frame)?.location
-        }
-        val backup = location?.let { fallback(it) }
-        if (backup != null && backup.type != Type.EMBED && playable(backup) && emit(backup)) return true
-
+        // A declared fallback is an independent path. Publish a verified
+        // playlist immediately, even when the native resolver is slow or down.
+        val backup = attempt { fallback(player.location ?: body.attr("data-fallback-url"), frame) }
+        val backupAccepted = backup != null && backup.type != Type.EMBED && playable(backup) && emit(backup)
         val endpoint = absolute(body.attr("data-resolve-url"))
         val token = body.attr("data-resolve-token")
         if (endpoint != null && local(endpoint) && endpoint.rawPath == "/api/player/resolve" && token.isNotBlank()) {
             val data = request(endpoint.toString(), frame,
                 JSONObject().put("token", token).put("force", false))?.json()
             if (data != null) {
+                var variant = 1
                 for (source in candidates(data, frame)) {
-                    if (playable(source) && emit(source)) return true
+                    if (backupAccepted && source.url == backup?.url) continue
+                    if (playable(source) && emit(source.copy(variant = variant))) {
+                        variant++
+                    }
                 }
             }
         }
-        return backup != null && backup.type == Type.EMBED && emit(backup)
+        // An embed is never sent as a video URL. The provider must extract
+        // real media and probe it before accepting the fallback.
+        if (backup != null && backup.type == Type.EMBED) emit(backup)
     }
 
-    suspend fun play(index: Int, emit: suspend (Int, Source) -> Boolean): Result {
+    suspend fun play(
+        index: Int, skip: Set<Int> = emptySet(), emit: suspend (Int, Source) -> Boolean,
+    ): Result {
         val csrf = page.csrf ?: return Result.UNAVAILABLE
         val row = page.players.getOrNull(index) ?: return Result.UNAVAILABLE
+        val found = AtomicBoolean(false)
+        // Sign serially so that a quota or expired session stops further requests.
+        // Each frame has its own cookie snapshot. Slow hosts can finish independently.
         try {
-            for (player in row.filter { it.signed }.distinctBy { it.rank }) {
-                if (reader(page.episodeNumber(index), player.rank, csrf) { emit(player.rank, it) })
-                    return Result.PLAYED
+            coroutineScope {
+                val slots = Semaphore(3)
+                for (player in row.filter { it.signed && !it.removed && it.rank !in skip }.distinctBy { it.rank }) {
+                    slots.acquire()
+                    val frame = sign(page.episodeNumber(index), player.rank, csrf)
+                    if (frame == null) {
+                        slots.release()
+                        continue
+                    }
+                    val session = AnimeSamaPlayer(http, origin, path, page.copy(cookies = cookies.toMap()))
+                    launch {
+                        try {
+                            attempt {
+                                session.reader(frame) { source ->
+                                    emit(player.rank, source).also { if (it) found.set(true) }
+                                }
+                            }
+                        } finally {
+                            slots.release()
+                        }
+                    }
+                }
             }
         } catch (stop: Stop) {
             return stop.reason
         }
-        return Result.UNAVAILABLE
+        return if (found.get()) Result.PLAYED else Result.UNAVAILABLE
     }
 
     companion object {

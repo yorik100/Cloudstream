@@ -32,9 +32,11 @@ class AnimeSamaPlayerTest {
             .apply { if (location != null) header("Location", location) }
             .body(text.toResponseBody()).build()
 
-    private fun reader(handler: Request.() -> Response): AnimeSamaPlayer {
+    private fun reader(
+        manifest: AnimeSamaParser.SeasonPage = page, handler: Request.() -> Response,
+    ): AnimeSamaPlayer {
         val client = OkHttpClient.Builder().addInterceptor { chain -> chain.request().handler() }.build()
-        return AnimeSamaPlayer(Requests(client), origin, path, page)
+        return AnimeSamaPlayer(Requests(client), origin, path, manifest)
     }
 
     @Test fun signsRealEpisodeAndReaderAndChecksExtensionlessMp4() = runBlocking {
@@ -88,6 +90,7 @@ class AnimeSamaPlayerTest {
                 sign -> reply("""{"ok":true,"url":"/player/watch?t=1"}""")
                 "/player/watch" -> reply(frame)
                 "/player/embed" -> reply(code = 302, location = "https://ansembed.net/embed-test.html")
+                "/api/player/resolve" -> reply(code = 422)
                 "/embed-test.html" -> reply("""player.setup({ sources: [{ file: 'https://cdn.example/master.m3u8?q=1' }] })""")
                 "/master.m3u8" -> reply("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200\nlow.m3u8")
                 else -> throw AssertionError("Unexpected route ${url.encodedPath}")
@@ -97,6 +100,7 @@ class AnimeSamaPlayerTest {
             assertEquals(AnimeSamaPlayer.Type.HLS, stream.type)
             assertEquals("https://cdn.example/master.m3u8?q=1", stream.url)
             assertEquals("https://ansembed.net/", stream.referer)
+            assertTrue(stream.backup)
             assertNull(stream.headers["Cookie"])
             true
         }
@@ -157,5 +161,108 @@ class AnimeSamaPlayerTest {
             assertEquals(expected, player.play(0) { _, _ -> throw AssertionError() })
             assertEquals(1, calls)
         }
+    }
+
+    @Test fun keepsWorkingReadersAndBothFallbacksWithTheirPublishedNumbers() = runBlocking {
+        // Six declared readers, two HLS fallbacks and one native MP4.
+        val manifest = page.copy(players = listOf((1..6).map { rank ->
+            AnimeSamaParser.Player(rank, null, null, null, false, signed = true)
+        }))
+        val player = reader(manifest) {
+            val route = url.encodedPath
+            val rank = route.substringAfterLast('/')
+            when {
+                route == sign -> {
+                    val id = json().getInt("lecteur")
+                    reply("""{"ok":true,"url":"/player/watch/$id"}""")
+                }
+                route.startsWith("/player/watch/") -> reply(frame
+                    .replace("fresh", rank).replace("embed?t=backup", "embed/$rank"))
+                route.startsWith("/player/embed/") -> when (rank) {
+                    "1", "5", "2" -> reply(code = 302, location = "https://cdn.example/$rank.m3u8")
+                    else -> reply(code = 503)
+                }
+                route.endsWith(".m3u8") -> {
+                    assertNull(header("Cookie"))
+                    assertNull(header("X-CSRF-Token"))
+                    if (route == "/2.m3u8") reply("<html>Unavailable</html>")
+                    else reply("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200\nlow.m3u8")
+                }
+                route == "/api/player/resolve" -> when (json().getString("token")) {
+                    "3" -> reply("""{"success":true,"play_url":"/player/broken","media_type":"mp4"}""")
+                    "4" -> reply("""{"success":true,"play_url":"/player/ok","media_type":"mp4"}""")
+                    else -> reply(code = 422)
+                }
+                route == "/player/broken" -> reply(code = 502)
+                route == "/player/ok" -> reply("0000ftypisom")
+                else -> throw AssertionError("Unexpected route $route")
+            }
+        }
+        val received = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, Boolean>>()
+        val result = player.play(0) { rank, stream ->
+            received.add(rank to stream.backup)
+            true
+        }
+        assertEquals(AnimeSamaPlayer.Result.PLAYED, result)
+        assertEquals(listOf(1 to true, 4 to false, 5 to true), received.sortedBy { it.first })
+    }
+
+    @Test fun fallbackRedirectChainAndDistinctNativeVariantsAreAllChecked() = runBlocking {
+        val player = reader {
+            when (url.encodedPath) {
+                sign -> reply("""{"ok":true,"url":"/player/watch"}""")
+                "/player/watch" -> reply(frame)
+                "/player/embed" -> reply(code = 302, location = "/player/other")
+                "/player/other" -> reply("""<iframe src="https://cdn.example/spare.mp4"></iframe>""")
+                "/api/player/resolve" -> reply("""{"success":true,"play_url":"/player/main","media_type":"mp4",
+                    "play_candidates":[{"play_url":"/player/main","media_type":"mp4"},
+                    {"play_url":"/player/extra","media_type":"mp4"}]}""")
+                "/player/main", "/player/extra", "/spare.mp4" -> reply("0000ftypisom")
+                else -> throw AssertionError("Unexpected route ${url.encodedPath}")
+            }
+        }
+        val received = mutableListOf<AnimeSamaPlayer.Source>()
+        val result = player.play(1) { _, stream -> received.add(stream) }
+        assertEquals(AnimeSamaPlayer.Result.PLAYED, result)
+        assertEquals(3, received.size)
+        assertEquals("https://cdn.example/spare.mp4", received.single { it.backup }.url)
+        assertEquals(listOf(1, 2), received.filterNot { it.backup }.map { it.variant })
+    }
+
+    @Test fun cyclicFallbackAndDeadMainDoNotProduceLinks() = runBlocking {
+        val player = reader {
+            when (url.encodedPath) {
+                sign -> reply("""{"ok":true,"url":"/player/watch"}""")
+                "/player/watch" -> reply(frame)
+                "/player/embed" -> reply(code = 302, location = "/player/embed?t=backup")
+                "/api/player/resolve" -> reply(code = 500)
+                else -> throw AssertionError("Unexpected route ${url.encodedPath}")
+            }
+        }
+        val result = player.play(1) { _, _ -> throw AssertionError("Invalid media") }
+        assertEquals(AnimeSamaPlayer.Result.UNAVAILABLE, result)
+    }
+
+    @Test fun retrySkipsReadersThatAlreadyWorked() = runBlocking {
+        val player = reader {
+            when (url.encodedPath) {
+                sign -> {
+                    assertEquals(3, json().getInt("lecteur"))
+                    reply("""{"ok":true,"url":"/player/watch"}""")
+                }
+                "/player/watch" -> reply(code = 302, location = "https://cdn.example/backup.mp4")
+                "/backup.mp4" -> reply("0000ftypisom")
+                else -> throw AssertionError("Unexpected route ${url.encodedPath}")
+            }
+        }
+        val result = player.play(0, setOf(1)) { rank, source -> rank == 3 && source.backup }
+        assertEquals(AnimeSamaPlayer.Result.PLAYED, result)
+    }
+
+    @Test fun rejectsEmptyPlaylistsAndErrorsWithSuccessStatus() {
+        assertFalse(AnimeSamaMedia.matches("#EXTM3U\n", AnimeSamaMedia.Format.HLS))
+        assertFalse(AnimeSamaMedia.matches("<html>Unavailable</html>", AnimeSamaMedia.Format.VIDEO))
+        assertTrue(AnimeSamaMedia.matches("#EXTM3U\n#EXTINF:5,\nchunk.ts", AnimeSamaMedia.Format.HLS))
+        assertTrue(AnimeSamaMedia.matches("0000ftypisom", AnimeSamaMedia.Format.VIDEO))
     }
 }
