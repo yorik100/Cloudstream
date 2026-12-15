@@ -142,19 +142,31 @@ class AnimeSamaProvider : MainAPI() {
 
     private suspend fun editionCards(origin: String, path: String, info: AnimeSamaParser.Work,
                                      fallback: AnimeSamaParser.Card): List<SearchResponse> = coroutineScope {
-        val groups = candidates(info).groupBy { it.key() }
         val title = info.title.ifBlank { fallback.title }
         val banner = info.poster ?: fallback.poster
-        groups.values.map { variants -> async {
-            // Search and both home rows use this same validity check, including
-            // languages omitted from the title page. Stop at the first valid season.
-            val edition = variants.firstOrNull { candidate ->
-                detailsLimit.withPermit {
-                    withTimeoutOrNull(5000L) {
-                        readSeason(origin, "$path/${candidate.path}")?.valid
-                    } == true
+        // Explicit links remain visible even if a player page is offline.
+        val visible = info.editions.distinctBy { it.key() }
+        val published = visible.map { it.key() }.toSet()
+        val missing = candidates(info).filter { it.key() !in published }
+            .groupBy { it.key() }
+        // Some titles list only VO. Check the language switcher on the
+        // published season, without parsing any players or episode scripts.
+        val extra = missing.values.map { variants -> async {
+            withTimeoutOrNull(3500L) {
+                variants.firstOrNull { candidate ->
+                    val source = info.editions.first { it.group == candidate.group }
+                    val route = "$path/${source.path}"
+                    val html = detailsLimit.withPermit {
+                        getHtml(origin + route, "$origin$path", route)
+                    } ?: return@firstOrNull false
+                    val doc = Jsoup.parse(html, "$origin$route/")
+                    doc.select("a[href]").any { link ->
+                        AnimeSamaParser.safeSeason(link.absUrl("href"), path, origin) == candidate.path
+                    }
                 }
-            } ?: return@async null
+            }
+        } }.awaitAll().filterNotNull()
+        (visible + extra).map { edition ->
             val url = "$origin$path?edition=${edition.key()}"
             val label = edition.display(title)
             val cover = preview(banner, edition.isFilm())
@@ -163,7 +175,7 @@ class AnimeSamaProvider : MainAPI() {
             } else {
                 newTvSeriesSearchResponse(label, url, TvType.Anime) { posterUrl = cover }
             }
-        } }.awaitAll().filterNotNull()
+        }
     }
 
     private suspend fun expand(cards: List<AnimeSamaParser.Card>, origin: String): List<SearchResponse> =
@@ -248,9 +260,10 @@ class AnimeSamaProvider : MainAPI() {
         val slugs = allSlugs(origin)
         val matching = slugs.filter { normalize(it.replace('-', ' ')).contains(wanted) }.take(30)
         if (matching.isNotEmpty()) {
-            return expand(matching.take(14).map { slug ->
+            val matches = expand(matching.take(14).map { slug ->
                 AnimeSamaParser.Card(slug, slug.replace('-', ' '), null)
             }, origin)
+            if (matches.isNotEmpty()) return matches
         }
         // If a sitemap is unavailable, the published catalogue still offers a
         // useful restricted search. Never invent results or query a random API.

@@ -106,7 +106,7 @@ internal object AnimeSamaParser {
     fun season(html: String, fallbackToken: String? = null): SeasonPage {
         val token = Regex("""\b(?:var|const|let)\s+epsJeton\s*=\s*['\"]([^'\"]+)['\"]""")
             .find(html)?.groupValues?.getOrNull(1) ?: fallbackToken
-        val metadata = Regex("""\b(?:var|const|let)\s+epsMeta\s*=\s*(\{[\s\S]*?})\s*;""")
+        val metadata = Regex("""\b(?:var|const|let)\s+epsMeta\s*=\s*(\{[\s\S]*?\})\s*;""")
             .find(html)?.groupValues?.getOrNull(1)?.let { runCatching { JSONObject(it) }.getOrNull() }
         val arrays = epsArray.findAll(html).mapNotNull { m ->
             val rank = m.groupValues[1].toIntOrNull() ?: return@mapNotNull null
