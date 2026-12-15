@@ -1,4 +1,4 @@
-# CloudStream — AfterDark + Frembed + Flemmix/Wiflix + Xalaflix
+# CloudStream — AfterDark + Anime-Sama + Frembed + Flemmix/Wiflix + Xalaflix
 
 Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/recloudstream/cloudstream).
 
@@ -62,10 +62,11 @@ https://raw.githubusercontent.com/yorik100/Cloudstream/builds/repo.json
 
 ## Publication
 
-Le workflow `.github/workflows/build.yml` compile les quatre modules puis publie les fichiers suivants dans la branche `builds` :
+Le workflow `.github/workflows/build.yml` compile les cinq modules puis publie les fichiers suivants dans la branche `builds` :
 
 ```text
 AfterDark.cs3
+AnimeSama.cs3
 Frembed.cs3
 Flemmix.cs3
 Xalaflix.cs3

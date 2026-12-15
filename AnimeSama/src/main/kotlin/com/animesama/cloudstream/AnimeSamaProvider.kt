@@ -98,11 +98,6 @@ class AnimeSamaProvider : MainAPI() {
         throw ErrorLoadingException("Page Anime-Sama inaccessible")
     }
 
-    private fun searchResponse(card: AnimeSamaParser.Card, origin: String): SearchResponse =
-        newTvSeriesSearchResponse(card.title, "$origin/catalogue/${card.slug}", TvType.Anime) {
-            posterUrl = card.poster
-        }
-
     private fun AnimeSamaParser.Edition.isFilm() =
         group.startsWith("film", true) || group.startsWith("movie", true) ||
             name.trim().startsWith("film", true)
@@ -132,48 +127,54 @@ class AnimeSamaProvider : MainAPI() {
         return editions
     }
 
-    private val detailsLimit = Semaphore(5)
+    private val detailsLimit = Semaphore(6)
+    private fun preview(banner: String?, film: Boolean): String? {
+        if (banner.isNullOrBlank()) return banner
+        val uri = runCatching { URI(banner) }.getOrNull() ?: return banner
+        if (uri.scheme != "https" || uri.host !in setOf("media.themoviedb.org",
+                "image.tmdb.org", "www.themoviedb.org", "themoviedb.org")) return banner
+        val file = Regex("""^/t/p/[^/]+/([A-Za-z0-9_-]+[.](?:jpg|png|webp))$""")
+            .matchEntire(uri.rawPath ?: return banner)?.groupValues?.get(1) ?: return banner
+        val type = if (film) "movie" else "tv"
+        val poster = AnimeSamaPosters.byBackdrop["$type/$file"] ?: return banner
+        return "https://image.tmdb.org/t/p/w342/$poster"
+    }
 
     private suspend fun editionCards(origin: String, path: String, info: AnimeSamaParser.Work,
-                                     fallback: AnimeSamaParser.Card, probe: Boolean): List<SearchResponse> {
-        val published = info.editions.map { it.key() }.toSet()
-        val visible = info.editions.toMutableList()
-        // Only expose a guessed language after a playable manifest confirms it.
-        if (probe) {
-            val missing = candidates(info).filter { it.key() !in published }
-            for (batch in missing.take(8).chunked(4)) {
-                val verified = coroutineScope {
-                    batch.map { candidate -> async {
-                        val page = withTimeoutOrNull(4500L) { readSeason(origin, "$path/${candidate.path}") }
-                        if (page != null && page.valid && page.count > 0) candidate else null
-                    } }.awaitAll().filterNotNull()
+                                     fallback: AnimeSamaParser.Card): List<SearchResponse> = coroutineScope {
+        val groups = candidates(info).groupBy { it.key() }
+        val title = info.title.ifBlank { fallback.title }
+        val banner = info.poster ?: fallback.poster
+        groups.values.map { variants -> async {
+            // Search and both home rows use this same validity check, including
+            // languages omitted from the title page. Stop at the first valid season.
+            val edition = variants.firstOrNull { candidate ->
+                detailsLimit.withPermit {
+                    withTimeoutOrNull(5000L) {
+                        readSeason(origin, "$path/${candidate.path}")?.valid
+                    } == true
                 }
-                visible.addAll(verified)
-                if (visible.map { it.key() }.containsAll(missing.map { it.key() })) break
-            }
-        }
-        val cover = fallback.poster ?: info.poster
-        if (visible.isEmpty()) return listOf(searchResponse(fallback, origin))
-        return visible.distinctBy { it.key() }.map { edition ->
+            } ?: return@async null
             val url = "$origin$path?edition=${edition.key()}"
-            val title = edition.display(info.title.ifBlank { fallback.title })
+            val label = edition.display(title)
+            val cover = preview(banner, edition.isFilm())
             if (edition.isFilm()) {
-                newMovieSearchResponse(title, url, TvType.AnimeMovie) { posterUrl = cover }
+                newMovieSearchResponse(label, url, TvType.AnimeMovie) { posterUrl = cover }
             } else {
-                newTvSeriesSearchResponse(title, url, TvType.Anime) { posterUrl = cover }
+                newTvSeriesSearchResponse(label, url, TvType.Anime) { posterUrl = cover }
             }
-        }
+        } }.awaitAll().filterNotNull()
     }
 
     private suspend fun expand(cards: List<AnimeSamaParser.Card>, origin: String): List<SearchResponse> =
         coroutineScope {
-            cards.map { card -> async {
+            cards.distinctBy { it.slug }.map { card -> async {
                 val path = "/catalogue/${card.slug}"
-                val html = withTimeoutOrNull(8000L) {
-                    detailsLimit.withPermit { getHtml(origin + path) }
+                val html = detailsLimit.withPermit {
+                    withTimeoutOrNull(6000L) { getHtml(origin + path) }
                 }
-                if (html == null) listOf(searchResponse(card, origin))
-                else editionCards(origin, path, AnimeSamaParser.title(html, origin, path), card, cards.size == 1)
+                if (html == null) emptyList<SearchResponse>()
+                else editionCards(origin, path, AnimeSamaParser.title(html, origin, path), card)
             } }.awaitAll().flatten()
         }
 
@@ -185,11 +186,19 @@ class AnimeSamaProvider : MainAPI() {
             return newHomePageResponse(request, emptyList<SearchResponse>(), false)
         }
         val (origin, html) = requiredPage(route)
-        val cards = AnimeSamaParser.catalogue(html, origin)
+        val source = if (request.data == "recent") {
+            val doc = Jsoup.parse(html, origin)
+            val first = doc.select("h2").firstOrNull { it.text().contains("Derniers épisodes", true) }
+            val links = doc.select("h2, a[href*=/catalogue/]")
+                .dropWhile { it != first }.drop(1).takeWhile { it.tagName() != "h2" }
+            if (links.isEmpty()) html else links.joinToString("") { it.outerHtml() }
+        } else html
+        val cards = AnimeSamaParser.catalogue(source, origin)
         if (cards.isEmpty()) throw ErrorLoadingException("Catalogue Anime-Sama : aucun titre reconnu")
         val hasNext = request.data != "recent" &&
             (Jsoup.parse(html).select("a[rel=next],a[href*='page=${page + 1}'],a[href*='p=${page + 1}']").isNotEmpty() || cards.size >= 24)
-        return newHomePageResponse(request, expand(cards, origin), hasNext)
+        val results = expand(if (request.data == "recent") cards.take(16) else cards, origin)
+        return newHomePageResponse(request, results, hasNext)
     }
 
     private fun normalize(text: String): String = Normalizer.normalize(text.lowercase(), Normalizer.Form.NFD)
@@ -232,7 +241,7 @@ class AnimeSamaProvider : MainAPI() {
                 val directInfo = AnimeSamaParser.title(directHtml, origin, route)
                 if (directInfo.editions.isNotEmpty()) {
                     return editionCards(origin, route, directInfo,
-                        AnimeSamaParser.Card(directSlug, directInfo.title, directInfo.poster), true)
+                        AnimeSamaParser.Card(directSlug, directInfo.title, directInfo.poster))
                 }
             }
         }

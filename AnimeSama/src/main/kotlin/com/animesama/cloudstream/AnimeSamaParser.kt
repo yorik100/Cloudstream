@@ -61,7 +61,8 @@ internal object AnimeSamaParser {
 
     fun title(html: String, origin: String, path: String): Work {
         val document = Jsoup.parse(html, origin)
-        val title = document.selectFirst("#titreOeuvre, h1, meta[property=og:title]")?.let {
+        val title = (document.selectFirst("#titreOeuvre")
+            ?: document.selectFirst("h1, meta[property=og:title]"))?.let {
             if (it.tagName() == "meta") it.attr("content") else it.text()
         }?.trim()?.takeIf(String::isNotBlank)
             ?: document.title().substringBefore('|').substringBefore(" - Streaming").trim()
@@ -70,16 +71,18 @@ internal object AnimeSamaParser {
             ?.trim()?.takeIf(String::isNotBlank)
         val posterElement = document.selectFirst(".oe-affiche img, #afficheOeuvre img, img[src*=image.tmdb.org]")
         val poster = listOfNotNull(posterElement?.absUrl("src"),
-            document.selectFirst("meta[property=og:image]")?.attr("content"))
+            document.selectFirst("meta[property=og:image]")?.attr("content"),
+            document.selectFirst("img#coverOeuvre")?.absUrl("src"))
             .firstOrNull { it.startsWith("https://") && it.isNotBlank() }
         val year = Regex("""\b(?:19|20)\d{2}\b""").find(document.selectFirst(".oe-meta")?.text().orEmpty())?.value?.toIntOrNull()
         val entries = mutableListOf<Edition>()
         fun add(name: String, raw: String) {
             val season = safeSeason(raw, path, origin) ?: return
+            if (season.startsWith("scan", true)) return
             val language = season.substringAfterLast('/')
             val group = season.substringBeforeLast('/')
             if (entries.any { it.path == season }) return
-            val seasonNumber = Regex("""saison(\d+)""").find(group)?.groupValues?.get(1)?.toIntOrNull()
+            val seasonNumber = Regex("""saison[-_]?(\d+)""").find(group.lowercase())?.groupValues?.get(1)?.toIntOrNull()
                 ?: 0
             entries += Edition(name.ifBlank { group }, season, language, group, seasonNumber)
         }
@@ -138,7 +141,13 @@ internal object AnimeSamaParser {
         val cards = linkedMapOf<String, Card>()
         for (a in doc.select("a[href*=/catalogue/]")) {
             val full = a.absUrl("href")
-            val route = workPath(full) ?: continue
+            val uri = runCatching { URI(full) }.getOrNull() ?: continue
+            if (uri.scheme != "https" || uri.rawAuthority != URI(origin).rawAuthority) continue
+            val parts = uri.path.trim('/').split('/')
+            if (parts.size < 2 || parts.first() != "catalogue") continue
+            val route = workPath("/catalogue/${parts[1]}") ?: continue
+            if (parts.size > 2 && (parts[2].startsWith("scan", true) ||
+                    safeSeason(full, route, origin) == null)) continue
             val slug = route.substringAfterLast('/')
             val image = a.selectFirst("img")
             val title = a.selectFirst("h2,h3,h4,.titre,.title")?.text()?.trim()

@@ -14,6 +14,9 @@ concurrency:
   group: cloudstream-build
   cancel-in-progress: true
 
+env:
+  PLUGINS: "AfterDark AnimeSama Frembed Flemmix Xalaflix"
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -39,9 +42,26 @@ jobs:
         with:
           gradle-version: "8.14.4"
 
-      - name: Build AfterDark, Frembed, Flemmix and Xalaflix
+      - name: Index TMDB artwork for AnimeSama (optional)
+        env:
+          TMDB_READ_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
         run: |
-          gradle :AfterDark:make :Frembed:make :Flemmix:make :Xalaflix:make makePluginsJson --stacktrace
+          if [[ -n "$TMDB_READ_TOKEN" && -f AnimeSama/index_posters.py ]]; then
+            python3 AnimeSama/index_posters.py
+          fi
+
+      - name: Build CloudStream extensions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TASKS=()
+
+          for plugin in $PLUGINS; do
+            TASKS+=(":${plugin}:make")
+          done
+
+          gradle "${TASKS[@]}" makePluginsJson --stacktrace
 
           python3 - <<'PY'
           import json
@@ -65,33 +85,90 @@ jobs:
         run: |
           set -euo pipefail
 
-          rm -rf /tmp/cloudstream-publish
-          mkdir -p /tmp/cloudstream-publish
+          PUBLISH_DIR="/tmp/cloudstream-publish"
 
-          find AfterDark/build Frembed/build Flemmix/build Xalaflix/build -maxdepth 1 -type f -name '*.cs3' \
-            -exec cp -v {} /tmp/cloudstream-publish/ \;
+          rm -rf "$PUBLISH_DIR"
+          mkdir -p "$PUBLISH_DIR"
 
-          find AfterDark/build Frembed/build Flemmix/build Xalaflix/build -maxdepth 1 -type f -name '*.jar' \
-            -exec cp -v {} /tmp/cloudstream-publish/ \;
+          for plugin in $PLUGINS; do
+            echo "=== Preparing $plugin ==="
 
-          cp -v build/plugins.json /tmp/cloudstream-publish/plugins.json
-          cp -v repo.json /tmp/cloudstream-publish/repo.json
+            CS3_FILE="${plugin}/build/${plugin}.cs3"
 
-          CS3_COUNT="$(find /tmp/cloudstream-publish -maxdepth 1 -type f -name '*.cs3' | wc -l)"
-          if [ "$CS3_COUNT" -lt 4 ]; then
-            echo "ERROR: expected at least 4 .cs3 files, found $CS3_COUNT"
-            find /tmp/cloudstream-publish -maxdepth 1 -type f -print
-            exit 1
-          fi
+            if [ ! -s "$CS3_FILE" ]; then
+              echo "::error::Missing or empty file: $CS3_FILE"
+              exit 1
+            fi
 
-          test -s /tmp/cloudstream-publish/plugins.json
-          test -s /tmp/cloudstream-publish/repo.json
+            cp -v "$CS3_FILE" "$PUBLISH_DIR/"
+
+            find "${plugin}/build" -maxdepth 1 -type f \
+              -name '*.jar' -exec cp -v {} "$PUBLISH_DIR/" \;
+          done
+
+          cp -v build/plugins.json "$PUBLISH_DIR/plugins.json"
+          cp -v repo.json "$PUBLISH_DIR/repo.json"
+
+          test -s "$PUBLISH_DIR/plugins.json"
+          test -s "$PUBLISH_DIR/repo.json"
 
           echo "=== Files that will be published ==="
-          ls -lah /tmp/cloudstream-publish
+          ls -lah "$PUBLISH_DIR"
 
           echo "=== plugins.json ==="
-          cat /tmp/cloudstream-publish/plugins.json
+          cat "$PUBLISH_DIR/plugins.json"
+
+      - name: Validate published extensions
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import hashlib
+          from pathlib import Path
+          from urllib.parse import urlparse, unquote
+
+          publish = Path("/tmp/cloudstream-publish")
+          plugins = json.loads(
+              (publish / "plugins.json").read_text(encoding="utf-8")
+          )
+
+          expected = set(os.environ["PLUGINS"].split())
+          found = set()
+
+          for plugin in plugins:
+              name = plugin["internalName"]
+              found.add(name)
+
+              filename = unquote(
+                  Path(urlparse(plugin["url"]).path).name
+              )
+              file = publish / filename
+
+              if not file.is_file() or file.stat().st_size == 0:
+                  raise SystemExit(f"Missing extension: {filename}")
+
+              if plugin.get("fileSize") is not None:
+                  if file.stat().st_size != plugin["fileSize"]:
+                      raise SystemExit(f"Invalid file size: {filename}")
+
+              expected_hash = plugin.get("fileHash", "")
+
+              if expected_hash.startswith("sha256-"):
+                  actual_hash = hashlib.sha256(file.read_bytes()).hexdigest()
+
+                  if expected_hash != f"sha256-{actual_hash}":
+                      raise SystemExit(f"Invalid hash: {filename}")
+
+              print(f"OK: {name} - {filename}")
+
+          missing = expected - found
+
+          if missing:
+              raise SystemExit(f"Missing plugins in plugins.json: {missing}")
+
+          print(f"Successfully validated {len(found)} extensions")
+          PY
 
       - name: Publish to builds branch
         shell: bash
@@ -101,6 +178,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          # Only discard the temporary CI-generated artwork index.
+          index=AnimeSama/src/main/kotlin/com/animesama/cloudstream/AnimeSamaPosters.kt
+          if git ls-files --error-unmatch "$index" >/dev/null 2>&1; then
+            git restore -- "$index"
+          fi
           git switch --orphan builds
           git rm -rf . >/dev/null 2>&1 || true
           git clean -fdx >/dev/null 2>&1 || true
