@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -1777,6 +1778,7 @@ internal object AfterDarkBrowserCatalogue {
         private val cloudflareErrorReloadInProgress = AtomicBoolean(false)
         private val turnstileNativeTapInProgress = AtomicBoolean(false)
         private var pageReady = false
+        private var mainFrameHttpErrorStatus: Int? = null
         private var navigationEpoch = 0
         private var nextId = 0
         private var pending: Pending? = null
@@ -1806,16 +1808,38 @@ internal object AfterDarkBrowserCatalogue {
             var passiveRetries = 0
         }
 
-        /**
-         * Keep the verification browser rendered but permanently invisible and
-         * impossible for the user to focus/touch. This is intentionally NOT
-         * View.GONE: Turnstile still needs a measured viewport and active frames.
-         *
-         * The dialog window is transparent and input-transparent, so Android TV
-         * remote / touch / keyboard events keep going to CloudStream underneath.
-         * Native Turnstile taps are dispatched directly with dispatchTouchEvent().
+        /** Visible diagnostic/verification mode.
+         * The WebView keeps its real Android WebView identity and is fully user-interactive.
          */
-        private fun keepVerificationInBackground() {
+        private fun showVerificationUi() {
+            if (closed) return
+            web.visibility = View.VISIBLE
+            web.alpha = 1.0f
+            web.isClickable = true
+            web.isLongClickable = true
+            web.isFocusable = true
+            web.isFocusableInTouchMode = true
+            web.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            web.requestFocus()
+            dialog?.window?.let { window ->
+                window.setDimAmount(0f)
+                window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                window.clearFlags(
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                )
+                window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+                val attributes = window.attributes
+                attributes.alpha = 1.0f
+                attributes.width = ViewGroup.LayoutParams.MATCH_PARENT
+                attributes.height = ViewGroup.LayoutParams.MATCH_PARENT
+                window.attributes = attributes
+            }
+            Log.i(TAG, "WebView de vérification visible et interactive sur $origin")
+        }
+
+        /** After a successful API response, retain the session without covering CloudStream. */
+        private fun hideVerificationUi() {
             if (closed) return
             web.visibility = View.VISIBLE
             web.alpha = 0.0f
@@ -1831,26 +1855,9 @@ internal object AfterDarkBrowserCatalogue {
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                         WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
                 )
-                // Keep the window itself fully attached/renderable. Only the
-                // WebView pixels are transparent. A zero-alpha Window can be
-                // aggressively optimized by some Android/WebView builds.
                 window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-                val attributes = window.attributes
-                attributes.alpha = 1.0f
-                attributes.width = ViewGroup.LayoutParams.MATCH_PARENT
-                attributes.height = ViewGroup.LayoutParams.MATCH_PARENT
-                window.attributes = attributes
             }
-        }
-
-        private fun showVerificationUi() {
-            keepVerificationInBackground()
-            Log.i(TAG, "Vérification Cloudflare maintenue invisible en arrière-plan sur $origin")
-        }
-
-        private fun hideVerificationUi() {
-            keepVerificationInBackground()
-            Log.i(TAG, "Session validée : WebView invisible conservée en arrière-plan")
+            Log.i(TAG, "Session validée : WebView masquée mais session conservée")
         }
 
         private fun resolveTurnstileCandidateFromFrame(
@@ -1977,14 +1984,14 @@ internal object AfterDarkBrowserCatalogue {
 
         init {
             web.apply {
-                setBackgroundColor(Color.TRANSPARENT)
+                setBackgroundColor(Color.BLACK)
                 visibility = View.VISIBLE
-                alpha = 0.0f
-                isClickable = false
-                isLongClickable = false
-                isFocusable = false
-                isFocusableInTouchMode = false
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                alpha = 1.0f
+                isClickable = true
+                isLongClickable = true
+                isFocusable = true
+                isFocusableInTouchMode = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
@@ -1993,8 +2000,20 @@ internal object AfterDarkBrowserCatalogue {
                     javaScriptCanOpenWindowsAutomatically = false
                     setSupportMultipleWindows(false)
                     cacheMode = WebSettings.LOAD_DEFAULT
+                    // Pin the real Android System WebView UA once for the whole session.
+                    // This is the platform UA, not a Chrome impersonation.
+                    userAgentString = WebSettings.getDefaultUserAgent(activity)
                 }
             }
+
+            val realWebViewUserAgent = web.settings.userAgentString.orEmpty()
+            val webViewPackage = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching { WebView.getCurrentWebViewPackage()?.let { "${it.packageName}/${it.versionName}" } }
+                    .getOrNull().orEmpty()
+            } else {
+                "android<26"
+            }
+            Log.i(TAG, "WebView réelle: package=$webViewPackage UA=${realWebViewUserAgent.take(500)}")
 
             val (nativeMuted, documentMuted) = configureAudio(web)
             Log.i(TAG, "Audio WebView: natif=$nativeMuted documentStart=$documentMuted " +
@@ -2079,6 +2098,7 @@ internal object AfterDarkBrowserCatalogue {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     navigationEpoch++
                     pageReady = false
+                    mainFrameHttpErrorStatus = null
                     pending?.apply {
                         launched = false
                         responseInFlight = false
@@ -2101,8 +2121,20 @@ internal object AfterDarkBrowserCatalogue {
                     cloudflareErrorReloadInProgress.set(false)
                     if (!documentMuted) injectMute(view)
                     val uri = runCatching { Uri.parse(url) }.getOrNull()
-                    pageReady = uri?.scheme == "https" && uri.host?.lowercase() == siteHost
-                    if (pageReady) pending?.let(::launchFetch)
+                    val status = mainFrameHttpErrorStatus
+                    pageReady = status == null && uri?.scheme == "https" && uri.host?.lowercase() == siteHost
+                    if (pageReady) {
+                        pending?.let(::launchFetch)
+                    } else if (status != null) {
+                        showVerificationUi()
+                        pending?.let { p ->
+                            if (status == 403 || status == 503) {
+                                p.waitingChallenge = true
+                                p.challengeAtMs = if (p.challengeAtMs > 0L) p.challengeAtMs else SystemClock.elapsedRealtime()
+                            }
+                        }
+                        Log.w(TAG, "Navigation principale HTTP $status : page conservée visible, aucun fetch API lancé")
+                    }
                 }
 
                 override fun onReceivedError(
@@ -2117,7 +2149,11 @@ internal object AfterDarkBrowserCatalogue {
                     view: WebView?, request: WebResourceRequest?, response: WebResourceResponse?,
                 ) {
                     if (request?.isForMainFrame == true) {
-                        Log.i(TAG, "WebView navigation HTTP ${response?.statusCode}")
+                        val status = response?.statusCode ?: 0
+                        mainFrameHttpErrorStatus = status.takeIf { it > 0 }
+                        pageReady = false
+                        showVerificationUi()
+                        Log.i(TAG, "WebView navigation HTTP $status (document principal)")
                     }
                 }
             }
@@ -2129,13 +2165,11 @@ internal object AfterDarkBrowserCatalogue {
                 ): Boolean = false
             }
 
-            // Keep a full-size, measured WebView attached to an input-transparent
-            // dialog. No controls are exposed to the user and the dialog cannot
-            // be cancelled through Back/remote input.
+            // Full-screen visible verification browser for diagnostics/manual interaction.
             val root = FrameLayout(activity).apply {
-                setBackgroundColor(Color.TRANSPARENT)
-                isClickable = false
-                isFocusable = false
+                setBackgroundColor(Color.BLACK)
+                isClickable = true
+                isFocusable = true
                 addView(
                     web,
                     FrameLayout.LayoutParams(
@@ -2152,10 +2186,10 @@ internal object AfterDarkBrowserCatalogue {
                 setOnDismissListener { if (!closed) dispose() }
                 show()
                 window?.apply {
-                    setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                    setBackgroundDrawable(ColorDrawable(Color.BLACK))
                     setDimAmount(0f)
                     clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                    addFlags(
+                    clearFlags(
                         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
                     )
@@ -2165,9 +2199,9 @@ internal object AfterDarkBrowserCatalogue {
                     )
                 }
             }
-            keepVerificationInBackground()
+            showVerificationUi()
             web.loadUrl("$origin/")
-            Log.i(TAG, "WebView de vérification invisible lancée en arrière-plan sur $origin")
+            Log.i(TAG, "WebView de vérification visible lancée sur $origin")
         }
 
         private fun clearance(): String? = cookieManager.getCookie("$origin/")
@@ -2341,7 +2375,7 @@ internal object AfterDarkBrowserCatalogue {
                 p.challengeAtMs = SystemClock.elapsedRealtime()
                 showVerificationUi()
                 Log.w(TAG, "HTTP $status depuis WebView : challenge Cloudflare détecté, " +
-                    "WebView invisible + locator Turnstile v110 actif")
+                    "WebView visible pour interaction")
                 return
             }
             if (status != 0) {
