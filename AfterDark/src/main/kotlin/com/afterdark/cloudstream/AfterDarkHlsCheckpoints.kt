@@ -7,8 +7,8 @@ package com.afterdark.cloudstream
 internal object AfterDarkHlsCheckpoints {
     data class Checkpoint(val seconds: Int, val segment: String)
 
-    fun select(playlist: String, checkpointsSeconds: List<Int> = listOf(120, 600)): List<Checkpoint> {
-        if (!playlist.trimStart('\uFEFF', ' ', '\n', '\r', '\t').startsWith("#EXTM3U")) return emptyList()
+    private fun segments(playlist: String): Pair<List<Pair<Double, String>>, Double> {
+        if (!playlist.trimStart('\uFEFF', ' ', '\n', '\r', '\t').startsWith("#EXTM3U")) return emptyList<Pair<Double, String>>() to 0.0
         val lines = playlist.lineSequence().map(String::trim).filter(String::isNotBlank)
         var nextDuration: Double? = null
         var elapsed = 0.0
@@ -27,6 +27,13 @@ internal object AfterDarkHlsCheckpoints {
                 }
             }
         }
+        return segments to elapsed
+    }
+
+    fun covers(playlist: String, seconds: Int): Boolean = segments(playlist).second > seconds
+
+    fun select(playlist: String, checkpointsSeconds: List<Int> = listOf(120, 600)): List<Checkpoint> {
+        val (segments, elapsed) = segments(playlist)
         if (segments.size < 2) return emptyList()
         return checkpointsSeconds.distinct().asSequence().filter { it >= 0 && it < elapsed }
             .mapNotNull { seconds ->

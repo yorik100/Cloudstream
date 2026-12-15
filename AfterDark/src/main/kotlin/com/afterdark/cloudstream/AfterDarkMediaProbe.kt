@@ -3,6 +3,8 @@ package com.afterdark.cloudstream
 import android.util.Log
 import com.lagradost.cloudstream3.app
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URI
 
@@ -18,6 +20,7 @@ internal object AfterDarkMediaProbe {
     private const val TAG = "AfterDarkMediaProbe"
     private const val TIMEOUT_SECONDS = 12L
     private const val PREFIX_LIMIT = 8192
+    private const val PLAYLIST_LIMIT = 2 * 1024 * 1024
 
     private fun contentType(response: com.lagradost.nicehttp.NiceResponse): String =
         response.headers["Content-Type"]
@@ -30,17 +33,27 @@ internal object AfterDarkMediaProbe {
         URI(url).host.orEmpty().lowercase()
     }.getOrDefault("")
 
-    private fun readPrefix(response: com.lagradost.nicehttp.NiceResponse): ByteArray {
-        // Stream a bounded prefix even if Range is ignored or Content-Length
-        // is absent. Always close the body; bytes() would download the movie.
+    private fun readPrefix(
+        response: com.lagradost.nicehttp.NiceResponse,
+        limit: Int = PREFIX_LIMIT,
+        expandHls: Boolean = false,
+    ): ByteArray {
         return response.body?.byteStream()?.use { input ->
-            val buffer = ByteArray(PREFIX_LIMIT)
+            var buffer = ByteArray(limit)
             var count = 0
-            while (count < buffer.size) {
-                val read = input.read(buffer, count, buffer.size - count)
-                if (read < 0) break
-                if (read == 0) break
-                count += read
+            fun fill() {
+                while (count < buffer.size) {
+                    val read = input.read(buffer, count, buffer.size - count)
+                    if (read <= 0) break
+                    count += read
+                }
+            }
+            fill()
+            // A 200 response may have ignored Range. Continue the same stream
+            // when it is a playlist instead of fetching a second signed URL.
+            if (expandHls && count == limit && textPrefix(buffer).startsWith("#EXTM3U")) {
+                buffer = buffer.copyOf(PLAYLIST_LIMIT + 1)
+                fill()
             }
             buffer.copyOf(count)
         } ?: ByteArray(0)
@@ -122,6 +135,7 @@ internal object AfterDarkMediaProbe {
         media: ResolvedWebMedia,
         withRange: Boolean,
         stage: String,
+        fullPlaylist: Boolean = false,
     ): Pair<com.lagradost.nicehttp.NiceResponse, ByteArray>? {
         if (AfterDarkSourcePolicy.isDecoy(media.url)) {
             Log.w(TAG, "Probe rejeté stage=$stage host=${host(media.url)} raison=leurre")
@@ -147,7 +161,7 @@ internal object AfterDarkMediaProbe {
         }
 
         val code = response.code
-        if (code !in 200..299) {
+        if (code !in 200..299 || (fullPlaylist && code != 200)) {
             response.body?.close()
             Log.w(TAG, "Probe refusé stage=$stage host=${host(media.url)} status=$code range=$withRange")
             return null
@@ -157,10 +171,17 @@ internal object AfterDarkMediaProbe {
             return null
         }
         val prefix = try {
-            readPrefix(response)
+            runInterruptible(Dispatchers.IO) {
+                readPrefix(response, if (fullPlaylist) PLAYLIST_LIMIT + 1 else PREFIX_LIMIT,
+                    expandHls = stage == "média" && code == 200)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
+            return null
+        }
+        if (prefix.size > PLAYLIST_LIMIT || (fullPlaylist && !textPrefix(prefix).startsWith("#EXTM3U"))) {
+            Log.w(TAG, "Playlist invalide ou supérieure à 2 Mio host=${host(media.url)}")
             return null
         }
         return response to prefix
@@ -172,6 +193,9 @@ internal object AfterDarkMediaProbe {
     ): Pair<com.lagradost.nicehttp.NiceResponse, ByteArray>? =
         requestPrefix(media, withRange = true, stage = stage)
             ?: requestPrefix(media, withRange = false, stage = stage)
+
+    private suspend fun fetchPlaylist(media: ResolvedWebMedia): Pair<com.lagradost.nicehttp.NiceResponse, ByteArray>? =
+        requestPrefix(media, withRange = false, stage = "playlist complète", fullPlaylist = true)
 
     private fun resolveUrl(base: String, value: String): String? = runCatching {
         URI(base).resolve(value.trim()).toString()
@@ -212,7 +236,7 @@ internal object AfterDarkMediaProbe {
                 ?: return false
             val url = resolveUrl(media.url, relative) ?: return false
             val child = childContext(media, url)
-            val (response, bytes) = probe(child, "playlist") ?: return false
+            val (response, bytes) = fetchPlaylist(child) ?: return false
             val childText = textPrefix(bytes)
             if (!childText.startsWith("#EXTM3U")) return false
             return checkHls(child.copy(url = response.url), childText, depth + 1)
@@ -244,6 +268,10 @@ internal object AfterDarkMediaProbe {
         val vidzyCdn = hlsHost == "vidzy.cc" || hlsHost.endsWith(".vidzy.cc")
         if (vidzyCdn) {
             val checkpoints = AfterDarkHlsCheckpoints.select(text)
+            if (!lines.contains("#EXT-X-ENDLIST") && !AfterDarkHlsCheckpoints.covers(text, 600)) {
+                Log.w(TAG, "Playlist sans fin déclarée et couverture insuffisante pour vérifier 10 minutes")
+                return false
+            }
             for (point in checkpoints) {
                 val laterUrl = resolveUrl(media.url, point.segment) ?: return false
                 if (!checkResource(childContext(media, laterUrl), "segment-${point.seconds}s")) {
@@ -268,7 +296,9 @@ internal object AfterDarkMediaProbe {
             return null
         }
 
-        val (response, prefix) = probe(media, "média") ?: return null
+        val (response, prefix) = (if (media.type == "m3u8") {
+            requestPrefix(media, withRange = false, stage = "média") ?: probe(media, "média")
+        } else probe(media, "média")) ?: return null
 
         // HTTP redirects are followed during validation. Their final CDN URL
         // can be signed/short-lived (or single-use), so it is NOT a stable
@@ -276,7 +306,6 @@ internal object AfterDarkMediaProbe {
         // URL for playback: it will follow a fresh redirect on its own.
         // The effective URL is used only to resolve child playlist URIs in
         // the validation traversal.
-        val checked = childContext(media, response.url)
         if (response.url != media.url) {
             Log.i(
                 TAG,
@@ -290,7 +319,13 @@ internal object AfterDarkMediaProbe {
         val text = textPrefix(prefix)
 
         if (text.startsWith("#EXTM3U")) {
-            if (!checkHls(checked, text)) {
+            // A partial HTTP response must be replaced with a full playlist.
+            // A 200 response was already expanded in the same stream.
+            val (playlistResponse, playlistBytes) = if (response.code == 200) {
+                response to prefix
+            } else fetchPlaylist(media) ?: return null
+            val playlistContext = childContext(media, playlistResponse.url)
+            if (!checkHls(playlistContext, textPrefix(playlistBytes))) {
                 Log.w(TAG, "HLS rejeté après contrôle playlist/segment host=${host(media.url)}")
                 return null
             }

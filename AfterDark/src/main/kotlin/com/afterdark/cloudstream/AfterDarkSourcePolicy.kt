@@ -44,6 +44,10 @@ internal object AfterDarkSourcePolicy {
     private fun headerKey(headers: Map<String, String>): String = headers.entries
         .sortedBy { lower(it.key) }.joinToString("\n") { "${lower(it.key)}:${it.value}" }
 
+    fun subtitleKey(subtitle: ParsedSubtitle): List<String> = listOf(
+        subtitle.url, subtitle.language, headerKey(subtitle.headers),
+    )
+
     fun sourceKey(source: ParsedSource): List<String> = listOf(
         source.url, lower(source.provider), lower(source.service),
         lower(source.language.orEmpty()), source.quality.orEmpty(),

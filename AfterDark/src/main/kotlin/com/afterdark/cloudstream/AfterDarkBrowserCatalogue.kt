@@ -63,7 +63,7 @@ import kotlin.coroutines.Continuation
  */
 internal object AfterDarkBrowserCatalogue {
     private const val TAG = "AfterDarkBrowser"
-    private const val TIMEOUT_MS = 240_000L
+    private const val TIMEOUT_MS = AfterDarkRequestPolicy.BROWSER_TIMEOUT_MS
     private const val CHALLENGE_WAIT_MS = 170_000L
     private const val SECURITY_VERIFICATION_TIMEOUT_MS = 60_000L
     private const val MAX_PASSIVE_RETRIES = 2
@@ -211,8 +211,8 @@ internal object AfterDarkBrowserCatalogue {
         val normalized = canonicalOrigin(origin) ?: return null
         if (!allowedPath(path) || path.contains("..") || path.contains('\\') ||
             path.contains('#') || path.contains("//") || path.length > 2048) return null
-        return mutex.withLock {
-            withTimeoutOrNull(TIMEOUT_MS) {
+        return withTimeoutOrNull(TIMEOUT_MS) {
+            mutex.withLock {
                 withContext(Dispatchers.Main) {
                     suspendCancellableCoroutine<String?> { continuation ->
                         val owner = activity()
@@ -2152,7 +2152,7 @@ internal object AfterDarkBrowserCatalogue {
                 return
             }
             val now = SystemClock.elapsedRealtime()
-            val cached = cache[path]
+            val cached = if (AfterDarkRequestPolicy.canCache(path)) cache[path] else null
             if (cached != null && now - cached.timestampMs < CACHE_TTL_MS) {
                 Log.i(TAG, "Réponse catalogue réutilisée en cache (${path.substringBefore('?')})")
                 if (continuation.isActive) continuation.resume(cached.body)
@@ -2176,7 +2176,7 @@ internal object AfterDarkBrowserCatalogue {
                   const id=${p.id};
                   window.__afterdarkResponses = window.__afterdarkResponses || {};
                   delete window.__afterdarkResponses[id];
-                  fetch($quotedPath, {credentials:'include',headers:{Accept:'application/json'}})
+                  fetch($quotedPath, {credentials:'include',cache:'${if (AfterDarkRequestPolicy.canCache(p.path)) "default" else "no-store"}',headers:{Accept:'application/json,application/x-ndjson;q=0.9,*/*;q=0.8'}})
                     .then(async r=>({status:r.status,type:r.headers.get('content-type')||'',
                       mitigated:r.headers.get('cf-mitigated')||'',text:await r.text()}))
                     .then(v=>{window.__afterdarkResponses[id]=v;})
@@ -2296,8 +2296,10 @@ internal object AfterDarkBrowserCatalogue {
             if (status in 200..299 && body.isNotEmpty() && body.length <= 2_500_000 &&
                 (mime.contains("json", ignoreCase = true) || body.trimStart().startsWith("{") || body.trimStart().startsWith("["))) {
                 verified = true
-                cache[p.path] = Cached(body, SystemClock.elapsedRealtime())
-                while (cache.size > 48) cache.remove(cache.keys.first())
+                if (AfterDarkRequestPolicy.canCache(p.path)) {
+                    cache[p.path] = Cached(body, SystemClock.elapsedRealtime())
+                    while (cache.size > 48) cache.remove(cache.keys.first())
+                }
                 hideVerificationUi()
                 Log.i(TAG, "JSON reçu : HTTP $status, vérification validée et session conservée")
                 finish(p, body, keepSession = true)

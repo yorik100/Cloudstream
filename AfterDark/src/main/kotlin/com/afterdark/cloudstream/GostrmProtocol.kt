@@ -47,15 +47,17 @@ internal object GostrmProtocol {
     }
 
     /** NDJSON can include empty providers, blank lines and a final line without LF. */
-    fun parseStreams(body: String, origin: String): List<ParsedSource> = body
-        .lineSequence()
+    fun parseStreams(body: String, origin: String): List<ParsedSource> =
+        parseStreams(body.lineSequence(), origin)
+
+    fun parseStreams(lines: Sequence<String>, origin: String): List<ParsedSource> = mergeSources(lines
         .mapNotNull { line -> runCatching { JSONObject(line.trim().removePrefix("\uFEFF")) }.getOrNull() }
         .flatMap { group ->
             val provider = group.text("source") ?: return@flatMap emptySequence()
             objects(group.optJSONArray("streams")).mapNotNull { item ->
                 val url = absoluteUrl(item.text("url"), origin) ?: return@mapNotNull null
                 val type = item.text("type")?.lowercase(Locale.ROOT)
-                if (type !in setOf("hls", "mp4", "embed", "dash", "mpd")) return@mapNotNull null
+                if (type !in setOf("hls", "m3u8", "mp4", "video", "direct", "embed", "iframe", "player", "dash", "mpd")) return@mapNotNull null
                 ParsedSource(
                     group = provider,
                     provider = provider,
@@ -71,8 +73,20 @@ internal object GostrmProtocol {
                 )
             }
         }
-        .distinctBy(AfterDarkSourcePolicy::sourceKey)
-        .toList()
+    )
+
+    private fun mergeSources(sources: Sequence<ParsedSource>): List<ParsedSource> {
+        val merged = LinkedHashMap<List<String>, ParsedSource>()
+        for (source in sources) {
+            val key = AfterDarkSourcePolicy.sourceKey(source)
+            val previous = merged[key]
+            merged[key] = if (previous == null) source else previous.copy(
+                subtitles = (previous.subtitles + source.subtitles)
+                    .distinctBy(AfterDarkSourcePolicy::subtitleKey),
+            )
+        }
+        return merged.values.toList()
+    }
 
     fun parseSubtitles(array: JSONArray?, origin: String): List<ParsedSubtitle> =
         objects(array).mapNotNull { item ->
@@ -82,7 +96,7 @@ internal object GostrmProtocol {
                 url = url,
                 headers = headers(item.optJSONObject("headers")),
             )
-        }.distinctBy { it.url to it.language }.toList()
+        }.distinctBy(AfterDarkSourcePolicy::subtitleKey).toList()
 
     fun durationMinutes(value: String?): Int? {
         if (value == null) return null

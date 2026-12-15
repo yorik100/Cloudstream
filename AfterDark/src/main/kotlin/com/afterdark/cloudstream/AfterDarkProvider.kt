@@ -28,6 +28,8 @@ import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -48,7 +50,7 @@ class AfterDarkProvider : MainAPI() {
     override val usesWebView = false
     override val hasDownloadSupport = false
     override val hasChromecastSupport = false
-    override val loadLinksTimeoutMs: Long? = 210_000L
+    override val loadLinksTimeoutMs: Long? = AfterDarkRequestPolicy.LOAD_LINKS_TIMEOUT_MS
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     // Use the same TMDB portrait artwork lookup as Frembed. The GoStrm
@@ -245,6 +247,36 @@ class AfterDarkProvider : MainAPI() {
             val content = AfterDarkBrowserCatalogue.get(mainUrl, path)
             if (content != null) return content
             throw ErrorLoadingException("GoStrm : vérification Cloudflare non terminée")
+        }
+        throw ErrorLoadingException("GoStrm : HTTP ${response.code}")
+    }
+
+    /** Parse native NDJSON directly from the response reader, not a second full body String. */
+    private suspend fun apiStreams(path: String, referer: String): List<ParsedSource> {
+        val origin = mainUrl
+        val response = app.get(
+            url = "$origin$path",
+            headers = requestHeaders(origin) + mapOf("Cache-Control" to "no-cache, no-store"),
+            referer = referer,
+            cacheTime = 0,
+            timeout = 60L,
+        )
+        if (response.code in 200..299) {
+            return runInterruptible(Dispatchers.IO) {
+                response.body?.charStream()?.buffered()?.use { reader ->
+                    GostrmProtocol.parseStreams(reader.lineSequence(), origin)
+                }.orEmpty()
+            }
+        }
+        val challenge = isChallengeResponse(
+            response.code, response.okhttpResponse.header("cf-mitigated"),
+            if (response.code == 403 || response.code == 503) response.text.take(12_000) else "",
+        )
+        response.body?.close()
+        if (challenge) {
+            val body = AfterDarkBrowserCatalogue.get(origin, path)
+                ?: throw ErrorLoadingException("GoStrm : vérification non terminée")
+            return GostrmProtocol.parseStreams(body, origin)
         }
         throw ErrorLoadingException("GoStrm : HTTP ${response.code}")
     }
@@ -525,7 +557,26 @@ class AfterDarkProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val startedAt = System.nanoTime()
+        // One deadline for domain, metadata, sources and probes. Publish the
+        // completed batch even on our own timeout; never cache signed links.
+        val links = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
+        val subtitles = java.util.Collections.synchronizedList(mutableListOf<SubtitleFile>())
+        val completed = withTimeoutOrNull(AfterDarkRequestPolicy.PLAYBACK_BUDGET_MS) {
+            resolvePlayback(data, { subtitles.add(it) }, { links.add(it) })
+        }
+        if (completed == null) Log.w(PROVIDER_TAG, "Budget global de lecture atteint, publication des résultats disponibles")
+        val subtitleBatch = synchronized(subtitles) { subtitles.toList() }
+        val linkBatch = synchronized(links) { links.toList() }
+        subtitleBatch.forEach(subtitleCallback)
+        linkBatch.forEach(callback)
+        return linkBatch.isNotEmpty()
+    }
+
+    private suspend fun resolvePlayback(
+        data: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
         requireAfterDarkDomainForPlayback()
         val request = PlaybackRequest.decode(data)
             ?: throw ErrorLoadingException("Données AfterDark invalides")
@@ -533,20 +584,20 @@ class AfterDarkProvider : MainAPI() {
         val query = runCatching { GostrmProtocol.streamsQuery(request, title) }.getOrElse {
             throw ErrorLoadingException("GoStrm a renvoyé un autre titre ou épisode")
         }
-        val response = apiText("/api/streams?$query", request.watchUrl(mainUrl), 60L)
         // Signed stream URLs are fetched fresh for every playback/preload.
-        val sources = GostrmProtocol.parseStreams(response, mainUrl)
+        val sources = apiStreams("/api/streams?$query", request.watchUrl(mainUrl))
             .sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
         if (sources.isEmpty()) return false
 
         Log.i(PROVIDER_TAG, "GoStrm ${request.sessionKey}: ${sources.size} sources")
-        val seenSubtitles = HashSet<Pair<String, String>>()
+        val seenSubtitles = HashSet<List<String>>()
         suspend fun emitSubtitle(subtitle: ParsedSubtitle) {
-            if (!seenSubtitles.add(subtitle.url to subtitle.language)) return
+            if (!seenSubtitles.add(AfterDarkSourcePolicy.subtitleKey(subtitle))) return
             subtitleCallback(newSubtitleFile(subtitle.language, subtitle.url) {
                 headers = subtitle.headers
             })
         }
+        sources.forEach { source -> source.subtitles.forEach { emitSubtitle(it) } }
         // The watch page supplements streams without embedded subtitles through
         // this separate endpoint. A subtitle outage must not prevent playback.
         title.stringOrNull("imdb")?.let { imdb ->
@@ -556,8 +607,10 @@ class AfterDarkProvider : MainAPI() {
                 params["episode"] = (request.episode ?: 1).toString()
             }
             try {
-                val subtitles = apiObject("/api/subtitles?${GostrmProtocol.query(params)}", 10L)
-                GostrmProtocol.parseSubtitles(subtitles.optJSONArray("subtitles"), mainUrl)
+                val subtitles = withTimeoutOrNull(10_000L) {
+                    apiObject("/api/subtitles?${GostrmProtocol.query(params)}", 10L)
+                }
+                GostrmProtocol.parseSubtitles(subtitles?.optJSONArray("subtitles"), mainUrl)
                     .forEach { emitSubtitle(it) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -590,199 +643,193 @@ class AfterDarkProvider : MainAPI() {
             emitted = true
         }
 
-        // Keep already validated links if a slow embed consumes the remaining
-        // resolution budget. CloudStream must receive the completed result
-        // before its outer loadLinks timeout cancels the entire operation.
-        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
-        withTimeoutOrNull((200_000L - elapsedMs).coerceIn(1L, 100_000L)) {
-            for (source in sources) {
-                source.subtitles.forEach { emitSubtitle(it) }
-
-                if (!seen.add(AfterDarkSourcePolicy.sourceKey(source))) continue
-
-                Log.i(
-                    PROVIDER_TAG,
-                    "Source reçue service=${source.service} " +
-                        "catégorie=${if (AfterDarkSourcePolicy.isEmbed(source)) "Embed" else "Direct"} " +
-                        "label=${displayName(source)} " +
-                        "host=${AfterDarkMediaProbe.safeHost(source.url)} " +
-                        "type=${source.type.orEmpty()} proxied=${source.proxied}",
-                )
-
-                val type = directType(source)
-                val sourceHost = runCatching {
-                    java.net.URI(source.url).host.orEmpty().lowercase()
-                }.getOrDefault("")
-                val isEmbed = AfterDarkSourcePolicy.isEmbed(source)
-                val isKnownNativeEmbed = isEmbed && AfterDarkSourcePolicy.isKnownNative(source)
-                val sourceReferer = source.referer ?: "$mainUrl/"
-                val sourceHeaders = LinkedHashMap<String, String>(source.headers)
-                if (sourceHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
-                    sourceHeaders["User-Agent"] = apiHeaders.getValue("User-Agent")
-                }
-
-                if (!isEmbed && (type != null || source.proxied)) {
-                    val checked = validateResolvedMedia(
-                        ResolvedWebMedia(
+        // Collect every track before resolving any media, even if a later
+        // embed is slow. Parallelize only independent direct-media probes.
+        val directSources = sources.filter {
+            !AfterDarkSourcePolicy.isEmbed(it) && (directType(it) != null || it.proxied)
+        }
+        fun sourceHeaders(source: ParsedSource): Map<String, String> = LinkedHashMap(source.headers).apply {
+            if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                put("User-Agent", apiHeaders.getValue("User-Agent"))
+            }
+        }
+        for (batch in directSources.chunked(3)) {
+            val checked = java.util.concurrent.ConcurrentHashMap<Int, ResolvedWebMedia>()
+            try {
+                coroutineScope {
+                    batch.mapIndexed { index, source -> async {
+                        val media = validateResolvedMedia(ResolvedWebMedia(
                             url = source.url,
-                            referer = sourceReferer,
-                            headers = sourceHeaders,
-                            type = mediaHint(type),
-                        ),
-                    )
-
-                    if (checked != null) {
-                        emitMedia(source, checked)
-                        Log.i(
-                            PROVIDER_TAG,
-                            "Source émise service=${source.service} " +
-                                "host=${AfterDarkMediaProbe.safeHost(checked.url)} " +
-                                "type=${checked.type.orEmpty()}",
-                        )
-                    } else {
-                        Log.w(
-                            PROVIDER_TAG,
-                            "Source directe rejetée par le probe service=${source.service} " +
-                                "host=${AfterDarkMediaProbe.safeHost(source.url)}",
-                        )
-                    }
-                    continue
+                            referer = source.referer ?: "$mainUrl/",
+                            headers = sourceHeaders(source),
+                            type = mediaHint(directType(source)),
+                        ))
+                        if (media != null) checked[index] = media
+                    } }.awaitAll()
                 }
-
-                val nativePriorityEmbed = isKnownNativeEmbed
-
-                if (isEmbed) {
-                    val nativeResolved = runCatching {
-                        AfterDarkNativeEmbedResolver.resolve(
-                            source = source,
-                            referer = sourceReferer,
-                            userAgent = apiHeaders.getValue("User-Agent"),
-                        )
-                    }.onFailure {
-                        if (it is CancellationException) throw it
-                        Log.w(
-                            PROVIDER_TAG,
-                            "Résolution embed native impossible service=${source.service} host=$sourceHost",
-                            it,
-                        )
-                    }.getOrNull()
-
-                    if (nativeResolved != null) {
-                        emitMedia(source, nativeResolved)
-                        Log.i(
-                            PROVIDER_TAG,
-                            "Source native émise service=${source.service} " +
-                                "host=${AfterDarkMediaProbe.safeHost(nativeResolved.url)} " +
-                                "type=${nativeResolved.type.orEmpty()}",
-                        )
-                        continue
-                    }
-
-                    // Uqload's built-in CloudStream extractor can currently emit a
-                    // malformed pseudo-manifest. Vidzy also needs its current
-                    // decoder. For those two families, never fall back to the
-                    // generic built-in extractor after native validation failed.
-                    if (nativePriorityEmbed) {
-                        Log.w(
-                            PROVIDER_TAG,
-                            "Embed ${source.service} rejeté après validation native host=$sourceHost",
-                        )
-                        continue
-                    }
+            } finally {
+                // Preserve completed probes even if our common deadline
+                // expires while another member of this batch is still running.
+                for ((index, source) in batch.withIndex()) {
+                    seen.add(AfterDarkSourcePolicy.sourceKey(source))
+                    val media = checked[index]
+                    if (media != null) emitMedia(source, media)
                 }
+            }
+        }
+        for (source in sources) {
 
-                val extractedLinks = ArrayList<ExtractorLink>()
+            if (!seen.add(AfterDarkSourcePolicy.sourceKey(source))) continue
 
-                runCatching {
-                    loadExtractor(
-                        url = source.url,
+            Log.i(
+                PROVIDER_TAG,
+                "Source reçue service=${source.service} " +
+                    "catégorie=${if (AfterDarkSourcePolicy.isEmbed(source)) "Embed" else "Direct"} " +
+                    "label=${displayName(source)} " +
+                    "host=${AfterDarkMediaProbe.safeHost(source.url)} " +
+                    "type=${source.type.orEmpty()} proxied=${source.proxied}",
+            )
+
+            val sourceHost = runCatching {
+                java.net.URI(source.url).host.orEmpty().lowercase()
+            }.getOrDefault("")
+            val isEmbed = AfterDarkSourcePolicy.isEmbed(source)
+            val isKnownNativeEmbed = isEmbed && AfterDarkSourcePolicy.isKnownNative(source)
+            val sourceReferer = source.referer ?: "$mainUrl/"
+            val sourceHeaders = sourceHeaders(source)
+
+            val nativePriorityEmbed = isKnownNativeEmbed
+
+            if (isEmbed) {
+                val nativeResolved = runCatching {
+                    AfterDarkNativeEmbedResolver.resolve(
+                        source = source,
                         referer = sourceReferer,
-                        subtitleCallback = subtitleCallback,
-                        callback = { extractedLinks.add(it) },
+                        userAgent = apiHeaders.getValue("User-Agent"),
                     )
-                }.onFailure { if (it is CancellationException) throw it }
-
-                var extractorEmitted = false
-                for (link in extractedLinks) {
-                    if (link.url.isBlank()) {
-                        // Only the dedicated playlist link type is allowed to have
-                        // no single URL. Reject any other blank extractor result.
-                        if (link is ExtractorLinkPlayList) {
-                            callback(link)
-                            emitted = true
-                            extractorEmitted = true
-                        } else {
-                            Log.w(PROVIDER_TAG, "Lien extracteur vide rejeté service=${source.service}")
-                        }
-                        continue
-                    }
-
-                    val checked = validateResolvedMedia(
-                        ResolvedWebMedia(
-                            url = link.url,
-                            referer = link.referer,
-                            headers = link.headers,
-                            type = mediaHint(link.type),
-                        ),
-                    )
-
-                    if (checked == null) {
-                        Log.w(
-                            PROVIDER_TAG,
-                            "Lien extracteur rejeté service=${source.service} " +
-                                "host=${AfterDarkMediaProbe.safeHost(link.url)} type=${link.type}",
-                        )
-                        continue
-                    }
-
-                    link.type = extractorType(checked)
-                    link.referer = checked.referer.orEmpty()
-                    link.headers = checked.headers
-                    if (emittedMedia.add(AfterDarkSourcePolicy.mediaKey(source, checked))) {
-                        callback(link)
-                        emitted = true
-                    }
-                    extractorEmitted = true
-                }
-
-                if (extractorEmitted) {
-                    continue
-                }
-
-                // Keep playback in CloudStream. Unsupported embed pages must never
-                // be emitted as if they were direct video files.
-                if (isEmbed) {
+                }.onFailure {
+                    if (it is CancellationException) throw it
                     Log.w(
                         PROVIDER_TAG,
-                        "Embed non résolu nativement, WebView lecteur interdite: " +
-                            "service=${source.service} host=$sourceHost",
+                        "Résolution embed native impossible service=${source.service} host=$sourceHost",
+                        it,
+                    )
+                }.getOrNull()
+
+                if (nativeResolved != null) {
+                    emitMedia(source, nativeResolved)
+                    Log.i(
+                        PROVIDER_TAG,
+                        "Source native émise service=${source.service} " +
+                            "host=${AfterDarkMediaProbe.safeHost(nativeResolved.url)} " +
+                            "type=${nativeResolved.type.orEmpty()}",
                     )
                     continue
                 }
 
-                // Unknown non-embed URLs only reach the player after the same
-                // final content probe. Never expose an arbitrary HTTP page as VIDEO.
-                if (!isEmbed) {
-                    val checked = validateResolvedMedia(
-                        ResolvedWebMedia(
-                            url = source.url,
-                            referer = sourceReferer,
-                            headers = sourceHeaders,
-                            type = null,
-                        ),
+                // Uqload's built-in CloudStream extractor can currently emit a
+                // malformed pseudo-manifest. Vidzy also needs its current
+                // decoder. For those two families, never fall back to the
+                // generic built-in extractor after native validation failed.
+                if (nativePriorityEmbed) {
+                    Log.w(
+                        PROVIDER_TAG,
+                        "Embed ${source.service} rejeté après validation native host=$sourceHost",
                     )
-                    if (checked != null) {
-                        emitMedia(source, checked)
-                    } else {
-                        Log.w(
-                            PROVIDER_TAG,
-                            "URL non-embed rejetée par le probe service=${source.service} " +
-                                "host=${AfterDarkMediaProbe.safeHost(source.url)}",
-                        )
-                    }
+                    continue
                 }
             }
 
+            val extractedLinks = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
+
+            runCatching {
+                loadExtractor(
+                    url = source.url,
+                    referer = sourceReferer,
+                    subtitleCallback = subtitleCallback,
+                    callback = { extractedLinks.add(it) },
+                )
+            }.onFailure { if (it is CancellationException) throw it }
+
+            var extractorEmitted = false
+            for (link in synchronized(extractedLinks) { extractedLinks.toList() }) {
+                if (link.url.isBlank()) {
+                    // Only the dedicated playlist link type is allowed to have
+                    // no single URL. Reject any other blank extractor result.
+                    if (link is ExtractorLinkPlayList) {
+                        callback(link)
+                        emitted = true
+                        extractorEmitted = true
+                    } else {
+                        Log.w(PROVIDER_TAG, "Lien extracteur vide rejeté service=${source.service}")
+                    }
+                    continue
+                }
+
+                val checked = validateResolvedMedia(
+                    ResolvedWebMedia(
+                        url = link.url,
+                        referer = link.referer,
+                        headers = link.headers,
+                        type = mediaHint(link.type),
+                    ),
+                )
+
+                if (checked == null) {
+                    Log.w(
+                        PROVIDER_TAG,
+                        "Lien extracteur rejeté service=${source.service} " +
+                            "host=${AfterDarkMediaProbe.safeHost(link.url)} type=${link.type}",
+                    )
+                    continue
+                }
+
+                link.type = extractorType(checked)
+                link.referer = checked.referer.orEmpty()
+                link.headers = checked.headers
+                if (emittedMedia.add(AfterDarkSourcePolicy.mediaKey(source, checked))) {
+                    callback(link)
+                    emitted = true
+                }
+                extractorEmitted = true
+            }
+
+            if (extractorEmitted) {
+                continue
+            }
+
+            // Keep playback in CloudStream. Unsupported embed pages must never
+            // be emitted as if they were direct video files.
+            if (isEmbed) {
+                Log.w(
+                    PROVIDER_TAG,
+                    "Embed non résolu nativement, WebView lecteur interdite: " +
+                        "service=${source.service} host=$sourceHost",
+                )
+                continue
+            }
+
+            // Unknown non-embed URLs only reach the player after the same
+            // final content probe. Never expose an arbitrary HTTP page as VIDEO.
+            if (!isEmbed) {
+                val checked = validateResolvedMedia(
+                    ResolvedWebMedia(
+                        url = source.url,
+                        referer = sourceReferer,
+                        headers = sourceHeaders,
+                        type = null,
+                    ),
+                )
+                if (checked != null) {
+                    emitMedia(source, checked)
+                } else {
+                    Log.w(
+                        PROVIDER_TAG,
+                        "URL non-embed rejetée par le probe service=${source.service} " +
+                            "host=${AfterDarkMediaProbe.safeHost(source.url)}",
+                    )
+                }
+            }
         }
         return emitted
     }
