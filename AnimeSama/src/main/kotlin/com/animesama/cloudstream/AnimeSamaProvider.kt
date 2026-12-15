@@ -15,6 +15,7 @@ import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -67,20 +68,30 @@ class AnimeSamaProvider : MainAPI() {
         return current
     }
 
-    private suspend fun getHtml(url: String, referer: String? = null, expectedPath: String? = null): String? {
+    private data class FetchedPage(val html: String, val cookies: Map<String, String>)
+
+    private suspend fun getHtml(url: String, referer: String? = null, expectedPath: String? = null): String? =
+        getPage(url, referer, expectedPath)?.html
+
+    private suspend fun getPage(url: String, referer: String?, expectedPath: String?): FetchedPage? {
         return try {
             val response = app.get(
                 url = url, headers = AnimeSamaDomainResolver.HEADERS,
                 referer = referer ?: "$mainUrl/", timeout = 12L, cacheTime = 0,
             )
-            if (expectedPath != null && URI(response.url.toString()).path?.trimEnd('/') != expectedPath) {
-                Log.w(TAG, "Route de saison redirigée : attendu=$expectedPath " +
-                    "obtenu=${URI(response.url.toString()).path} HTTP ${response.code}")
-                return null
-            }
-            if (response.code in 200..299) response.text else {
-                Log.w(TAG, "Page HTTP ${response.code} route=${runCatching { URI(url).path }.getOrNull()}")
-                null
+            try {
+                val finalUrl = URI(response.url)
+                if (expectedPath != null && (finalUrl.path?.trimEnd('/') != expectedPath ||
+                        finalUrl.scheme != "https" || finalUrl.rawAuthority != URI(url).rawAuthority)) {
+                    Log.w(TAG, "Route de saison redirigée : $expectedPath (HTTP ${response.code})")
+                    return null
+                }
+                if (response.isSuccessful) FetchedPage(response.text, response.cookies) else {
+                    Log.w(TAG, "Page HTTP ${response.code} route=${URI(url).path}")
+                    null
+                }
+            } finally {
+                response.body.close()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -174,7 +185,7 @@ class AnimeSamaProvider : MainAPI() {
                         getHtml(origin + route, "$origin$path", route)
                     } ?: return@firstOrNull false
                     val doc = Jsoup.parse(html, "$origin$route/")
-                    doc.select("a[href]").any { link ->
+                    doc.select("a[href]:not(.hidden):not([hidden]):not([aria-disabled=true])").any { link ->
                         AnimeSamaParser.safeSeason(link.absUrl("href"), path, origin) == candidate.path
                     }
                 }
@@ -317,16 +328,18 @@ class AnimeSamaProvider : MainAPI() {
         if (!fresh) seasonCache[url]?.takeIf { now - it.at < 120_000L }?.let { return it.value }
         // Preserve the published URL first. On some deployments the trailing
         // slash variant is handled by a different route or a redirect.
-        val html = getHtml(url, "$origin/catalogue/", pagePath)
-            ?: getHtml("$url/", "$origin/catalogue/", pagePath)
-        if (html == null) {
+        val fetched = getPage(url, "$origin/catalogue/", pagePath)
+            ?: getPage("$url/", "$origin/catalogue/", pagePath)
+        if (fetched == null) {
             Log.w(TAG, "Saison inaccessible ou redirigée : $pagePath (aucun HTML exploitable)")
             return null
         }
+        val html = fetched.html
         val filmPage = pagePath.split('/').drop(3).firstOrNull()
             ?.startsWith("film", ignoreCase = true) == true
         var result = AnimeSamaParser.season(html, singleFilm = filmPage)
-        if (!result.valid || result.count == 0 || result.token.isNullOrBlank()) {
+        if (!result.hasAvailability && (!result.valid || result.count == 0 ||
+                (result.token.isNullOrBlank() && result.players.any { row -> row.any { it.id != null } }))) {
             // Some deployments split the published token and eps arrays across
             // the inline season page and one or more related same-origin scripts.
             // Parse the combined declarations, otherwise a source ID from one
@@ -366,8 +379,10 @@ class AnimeSamaProvider : MainAPI() {
                 "jetonPrésent=${!result.token.isNullOrBlank()}")
         }
         seasonCache.entries.filter { now - it.value.at >= 120_000L }.forEach { seasonCache.remove(it.key, it.value) }
-        seasonCache[url] = CachedSeason(now, result)
-        return result
+        // The CSRF value only works with the cookie set by this exact GET.
+        val metadata = result.copy(csrf = null)
+        seasonCache[url] = CachedSeason(now, metadata)
+        return if (fresh) result.copy(cookies = fetched.cookies) else metadata
     }
 
     override suspend fun load(url: String): LoadResponse {
@@ -441,13 +456,13 @@ class AnimeSamaProvider : MainAPI() {
             }
         }
         val episodes = seasons.flatMap { (edition, seasonPage) ->
-            seasonPage.players.mapIndexedNotNull { episodeIndex, row ->
+            seasonPage.players.mapIndexedNotNull { episodeIndex, _ ->
                 // Show only episodes which have explicitly declared sources,
                 // or an episode tile published by the season page. Missing
                 // tokens must not make an otherwise valid episode disappear.
-                if (row.isNotEmpty() && row.none { it.declared() }) return@mapIndexedNotNull null
+                if (!seasonPage.showEpisode(episodeIndex)) return@mapIndexedNotNull null
                 val file = edition.isFilm()
-                val number = seasonPage.episodeNumbers.getOrNull(episodeIndex) ?: episodeIndex + 1
+                val number = seasonPage.episodeNumber(episodeIndex)
                 val label = when {
                     file -> "${edition.name} · ${edition.lang.uppercase()}"
                     else -> "Épisode $number · ${edition.lang.uppercase()} · ${edition.name}"
@@ -455,7 +470,7 @@ class AnimeSamaProvider : MainAPI() {
                 newEpisode(Playback("$path/${edition.path}", episodeIndex).encode()) {
                     name = label
                     season = edition.season
-                    episode = seasonPage.episodeNumbers.getOrNull(episodeIndex) ?: episodeIndex + 1
+                    episode = number
                 }
             }
         }.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }, { it.name ?: "" }))
@@ -546,6 +561,33 @@ class AnimeSamaProvider : MainAPI() {
         } ?: emitted.get()
     }
 
+    private suspend fun emitSigned(
+        rank: Int, source: AnimeSamaPlayer.Source,
+        subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val label = "Lecteur $rank"
+        val type = when (source.type) {
+            AnimeSamaPlayer.Type.EMBED ->
+                return emitSource(source.url, label, source.referer, subtitleCallback, callback)
+            AnimeSamaPlayer.Type.HLS -> ExtractorLinkType.M3U8
+            AnimeSamaPlayer.Type.MP4 -> ExtractorLinkType.VIDEO
+        }
+        // The site's /player/media URLs have no extension. Use the format
+        // returned by the player and keep its HTTP context for the stream.
+        callback(newExtractorLink(this.name, "Anime-Sama · $label", source.url, type) {
+            referer = source.referer
+            headers = source.headers
+        })
+        for (track in source.subtitles) {
+            subtitleCallback(newSubtitleFile(track.language, track.url) {
+                if (URI(track.url).rawAuthority == URI(source.url).rawAuthority) {
+                    headers = source.headers + ("Referer" to source.referer)
+                }
+            })
+        }
+        return true
+    }
+
     override suspend fun loadLinks(
         data: String, isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
@@ -553,18 +595,38 @@ class AnimeSamaProvider : MainAPI() {
     ): Boolean {
         val playback = Playback.decode(data) ?: return false
         var origin = resolve()
-        var initial = readSeason(origin, playback.page)
+        var initial = readSeason(origin, playback.page, fresh = true)
         if (initial == null && getHtml("$origin/")?.contains("catalogue", true) != true) {
             origin = resolve(origin)
-            initial = readSeason(origin, playback.page)
+            initial = readSeason(origin, playback.page, fresh = true)
         }
         var page = initial ?: run {
             Log.w(TAG, "Lecture : page de saison introuvable ${playback.page}")
             return false
         }
-        if (page.players.getOrNull(playback.episodeIndex).isNullOrEmpty() ||
-            (page.token.isNullOrBlank() && page.players.getOrNull(playback.episodeIndex)?.any { it.id != null } == true)) {
-            page = readSeason(origin, playback.page, fresh = true) ?: return false
+        if (page.players.getOrNull(playback.episodeIndex)?.any { it.signed } == true) {
+            for (attempt in 0..1) {
+                val player = AnimeSamaPlayer(app, origin, playback.page, page)
+                when (player.play(playback.episodeIndex) { rank, source ->
+                    emitSigned(rank, source, subtitleCallback, callback)
+                }) {
+                    AnimeSamaPlayer.Result.PLAYED -> return true
+                    AnimeSamaPlayer.Result.LIMITED -> {
+                        Log.w(TAG, "Quota de lecture atteint, arrêt des essais")
+                        return false
+                    }
+                    AnimeSamaPlayer.Result.EXPIRED -> {
+                        if (attempt != 0) break
+                        page = readSeason(origin, playback.page, fresh = true) ?: return false
+                    }
+                    AnimeSamaPlayer.Result.UNAVAILABLE -> break
+                }
+            }
+            // Mixed manifests can still contain direct URLs or old lien: IDs.
+            if (page.players.getOrNull(playback.episodeIndex).orEmpty().none { it.usable(page.token) }) {
+                Log.w(TAG, "Aucun lecteur disponible pour ${playback.page} épisode=${page.episodeNumber(playback.episodeIndex)}")
+                return false
+            }
         }
         val referer = origin + playback.page + "/"
         Log.i(TAG, "Lecture ${playback.page} épisode=${playback.episodeIndex + 1}: " +

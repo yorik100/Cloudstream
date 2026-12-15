@@ -1,7 +1,6 @@
 package com.animesama.cloudstream
 
 import org.jsoup.Jsoup
-import org.jsoup.nodes.Document
 import org.json.JSONObject
 import java.net.URI
 
@@ -10,11 +9,12 @@ internal object AnimeSamaParser {
     data class Edition(val name: String, val path: String, val lang: String, val group: String, val season: Int)
     data class Work(val title: String, val description: String?, val poster: String?, val year: Int?, val editions: List<Edition>)
     data class Entry(val number: Int, val language: String, val pagePath: String, val label: String)
-    data class Player(val rank: Int, val id: String?, val url: String?, val host: String?, val removed: Boolean) {
+    data class Player(val rank: Int, val id: String?, val url: String?, val host: String?, val removed: Boolean,
+                      val signed: Boolean = false) {
         fun usable(token: String?) = !removed && (url != null || (id != null && !token.isNullOrBlank()))
         // Metadata and episode visibility must not depend on whether the
         // current session has already obtained a fresh URL-resolving token.
-        fun declared() = !removed && (url != null || id != null)
+        fun declared() = !removed && (signed || url != null || id != null)
     }
     data class SeasonPage(
         val valid: Boolean,
@@ -22,18 +22,32 @@ internal object AnimeSamaParser {
         val count: Int,
         val players: List<List<Player>>,
         val episodeNumbers: List<Int> = emptyList(),
-    )
+        val hasAvailability: Boolean = false,
+        val csrf: String? = null,
+        val cookies: Map<String, String> = emptyMap(),
+    ) {
+        fun episodeNumber(index: Int) = episodeNumbers.getOrNull(index) ?: index + 1
+
+        // A missing source in an explicit availability table is different
+        // from an older season with only a published episode list.
+        fun showEpisode(index: Int): Boolean {
+            val row = players.getOrNull(index) ?: return false
+            return row.any { it.declared() } || (row.isEmpty() && !hasAvailability)
+        }
+    }
     data class Card(val slug: String, val title: String, val poster: String?)
 
     private val slug = Regex("[a-z0-9][a-z0-9._-]{0,130}")
     private val panel = Regex("""panneauAnime\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)""")
     private val epsArray = Regex("""\b(?:(?:var|const|let)\s+|(?:window|globalThis)\s*\.\s*)?eps(\d+)\s*=\s*\[([^]]*)]""", RegexOption.DOT_MATCHES_ALL)
+    private val csrfField = Regex("""\b__PROFILE\s*=\s*\{[^{}]{0,1024}?\bcsrf\b["']?\s*:\s*["']([^"'\s]{1,512})["']""")
+    private val numberArray = Regex("""\b__EPISODE_NUMBERS\s*=\s*\[([^]]*)]""")
     // Anime-Sama's newer season pages publish the *episode list* separately
     // from eps1/eps2 (the player declarations). These calls are static page
     // data, not JS we execute. See creerListe(1, 24), newSPF("Film"), etc.
     private val episodeCall = Regex("""\b(resetListe|creerListe|newSPF|newSP|finirListe)\s*\(([^)]*)\)""")
     // Keep nulls and sparse slots so indices always refer to the original episode.
-    private val slot = Regex(""",\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|[^,]*)""")
+    private val slot = Regex(""",\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(1)\s*(?=,|$)|[^,]*)""")
     private val langs = setOf("vostfr", "vf", "vf1", "vf2", "vo", "vosteng", "va")
     private val originPattern = Regex("""https://[a-z0-9][a-z0-9.-]+(?::443)?/?""", RegexOption.IGNORE_CASE)
 
@@ -194,6 +208,8 @@ internal object AnimeSamaParser {
     }
 
     fun season(html: String, fallbackToken: String? = null, singleFilm: Boolean = false): SeasonPage {
+        val csrf = csrfField.find(html)?.groupValues?.get(1)
+        val declaredNumbers = numberArray.find(html)?.groupValues?.get(1)
         val token = Regex("""\b(?:(?:var|const|let)\s+|(?:window|globalThis)\s*\.\s*)?epsJeton\s*=\s*['\"]([^'\"]+)['\"]""")
             .find(html)?.groupValues?.getOrNull(1) ?: fallbackToken
         val metadata = Regex("""\b(?:var|const|let)\s+epsMeta\s*=\s*(\{[\s\S]*?\})\s*;""")
@@ -202,7 +218,7 @@ internal object AnimeSamaParser {
             val rank = m.groupValues[1].toIntOrNull() ?: return@mapNotNull null
             val body = m.groupValues[2].trimEnd().removeSuffix(",")
             val values = if (body.isBlank()) emptyList() else slot.findAll("," + body).map {
-                (it.groups[1]?.value ?: it.groups[2]?.value.orEmpty()).replace("\\/", "/")
+                (it.groups[1]?.value ?: it.groups[2]?.value ?: it.groups[3]?.value.orEmpty()).replace("\\/", "/")
             }.toList()
             rank to values
         }.sortedBy { it.first }.toList()
@@ -218,13 +234,22 @@ internal object AnimeSamaParser {
                 .toList()
         } else emptyList()
         val playerCount = arrays.maxOfOrNull { it.second.size } ?: if (filmPlayers.isNotEmpty()) 1 else 0
-        val published = publishedEpisodeNumbers(html, playerCount)
+        // Newer pages store reader availability in epsN and the actual
+        // episode numbers separately. Never compact a sparse list.
+        val availability = arrays.isNotEmpty() && (declaredNumbers != null || csrf != null) &&
+            arrays.all { (_, values) -> values.all { it.isBlank() || it.trim() == "1" } }
+        val published = declaredNumbers?.trim()?.removeSuffix(",")?.split(',')?.map {
+            it.trim().trim('"', '\'').toIntOrNull() ?: 0
+        }?.takeIf { it.size == playerCount && it.all { n -> n > 0 } }
+            ?: if (availability) emptyList() else publishedEpisodeNumbers(html, playerCount)
         val count = maxOf(playerCount, published.size)
         val entries = (0 until count).map { index ->
             arrays.mapNotNull { (rank, a) ->
                 val raw = a.getOrNull(index)?.trim().orEmpty()
                 if (raw.isBlank()) return@mapNotNull null
-                if (raw.startsWith("lien:") && raw.drop(5).matches(Regex("[0-9]{1,14}"))) {
+                if (raw == "1" && rank in 1..8 && (csrf != null || declaredNumbers != null)) {
+                    Player(rank, null, null, null, false, signed = true)
+                } else if (raw.startsWith("lien:") && raw.drop(5).matches(Regex("[0-9]{1,14}"))) {
                     val id = raw.drop(5)
                     val flags = metadata?.optJSONArray(id)
                     val host = flags?.optString(0)?.takeIf(String::isNotBlank)
@@ -239,7 +264,7 @@ internal object AnimeSamaParser {
             listOf(filmPlayers) + entries.drop(1)
         } else entries
         val valid = rows.any { row -> row.any { it.declared() } }
-        if (valid) return SeasonPage(true, token, count, rows, published)
+        if (valid || availability) return SeasonPage(valid, token, count, rows, published, availability, csrf)
         // Modern film/episode pages can declare their episode tiles in HTML,
         // before any player is selected. These are only a navigational index:
         // no fictitious player or media URL is invented.
