@@ -13,6 +13,11 @@ internal class AfterDarkDomainResolver {
     @Volatile
     private var cachedOrigin: String? = null
 
+    @Volatile
+    private var nativeValidatedOrigin: String? = null
+
+    fun isNativeValidated(origin: String): Boolean = nativeValidatedOrigin == origin
+
     private var lastCatalogueInvalidation = 0L
 
     @Volatile
@@ -40,6 +45,7 @@ internal class AfterDarkDomainResolver {
         }
         lastCatalogueInvalidation = now
         cachedOrigin = null
+        nativeValidatedOrigin = null
         Log.i(TAG, "Domaine invalidé après erreur catalogue")
         true
     }
@@ -378,6 +384,7 @@ internal class AfterDarkDomainResolver {
         }
         Log.i(TAG, "Domaine validé : $finalOrigin")
         cloudflareVerificationRequired = false
+        nativeValidatedOrigin = finalOrigin
         return finalOrigin
     }
 

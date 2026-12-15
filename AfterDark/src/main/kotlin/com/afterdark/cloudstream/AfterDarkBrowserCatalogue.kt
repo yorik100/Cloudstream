@@ -63,7 +63,7 @@ import kotlin.coroutines.Continuation
  */
 internal object AfterDarkBrowserCatalogue {
     private const val TAG = "AfterDarkBrowser"
-    private const val TIMEOUT_MS = AfterDarkRequestPolicy.BROWSER_TIMEOUT_MS
+    private const val TIMEOUT_MS = 240_000L
     private const val CHALLENGE_WAIT_MS = 170_000L
     private const val SECURITY_VERIFICATION_TIMEOUT_MS = 60_000L
     private const val MAX_PASSIVE_RETRIES = 2
@@ -76,6 +76,12 @@ internal object AfterDarkBrowserCatalogue {
     // is started once the host Activity has actually resumed.
     private var requestedVerificationOrigin: String? = null
     private var attemptedVerificationOrigin: String? = null
+    internal enum class CatalogueVerification { WAITING, VERIFIED, FAILED }
+    @Volatile
+    private var catalogueVerification: Pair<String, CatalogueVerification>? = null
+
+    fun catalogueVerificationState(origin: String): CatalogueVerification =
+        catalogueVerification?.takeIf { it.first == origin }?.second ?: CatalogueVerification.WAITING
     private var contextRef: WeakReference<Context>? = null
     private var lastActivity: WeakReference<Activity>? = null
     private var registeredApplication: Application? = null
@@ -124,6 +130,7 @@ internal object AfterDarkBrowserCatalogue {
             if (requestedVerificationOrigin != normalized) {
                 requestedVerificationOrigin = normalized
                 attemptedVerificationOrigin = null
+                catalogueVerification = normalized to CatalogueVerification.WAITING
             }
             Log.i(TAG, "Registre valide : vérification anticipée demandée pour $normalized")
             launchVerificationIfPossible()
@@ -150,10 +157,20 @@ internal object AfterDarkBrowserCatalogue {
                 Log.w(TAG, "Vérification anticipée : erreur", error)
                 null
             }
-            if (result != null) {
-                Log.i(TAG, "Vérification anticipée réussie : JSON films en cache")
+            // The catalogue is now TMDB; retain this existing one-time API
+            // request only as positive evidence of a valid first-party session.
+            val valid = result != null && runCatching {
+                AfterDarkCatalogue.parse(result, home = true).any { it.optString("title").isNotBlank() }
+            }.getOrDefault(false)
+            handler.post {
+                if (requestedVerificationOrigin == origin) {
+                    catalogueVerification = origin to if (valid) CatalogueVerification.VERIFIED else CatalogueVerification.FAILED
+                }
+            }
+            if (valid) {
+                Log.i(TAG, "Vérification initiale validée : catalogue TMDB autorisé")
             } else {
-                Log.w(TAG, "Vérification anticipée non aboutie")
+                Log.w(TAG, "Vérification initiale non validée : catalogue TMDB masqué")
             }
         }
     }
@@ -206,6 +223,10 @@ internal object AfterDarkBrowserCatalogue {
         path.startsWith("/api/explore/") || path.startsWith("/api/search?") ||
         path.startsWith("/api/titles/") || path.startsWith("/api/watch-title?") ||
         path.startsWith("/api/streams?") || path.startsWith("/api/subtitles?")
+
+    private fun cacheablePath(path: String): Boolean =
+        path.startsWith("/api/explore/") || path.startsWith("/api/search?") ||
+        path.startsWith("/api/titles/")
 
     suspend fun get(origin: String, path: String): String? {
         val normalized = canonicalOrigin(origin) ?: return null
@@ -2152,7 +2173,7 @@ internal object AfterDarkBrowserCatalogue {
                 return
             }
             val now = SystemClock.elapsedRealtime()
-            val cached = if (AfterDarkRequestPolicy.canCache(path)) cache[path] else null
+            val cached = if (cacheablePath(path)) cache[path] else null
             if (cached != null && now - cached.timestampMs < CACHE_TTL_MS) {
                 Log.i(TAG, "Réponse catalogue réutilisée en cache (${path.substringBefore('?')})")
                 if (continuation.isActive) continuation.resume(cached.body)
@@ -2176,7 +2197,7 @@ internal object AfterDarkBrowserCatalogue {
                   const id=${p.id};
                   window.__afterdarkResponses = window.__afterdarkResponses || {};
                   delete window.__afterdarkResponses[id];
-                  fetch($quotedPath, {credentials:'include',cache:'${if (AfterDarkRequestPolicy.canCache(p.path)) "default" else "no-store"}',headers:{Accept:'application/json,application/x-ndjson;q=0.9,*/*;q=0.8'}})
+                  fetch($quotedPath, {credentials:'include',cache:${if (cacheablePath(p.path)) "'default'" else "'no-store'"},headers:{Accept:'application/json,application/x-ndjson;q=0.9'}})
                     .then(async r=>({status:r.status,type:r.headers.get('content-type')||'',
                       mitigated:r.headers.get('cf-mitigated')||'',text:await r.text()}))
                     .then(v=>{window.__afterdarkResponses[id]=v;})
@@ -2296,7 +2317,7 @@ internal object AfterDarkBrowserCatalogue {
             if (status in 200..299 && body.isNotEmpty() && body.length <= 2_500_000 &&
                 (mime.contains("json", ignoreCase = true) || body.trimStart().startsWith("{") || body.trimStart().startsWith("["))) {
                 verified = true
-                if (AfterDarkRequestPolicy.canCache(p.path)) {
+                if (cacheablePath(p.path)) {
                     cache[p.path] = Cached(body, SystemClock.elapsedRealtime())
                     while (cache.size > 48) cache.remove(cache.keys.first())
                 }

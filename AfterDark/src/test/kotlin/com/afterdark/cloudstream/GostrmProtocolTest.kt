@@ -110,4 +110,15 @@ class GostrmProtocolTest {
         assertNull(GostrmProtocol.durationMinutes("1999"))
         assertNull(GostrmProtocol.durationMinutes("8,4/10"))
     }
+    @Test fun alternateTypesAndDuplicateSubtitlesArePreserved() {
+        val types = listOf("hls", "m3u8", "mp4", "video", "direct", "embed", "iframe", "player", "dash", "mpd")
+        val lines = types.mapIndexed { i, type ->
+            """{"source":"test","streams":[{"url":"https://cdn.example/$i","type":"$type"}]}"""
+        }
+        assertEquals(types, GostrmProtocol.parseStreamLines(lines.asSequence(), origin).map { it.type })
+        fun line(lang: String, token: String) = """{"source":"test","streams":[{"url":"https://cdn.example/video.mp4","type":"mp4","subtitles":[{"url":"/sub.vtt","lang":"$lang","headers":{"X-Context":"$token"}}]}]}"""
+        val merged = GostrmProtocol.parseStreamLines(sequenceOf(line("fr", "a"), line("en", "b"), line("fr", "c"), line("fr", "a")), origin)
+        assertEquals(1, merged.size)
+        assertEquals(3, merged.single().subtitles.size)
+    }
 }
