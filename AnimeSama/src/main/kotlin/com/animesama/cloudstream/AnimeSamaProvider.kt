@@ -73,7 +73,11 @@ class AnimeSamaProvider : MainAPI() {
                 url = url, headers = AnimeSamaDomainResolver.HEADERS,
                 referer = referer ?: "$mainUrl/", timeout = 12L, cacheTime = 0,
             )
-            if (expectedPath != null && URI(response.url.toString()).path?.trimEnd('/') != expectedPath) return null
+            if (expectedPath != null && URI(response.url.toString()).path?.trimEnd('/') != expectedPath) {
+                Log.w(TAG, "Route de saison redirigée : attendu=$expectedPath " +
+                    "obtenu=${URI(response.url.toString()).path} HTTP ${response.code}")
+                return null
+            }
             if (response.code in 200..299) response.text else {
                 Log.w(TAG, "Page HTTP ${response.code} route=${runCatching { URI(url).path }.getOrNull()}")
                 null
@@ -315,7 +319,10 @@ class AnimeSamaProvider : MainAPI() {
         // slash variant is handled by a different route or a redirect.
         val html = getHtml(url, "$origin/catalogue/", pagePath)
             ?: getHtml("$url/", "$origin/catalogue/", pagePath)
-            ?: return null
+        if (html == null) {
+            Log.w(TAG, "Saison inaccessible ou redirigée : $pagePath (aucun HTML exploitable)")
+            return null
+        }
         var result = AnimeSamaParser.season(html)
         if (!result.valid || result.count == 0) {
             // Older pages keep season arrays in a same-origin script instead
@@ -341,6 +348,8 @@ class AnimeSamaProvider : MainAPI() {
         }
         if (result.count == 0) {
             Log.w(TAG, "Page de saison sans épisodes reconnus : $pagePath " +
+                "tailleHTML=${html.length} epsVars=${Regex("""\beps[0-9]+\s*=""").findAll(html).count()} " +
+                "scripts=${Jsoup.parse(html).select("script[src]").size} " +
                 "lecteursDéclarés=${result.valid} jetonPrésent=${!result.token.isNullOrBlank()}")
             return null
         }
@@ -373,6 +382,11 @@ class AnimeSamaProvider : MainAPI() {
             .filter { selectedKey == null || it.key() == selectedKey }
             .distinctBy { it.path }
         if (editions.isEmpty()) throw ErrorLoadingException("Édition Anime-Sama introuvable")
+        // Film metadata is already known from the catalogue edition. It is a
+        // single playable work and must not disappear merely because a player
+        // script was unavailable at fiche-loading time. Video links are still
+        // resolved lazily by loadLinks(), never invented here.
+        val onlyFilmEdition = editions.size == 1 && editions[0].isFilm()
         // Use the requested real season/film URL whenever it was supplied,
         // otherwise the first published, concrete edition URL.
         val published = editions.filter { candidate ->
@@ -380,6 +394,18 @@ class AnimeSamaProvider : MainAPI() {
         }
         val responseUrl = "$origin$path/${directEditionPath ?: representative(published.ifEmpty { editions }).path}"
         val responseTitle = if (selectedKey == null) info.title else editions.first().display(info.title)
+        if (onlyFilmEdition) {
+            val edition = editions.single()
+            Log.i(TAG, "Film reconnu depuis le catalogue : $path/${edition.path} (résolution des lecteurs différée)")
+            return newMovieLoadResponse(
+                responseTitle, responseUrl, TvType.AnimeMovie,
+                Playback("$path/${edition.path}", 0).encode(),
+            ) {
+                posterUrl = info.poster
+                plot = info.description
+                year = info.year
+            }
+        }
         // Avoid opening dozens of season requests at once for very long anime.
         val seasons = editions.chunked(6).flatMap { batch ->
             coroutineScope {
@@ -390,7 +416,11 @@ class AnimeSamaProvider : MainAPI() {
                 } }.awaitAll()
             }
         }.filterNotNull()
-        if (seasons.isEmpty()) throw ErrorLoadingException("Anime-Sama : épisodes indisponibles")
+        if (seasons.isEmpty()) {
+            Log.w(TAG, "Fiche série sans manifeste : $path, éditions=${editions.map { it.path }}, " +
+                "domaine=${URI(origin).host}; aucune liste d'épisodes fiable disponible")
+            throw ErrorLoadingException("Anime-Sama : manifestes d'épisodes introuvables dans les saisons")
+        }
         val onlyFilm = seasons.all { it.first.isFilm() }
         if (onlyFilm && seasons.size == 1 && seasons.first().second.count == 1) {
             val edition = seasons.first().first
