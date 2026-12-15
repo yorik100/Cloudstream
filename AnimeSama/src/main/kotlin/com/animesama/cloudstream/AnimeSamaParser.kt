@@ -47,6 +47,37 @@ internal object AnimeSamaParser {
         return "/catalogue/${m.groupValues[1]}"
     }
 
+    /** Accept published season/film URLs as load entry points, not only title roots.
+     * Do not turn arbitrary /catalogue/... descendants into a work URL.
+     */
+    fun workForLoad(raw: String): String? {
+        workPath(raw)?.let { return it }
+        val route = runCatching { URI(raw).path }.getOrNull() ?: return null
+        val parts = route.trim('/').split('/')
+        if (parts.size < 4 || parts.first() != "catalogue") return null
+        val work = workPath("/catalogue/${parts[1]}") ?: return null
+        return work.takeIf {
+            safeSeason(route, work, "https://local.invalid")
+                ?.startsWith("scan", ignoreCase = true) == false
+        }
+    }
+
+    /** A direct edition URL can be loaded even if the title page omits it.
+     * The season page still has to exist and contain usable players.
+     */
+    fun editionForPath(relative: String): Edition? {
+        val parts = relative.trim('/').split('/')
+        if (parts.size < 2 || parts.last().lowercase() !in langs ||
+            !parts.all { slug.matches(it.lowercase()) }) return null
+        val group = parts.dropLast(1).joinToString("/")
+        if (group.startsWith("scan", ignoreCase = true)) return null
+        val seasonNumber = Regex("""saison[-_]?(\d+)""")
+            .find(group.lowercase())?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val name = if (group.startsWith("film", true)) "Film" else
+            if (seasonNumber > 0) "Saison $seasonNumber" else group.replace('-', ' ')
+        return Edition(name, relative.trim('/'), parts.last().lowercase(), group, seasonNumber)
+    }
+
     fun safeSeason(path: String, work: String, base: String): String? {
         val uri = runCatching { URI("$base$work/").resolve(path.trim()) }.getOrNull() ?: return null
         if (uri.rawAuthority != URI(base).rawAuthority || uri.scheme != "https") return null

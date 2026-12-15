@@ -127,6 +127,15 @@ class AnimeSamaProvider : MainAPI() {
         return editions
     }
 
+    /** Pick a concrete published season for a series card (prefer S1 over S2).
+     * This only changes the public URL; all matching seasons still load below.
+     */
+    private fun representative(editions: List<AnimeSamaParser.Edition>): AnimeSamaParser.Edition =
+        editions.minWithOrNull(compareBy<AnimeSamaParser.Edition> {
+            if (it.season > 0) 0 else 1
+        }.thenBy { if (it.season > 0) it.season else Int.MAX_VALUE })
+            ?: throw IllegalArgumentException("Éditions vides")
+
     private val detailsLimit = Semaphore(6)
     private fun preview(banner: String?, film: Boolean): String? {
         if (banner.isNullOrBlank()) return banner
@@ -145,7 +154,8 @@ class AnimeSamaProvider : MainAPI() {
         val title = info.title.ifBlank { fallback.title }
         val banner = info.poster ?: fallback.poster
         // Explicit links remain visible even if a player page is offline.
-        val visible = info.editions.distinctBy { it.key() }
+        val visible = info.editions.groupBy { it.key() }
+            .values.map(::representative)
         val published = visible.map { it.key() }.toSet()
         val missing = candidates(info).filter { it.key() !in published }
             .groupBy { it.key() }
@@ -167,7 +177,9 @@ class AnimeSamaProvider : MainAPI() {
             }
         } }.awaitAll().filterNotNull()
         (visible + extra).map { edition ->
-            val url = "$origin$path?edition=${edition.key()}"
+            // Real Anime-Sama URL. An internal ?edition= query is not a site route;
+            // it breaks "Ouvrir dans le navigateur" and cannot be loaded directly.
+            val url = "$origin$path/${edition.path}"
             val label = edition.display(title)
             val cover = preview(banner, edition.isFilm())
             if (edition.isFilm()) {
@@ -299,7 +311,11 @@ class AnimeSamaProvider : MainAPI() {
         val url = origin + pagePath
         val now = System.currentTimeMillis()
         if (!fresh) seasonCache[url]?.takeIf { now - it.at < 120_000L }?.let { return it.value }
-        val html = getHtml("$url/", "$origin/catalogue/", pagePath) ?: return null
+        // Preserve the published URL first. On some deployments the trailing
+        // slash variant is handled by a different route or a redirect.
+        val html = getHtml(url, "$origin/catalogue/", pagePath)
+            ?: getHtml("$url/", "$origin/catalogue/", pagePath)
+            ?: return null
         var result = AnimeSamaParser.season(html)
         if (!result.valid || result.count == 0) {
             // Compatibility fallback for older seasons. Never request every
@@ -311,7 +327,8 @@ class AnimeSamaProvider : MainAPI() {
             }
         }
         if (!result.valid) {
-            Log.w(TAG, "Page de saison sans manifest : $pagePath")
+            Log.w(TAG, "Page de saison sans lecteurs exploitables : $pagePath " +
+                "episodes=${result.count} jetonPresent=${!result.token.isNullOrBlank()}")
             return null
         }
         seasonCache.entries.filter { now - it.value.at >= 120_000L }.forEach { seasonCache.remove(it.key, it.value) }
@@ -320,16 +337,33 @@ class AnimeSamaProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val path = AnimeSamaParser.workPath(url) ?: throw ErrorLoadingException("URL Anime-Sama invalide")
+        val path = AnimeSamaParser.workForLoad(url) ?: throw ErrorLoadingException("URL Anime-Sama invalide")
         val (origin, html) = requiredPage(path)
         val info = AnimeSamaParser.title(html, origin, path)
-        if (info.editions.isEmpty()) throw ErrorLoadingException("Anime-Sama : aucune saison ou édition disponible")
-        val selected = URI(url).rawQuery?.split('&')?.firstOrNull { it.startsWith("edition=") }
+        val directEditionPath = AnimeSamaParser.safeSeason(
+            URI(url).path.orEmpty(), path, origin,
+        )
+        // Accept old saved CloudStream cards with ?edition=..., but never publish
+        // that internal query again in the search result or LoadResponse URL.
+        val legacyKey = URI(url).rawQuery?.split('&')?.firstOrNull { it.startsWith("edition=") }
             ?.substringAfter('=')
-        val editions = candidates(info).filter { selected == null || it.key() == selected }
+        val available = candidates(info)
+        val directEdition = directEditionPath?.let { route ->
+            available.firstOrNull { it.path == route }
+                ?: AnimeSamaParser.editionForPath(route)
+        }
+        val selectedKey = directEdition?.key() ?: legacyKey
+        val editions = (available + listOfNotNull(directEdition))
+            .filter { selectedKey == null || it.key() == selectedKey }
+            .distinctBy { it.path }
         if (editions.isEmpty()) throw ErrorLoadingException("Édition Anime-Sama introuvable")
-        val responseUrl = if (selected == null) "$origin$path" else "$origin$path?edition=$selected"
-        val responseTitle = if (selected == null) info.title else editions.first().display(info.title)
+        // Use the requested real season/film URL whenever it was supplied,
+        // otherwise the first published, concrete edition URL.
+        val published = editions.filter { candidate ->
+            info.editions.any { it.path == candidate.path }
+        }
+        val responseUrl = "$origin$path/${directEditionPath ?: representative(published.ifEmpty { editions }).path}"
+        val responseTitle = if (selectedKey == null) info.title else editions.first().display(info.title)
         // Avoid opening dozens of season requests at once for very long anime.
         val seasons = editions.chunked(6).flatMap { batch ->
             coroutineScope {
