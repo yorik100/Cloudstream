@@ -1,0 +1,157 @@
+package com.animesama.cloudstream
+
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.json.JSONObject
+import java.net.URI
+
+/** Own parsing of the site's published HTML and season manifests. No scripts executed. */
+internal object AnimeSamaParser {
+    data class Edition(val name: String, val path: String, val lang: String, val group: String, val season: Int)
+    data class Work(val title: String, val description: String?, val poster: String?, val year: Int?, val editions: List<Edition>)
+    data class Entry(val number: Int, val language: String, val pagePath: String, val label: String)
+    data class Player(val rank: Int, val id: String?, val url: String?, val host: String?, val removed: Boolean) {
+        fun usable(token: String?) = !removed && (url != null || (id != null && !token.isNullOrBlank()))
+    }
+    data class SeasonPage(val valid: Boolean, val token: String?, val count: Int, val players: List<List<Player>>)
+    data class Card(val slug: String, val title: String, val poster: String?)
+
+    private val slug = Regex("[a-z0-9][a-z0-9._-]{0,130}")
+    private val panel = Regex("""panneauAnime\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)""")
+    private val epsArray = Regex("""\b(?:var|const|let)\s+eps(\d+)\s*=\s*\[([^]]*)]""", RegexOption.DOT_MATCHES_ALL)
+    // Keep nulls and sparse slots so indices always refer to the original episode.
+    private val slot = Regex(""",\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|[^,]*)""")
+    private val langs = setOf("vostfr", "vf", "vf1", "vf2", "vo", "vosteng", "va")
+    private val originPattern = Regex("""https://[a-z0-9][a-z0-9.-]+(?::443)?/?""", RegexOption.IGNORE_CASE)
+
+    fun origin(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val u = runCatching { URI(raw.trim()) }.getOrNull() ?: return null
+        if (u.scheme != "https" || u.host.isNullOrBlank() || u.port !in setOf(-1, 443) ||
+            !u.userInfo.isNullOrBlank() || !u.query.isNullOrBlank() || !u.fragment.isNullOrBlank() ||
+            u.path !in listOf("", "/")) return null
+        return "https://${u.host.lowercase()}".takeIf { originPattern.matches(it) }
+    }
+
+    /** Strictly the CTA described by Referia; never ads or arbitrary links. */
+    fun referiaDomain(html: String): String? {
+        val links = Jsoup.parse(html).select("a.btn-primary[href]").filter {
+            it.text().trim().replace(Regex("\\s+"), " ").equals("Accéder à Anime-Sama", true)
+        }.mapNotNull { origin(it.attr("href")) }.distinct()
+        return links.singleOrNull()
+    }
+
+    fun workPath(raw: String): String? {
+        val path = runCatching { URI(raw).path }.getOrNull() ?: raw.substringBefore('?')
+        val m = Regex("""^/catalogue/([a-z0-9][a-z0-9._-]*)/?$""").matchEntire(path) ?: return null
+        return "/catalogue/${m.groupValues[1]}"
+    }
+
+    fun safeSeason(path: String, work: String, base: String): String? {
+        val uri = runCatching { URI("$base$work/").resolve(path.trim()) }.getOrNull() ?: return null
+        if (uri.rawAuthority != URI(base).rawAuthority || uri.scheme != "https") return null
+        val prefix = "$work/"
+        val route = uri.rawPath ?: return null
+        if (!route.startsWith(prefix)) return null
+        val parts = route.removePrefix(prefix).trimEnd('/').split('/')
+        if (parts.size < 2 || parts.last().lowercase() !in langs ||
+            !parts.all { slug.matches(it.lowercase()) }) return null
+        return parts.joinToString("/")
+    }
+
+    fun title(html: String, origin: String, path: String): Work {
+        val document = Jsoup.parse(html, origin)
+        val title = document.selectFirst("#titreOeuvre, h1, meta[property=og:title]")?.let {
+            if (it.tagName() == "meta") it.attr("content") else it.text()
+        }?.trim()?.takeIf(String::isNotBlank)
+            ?: document.title().substringBefore('|').substringBefore(" - Streaming").trim()
+        val description = document.selectFirst("#synopsisText, .oe-synopsis, meta[property=og:description]")
+            ?.let { if (it.tagName() == "meta") it.attr("content") else it.text() }
+            ?.trim()?.takeIf(String::isNotBlank)
+        val posterElement = document.selectFirst(".oe-affiche img, #afficheOeuvre img, img[src*=image.tmdb.org]")
+        val poster = listOfNotNull(posterElement?.absUrl("src"),
+            document.selectFirst("meta[property=og:image]")?.attr("content"))
+            .firstOrNull { it.startsWith("https://") && it.isNotBlank() }
+        val year = Regex("""\b(?:19|20)\d{2}\b""").find(document.selectFirst(".oe-meta")?.text().orEmpty())?.value?.toIntOrNull()
+        val entries = mutableListOf<Edition>()
+        fun add(name: String, raw: String) {
+            val season = safeSeason(raw, path, origin) ?: return
+            val language = season.substringAfterLast('/')
+            val group = season.substringBeforeLast('/')
+            if (entries.any { it.path == season }) return
+            val seasonNumber = Regex("""saison(\d+)""").find(group)?.groupValues?.get(1)?.toIntOrNull()
+                ?: 0
+            entries += Edition(name.ifBlank { group }, season, language, group, seasonNumber)
+        }
+        // Do not expose panels disabled in HTML or JavaScript comments.
+        val published = html
+            .replace(Regex("""<!--[\s\S]*?-->"""), "")
+            .replace(Regex("""/\*[\s\S]*?\*/"""), "")
+            .replace(Regex("""(?m)^\s*//.*$"""), "")
+        for (m in panel.findAll(published)) {
+            if (!m.groupValues[1].equals("nom", true)) add(m.groupValues[1], m.groupValues[2])
+        }
+        // Older editions sometimes publish real hrefs instead of panneauAnime.
+        for (el in document.select("a[href], [data-href], [data-url], option[value]")) {
+            for (key in listOf("href", "data-href", "data-url", "value")) {
+                if (el.hasAttr(key)) add(el.text(), el.attr(key))
+            }
+        }
+        return Work(title, description, poster, year, entries)
+    }
+
+    fun season(html: String, fallbackToken: String? = null): SeasonPage {
+        val token = Regex("""\b(?:var|const|let)\s+epsJeton\s*=\s*['\"]([^'\"]+)['\"]""")
+            .find(html)?.groupValues?.getOrNull(1) ?: fallbackToken
+        val metadata = Regex("""\b(?:var|const|let)\s+epsMeta\s*=\s*(\{[\s\S]*?})\s*;""")
+            .find(html)?.groupValues?.getOrNull(1)?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val arrays = epsArray.findAll(html).mapNotNull { m ->
+            val rank = m.groupValues[1].toIntOrNull() ?: return@mapNotNull null
+            val body = m.groupValues[2].trimEnd().removeSuffix(",")
+            val values = if (body.isBlank()) emptyList() else slot.findAll("," + body).map {
+                (it.groups[1]?.value ?: it.groups[2]?.value.orEmpty()).replace("\\/", "/")
+            }.toList()
+            rank to values
+        }.sortedBy { it.first }.toList()
+        val count = arrays.maxOfOrNull { it.second.size } ?: 0
+        val entries = (0 until count).map { index ->
+            arrays.mapNotNull { (rank, a) ->
+                val raw = a.getOrNull(index)?.trim().orEmpty()
+                if (raw.isBlank()) return@mapNotNull null
+                if (raw.startsWith("lien:") && raw.drop(5).matches(Regex("[0-9]{1,14}"))) {
+                    val id = raw.drop(5)
+                    val flags = metadata?.optJSONArray(id)
+                    val host = flags?.optString(0)?.takeIf(String::isNotBlank)
+                    val removed = flags?.optInt(1, 0) in setOf(1, 2)
+                    Player(rank, id, null, host, removed)
+                } else if (raw.startsWith("https://") || raw.startsWith("http://")) {
+                    Player(rank, null, raw, null, false)
+                } else null
+            }
+        }
+        val valid = entries.any { row -> row.any { it.usable(token) } }
+        return SeasonPage(valid, token, count, entries)
+    }
+
+    fun catalogue(html: String, origin: String): List<Card> {
+        val doc = Jsoup.parse(html, origin)
+        val cards = linkedMapOf<String, Card>()
+        for (a in doc.select("a[href*=/catalogue/]")) {
+            val full = a.absUrl("href")
+            val route = workPath(full) ?: continue
+            val slug = route.substringAfterLast('/')
+            val image = a.selectFirst("img")
+            val title = a.selectFirst("h2,h3,h4,.titre,.title")?.text()?.trim()
+                ?: image?.attr("alt")?.trim()?.takeIf(String::isNotBlank)
+                ?: a.text().trim().takeIf(String::isNotBlank)
+                ?: slug.replace('-', ' ')
+            val poster = listOf(image?.absUrl("data-src"), image?.absUrl("src"))
+                .firstOrNull { !it.isNullOrBlank() && it.startsWith("https://") }
+            cards.putIfAbsent(slug, Card(slug, title, poster))
+        }
+        return cards.values.toList()
+    }
+
+    fun sitemap(xml: String): List<String> = Regex("""<loc>\s*https?://[^/\s]+/catalogue/([a-z0-9][a-z0-9._-]*)/?\s*</loc>""", RegexOption.IGNORE_CASE)
+        .findAll(xml).map { it.groupValues[1].lowercase() }.distinct().toList()
+}

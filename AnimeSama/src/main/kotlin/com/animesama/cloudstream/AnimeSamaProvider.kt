@@ -1,0 +1,424 @@
+package com.animesama.cloudstream
+
+import android.util.Log
+import com.lagradost.cloudstream3.ErrorLoadingException
+import com.lagradost.cloudstream3.HomePageResponse
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.mainPageOf
+import com.lagradost.cloudstream3.newEpisode
+import com.lagradost.cloudstream3.newHomePageResponse
+import com.lagradost.cloudstream3.newMovieLoadResponse
+import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newTvSeriesLoadResponse
+import com.lagradost.cloudstream3.newTvSeriesSearchResponse
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.getQualityFromName
+import com.lagradost.cloudstream3.utils.loadExtractor
+import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import org.jsoup.Jsoup
+import java.net.URI
+import java.net.URLEncoder
+import java.text.Normalizer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+class AnimeSamaProvider : MainAPI() {
+    override var name = "Anime-Sama"
+    override var mainUrl = AnimeSamaDomainResolver.DEFAULT_ORIGIN
+    override var lang = "fr"
+    override val hasMainPage = true
+    override val usesWebView = false
+    override val hasDownloadSupport = true
+    override val hasChromecastSupport = true
+    override val supportedTypes = setOf(TvType.Anime, TvType.AnimeMovie)
+    override val mainPage = mainPageOf(
+        "catalogue" to "Catalogue Anime-Sama",
+        "recent" to "Derniers ajouts Anime-Sama",
+    )
+
+    private val domain = AnimeSamaDomainResolver()
+    private data class CachedSeason(val at: Long, val value: AnimeSamaParser.SeasonPage)
+    private val seasonCache = ConcurrentHashMap<String, CachedSeason>()
+    private var sitemapCache: Pair<Long, List<String>>? = null
+
+    internal suspend fun prepareDomain() {
+        runCatching { resolve() }.onFailure { Log.w(TAG, "Résolution initiale impossible") }
+    }
+
+    private suspend fun resolve(failed: String? = null): String {
+        val current = domain.resolve(failed)
+        if (current != mainUrl) sitemapCache = null
+        mainUrl = current
+        return current
+    }
+
+    private suspend fun getHtml(url: String, referer: String? = null, expectedPath: String? = null): String? {
+        return try {
+            val response = app.get(
+                url = url, headers = AnimeSamaDomainResolver.HEADERS,
+                referer = referer ?: "$mainUrl/", timeout = 12L, cacheTime = 0,
+            )
+            if (expectedPath != null && URI(response.url.toString()).path?.trimEnd('/') != expectedPath) return null
+            if (response.code in 200..299) response.text else {
+                Log.w(TAG, "Page HTTP ${response.code} route=${runCatching { URI(url).path }.getOrNull()}")
+                null
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "Page indisponible (${error.javaClass.simpleName})")
+            null
+        }
+    }
+
+    private suspend fun requiredPage(route: String): Pair<String, String> {
+        val first = resolve()
+        getHtml(first + route)?.let { return first to it }
+        // A missing title alone does not mean that the entire domain is down.
+        val root = getHtml("$first/")
+        if (root == null || !root.contains("catalogue", true)) {
+            val next = resolve(first)
+            getHtml(next + route)?.let { return next to it }
+        }
+        throw ErrorLoadingException("Page Anime-Sama inaccessible")
+    }
+
+    private fun searchResponse(card: AnimeSamaParser.Card, origin: String): SearchResponse =
+        newTvSeriesSearchResponse(card.title, "$origin/catalogue/${card.slug}", TvType.Anime) {
+            posterUrl = card.poster
+        }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val route = if (request.data == "recent") "/" else {
+            if (page == 1) "/catalogue/" else "/catalogue/?page=$page"
+        }
+        if (page > 1 && request.data == "recent") {
+            return newHomePageResponse(request, emptyList<SearchResponse>(), false)
+        }
+        val (origin, html) = requiredPage(route)
+        val cards = AnimeSamaParser.catalogue(html, origin)
+        if (cards.isEmpty()) throw ErrorLoadingException("Catalogue Anime-Sama : aucun titre reconnu")
+        val hasNext = request.data != "recent" &&
+            (Jsoup.parse(html).select("a[rel=next],a[href*='page=${page + 1}'],a[href*='p=${page + 1}']").isNotEmpty() || cards.size >= 24)
+        return newHomePageResponse(request, cards.map { searchResponse(it, origin) }, hasNext)
+    }
+
+    private fun normalize(text: String): String = Normalizer.normalize(text.lowercase(), Normalizer.Form.NFD)
+        .replace(Regex("[\\u0300-\\u036f]"), "").replace(Regex("[^a-z0-9]+"), " ").trim()
+
+    /** Sitemap search avoids guessing an unpublished search API. Cache to avoid crawling. */
+    private suspend fun allSlugs(origin: String): List<String> {
+        val now = System.currentTimeMillis()
+        sitemapCache?.takeIf { now - it.first < 3_600_000L }?.let { return it.second }
+        val paths = listOf("/sitemap.xml", "/sitemap_index.xml")
+        val discovered = linkedSetOf<String>()
+        for (path in paths) {
+            val xml = getHtml(origin + path) ?: continue
+            discovered += AnimeSamaParser.sitemap(xml)
+            if (discovered.isNotEmpty()) break
+            val nested = Regex("""<loc>\s*(https://[^<\s]+\.xml)\s*</loc>""", RegexOption.IGNORE_CASE)
+                .findAll(xml).map { it.groupValues[1] }.filter { runCatching { URI(it).host }.getOrNull() == URI(origin).host }
+                .take(6)
+            for (url in nested) discovered += AnimeSamaParser.sitemap(getHtml(url).orEmpty())
+            if (discovered.isNotEmpty()) break
+        }
+        val result = discovered.toList()
+        if (result.isNotEmpty()) sitemapCache = now to result
+        return result
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        if (query.isBlank()) return emptyList()
+        val origin = resolve()
+        val wanted = normalize(query)
+        // Exact-title shortcut. A direct slug is cheap and makes searches work
+        // even while the public sitemap is temporarily unavailable.
+        val directSlug = wanted.replace(' ', '-').takeIf {
+            it.length in 4..100 && it.matches(Regex("[a-z0-9-]+"))
+        }
+        if (directSlug != null) {
+            val route = "/catalogue/$directSlug"
+            val directHtml = getHtml(origin + route)
+            if (directHtml != null) {
+                val directInfo = AnimeSamaParser.title(directHtml, origin, route)
+                if (directInfo.editions.isNotEmpty()) {
+                    return listOf(searchResponse(AnimeSamaParser.Card(
+                        directSlug, directInfo.title, directInfo.poster,
+                    ), origin))
+                }
+            }
+        }
+        val slugs = allSlugs(origin)
+        val matching = slugs.filter { normalize(it.replace('-', ' ')).contains(wanted) }.take(30)
+        if (matching.isNotEmpty()) {
+            return coroutineScope {
+                matching.take(14).map { slug -> async {
+                    val route = "/catalogue/$slug"
+                    val html = getHtml(origin + route) ?: return@async AnimeSamaParser.Card(slug, slug.replace('-', ' '), null)
+                    val info = AnimeSamaParser.title(html, origin, route)
+                    AnimeSamaParser.Card(slug, info.title.ifBlank { slug.replace('-', ' ') }, info.poster)
+                } }.awaitAll().map { searchResponse(it, origin) }
+            }
+        }
+        // If a sitemap is unavailable, the published catalogue still offers a
+        // useful restricted search. Never invent results or query a random API.
+        val results = linkedMapOf<String, AnimeSamaParser.Card>()
+        for (page in 1..5) {
+            val route = if (page == 1) "/catalogue/" else "/catalogue/?page=$page"
+            val html = getHtml(origin + route) ?: break
+            for (card in AnimeSamaParser.catalogue(html, origin)) {
+                if (normalize(card.title).contains(wanted) || normalize(card.slug.replace('-', ' ')).contains(wanted))
+                    results[card.slug] = card
+            }
+            if (results.size >= 15) break
+        }
+        return results.values.take(30).map { searchResponse(it, origin) }
+    }
+
+    private data class Playback(val page: String, val episodeIndex: Int) {
+        fun encode(): String = JSONObject().put("page", page).put("episodeIndex", episodeIndex).toString()
+        companion object {
+            fun decode(raw: String): Playback? = runCatching {
+                val json = JSONObject(raw)
+                val page = json.getString("page")
+                val episode = json.getInt("episodeIndex")
+                val slug = page.split('/').getOrNull(2) ?: return@runCatching null
+                val work = AnimeSamaParser.workPath("/catalogue/$slug") ?: return@runCatching null
+                val season = AnimeSamaParser.safeSeason(page, work, "https://local.invalid") ?: return@runCatching null
+                if (page != "$work/$season" || episode < 0) null else Playback(page, episode)
+            }.getOrNull()
+        }
+    }
+
+    private suspend fun readSeason(origin: String, pagePath: String, fresh: Boolean = false): AnimeSamaParser.SeasonPage? {
+        val url = origin + pagePath
+        val now = System.currentTimeMillis()
+        if (!fresh) seasonCache[url]?.takeIf { now - it.at < 120_000L }?.let { return it.value }
+        val html = getHtml("$url/", "$origin/catalogue/", pagePath) ?: return null
+        var result = AnimeSamaParser.season(html)
+        if (!result.valid || result.count == 0) {
+            // Compatibility fallback for older seasons. Never request every
+            // episode's link: this one JS file describes the season only.
+            val legacy = getHtml("$url/episodes.js", "$url/", "$pagePath/episodes.js")
+            if (!legacy.isNullOrBlank()) {
+                val old = AnimeSamaParser.season(legacy, result.token)
+                if (old.valid) result = old
+            }
+        }
+        if (!result.valid) {
+            Log.w(TAG, "Page de saison sans manifest : $pagePath")
+            return null
+        }
+        seasonCache.entries.filter { now - it.value.at >= 120_000L }.forEach { seasonCache.remove(it.key, it.value) }
+        seasonCache[url] = CachedSeason(now, result)
+        return result
+    }
+
+    override suspend fun load(url: String): LoadResponse {
+        val path = AnimeSamaParser.workPath(url) ?: throw ErrorLoadingException("URL Anime-Sama invalide")
+        val (origin, html) = requiredPage(path)
+        val info = AnimeSamaParser.title(html, origin, path)
+        if (info.editions.isEmpty()) throw ErrorLoadingException("Anime-Sama : aucune saison ou édition disponible")
+        val editions = info.editions.toMutableList()
+        // Some titles publish only the default language on their landing page.
+        for ((group, variants) in info.editions.groupBy { it.group }) {
+            val langs = variants.map { it.lang.lowercase() }
+            val missing = when {
+                "vostfr" in langs && langs.none { it.startsWith("vf") } -> "vf"
+                "vostfr" !in langs && langs.any { it.startsWith("vf") } -> "vostfr"
+                else -> continue
+            }
+            editions += variants.first().copy(path = "$group/$missing", lang = missing)
+        }
+        // Avoid opening dozens of season requests at once for very long anime.
+        val seasons = editions.chunked(6).flatMap { batch ->
+            coroutineScope {
+                batch.map { edition -> async {
+                    val pagePath = "$path/${edition.path}"
+                    val seasonPage = withTimeoutOrNull(12_000L) { readSeason(origin, pagePath) }
+                    seasonPage?.let { edition to it }
+                } }.awaitAll()
+            }
+        }.filterNotNull()
+        if (seasons.isEmpty()) throw ErrorLoadingException("Anime-Sama : épisodes indisponibles")
+        val onlyFilm = seasons.all { it.first.group.startsWith("film") }
+        if (onlyFilm && seasons.size == 1 && seasons.first().second.count == 1) {
+            val edition = seasons.first().first
+            return newMovieLoadResponse(info.title, "$origin$path", TvType.AnimeMovie,
+                Playback("$path/${edition.path}", 0).encode()) {
+                posterUrl = info.poster
+                plot = info.description
+                year = info.year
+            }
+        }
+        val episodes = seasons.flatMap { (edition, seasonPage) ->
+            seasonPage.players.mapIndexedNotNull { episodeIndex, row ->
+                if (row.none { it.usable(seasonPage.token) }) return@mapIndexedNotNull null
+                val file = edition.group.startsWith("film")
+                val label = when {
+                    file -> "${edition.name} · ${edition.lang.uppercase()}"
+                    else -> "Épisode ${episodeIndex + 1} · ${edition.lang.uppercase()} · ${edition.name}"
+                }
+                newEpisode(Playback("$path/${edition.path}", episodeIndex).encode()) {
+                    name = label
+                    season = edition.season
+                    episode = episodeIndex + 1
+                }
+            }
+        }.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }, { it.name ?: "" }))
+        if (episodes.isEmpty()) throw ErrorLoadingException("Anime-Sama : épisodes indisponibles")
+        Log.i(TAG, "Fiche ${path.substringAfterLast('/')} : ${seasons.size} éditions, ${episodes.size} épisodes")
+        return newTvSeriesLoadResponse(info.title, "$origin$path", TvType.Anime, episodes) {
+            posterUrl = info.poster
+            plot = info.description
+            year = info.year
+        }
+    }
+
+    private fun mediaType(url: String): ExtractorLinkType? {
+        val path = runCatching { URI(url).path }.getOrNull().orEmpty()
+        return when {
+            path.endsWith(".m3u8", true) -> ExtractorLinkType.M3U8
+            path.endsWith(".mp4", true) || path.endsWith(".mkv", true) || path.endsWith(".webm", true) -> ExtractorLinkType.VIDEO
+            else -> null
+        }
+    }
+
+    private suspend fun linkFromPage(origin: String, pagePath: String, token: String, id: String): String? {
+        if (!id.matches(Regex("[0-9]{1,14}"))) return null
+        val j = URLEncoder.encode(token, "UTF-8")
+        val url = "$origin/api/lien.php?j=$j&l=$id"
+        val headers = AnimeSamaDomainResolver.HEADERS + mapOf(
+            "Accept" to "*/*",
+            "Sec-Fetch-Dest" to "empty",
+            "Sec-Fetch-Mode" to "cors",
+            "Sec-Fetch-Site" to "same-origin",
+        )
+        return try {
+            val result = app.get(url, referer = origin + pagePath, headers = headers, timeout = 10L, cacheTime = 0)
+            if (result.code == 429) return RATE_LIMIT
+            val obj = runCatching { JSONObject(result.text) }.getOrNull() ?: return null
+            when (obj.optString("erreur")) {
+                "absent" -> return null
+                "trop" -> { Log.w(TAG, "Quota du site atteint : aucun nouvel essai automatique"); return RATE_LIMIT }
+                "jeton", "expire" -> { Log.w(TAG, "Jeton de saison expiré"); return TOKEN_EXPIRED }
+                "origine" -> { Log.w(TAG, "Site : origine de lecteur refusée"); return null }
+            }
+            obj.optString("u").takeIf { it.startsWith("https://") || it.startsWith("http://") }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "Lien joueur indisponible (${error.javaClass.simpleName})")
+            null
+        }
+    }
+
+    private suspend fun emitSource(
+        source: String, label: String, referer: String,
+        subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val uri = runCatching { URI(source) }.getOrNull() ?: return false
+        if (uri.scheme !in setOf("https", "http") || uri.host.isNullOrBlank() || uri.userInfo != null) return false
+        val directType = mediaType(source)
+        if (directType != null) {
+            callback(newExtractorLink(
+                source = this.name,
+                name = "Anime-Sama · $label",
+                url = source,
+                type = directType,
+            ) {
+                this.referer = referer
+                quality = getQualityFromName(label)
+                headers = AnimeSamaDomainResolver.HEADERS
+            })
+            return true
+        }
+        val emitted = AtomicBoolean(false)
+        return withTimeoutOrNull(9_000L) {
+            try {
+                loadExtractor(source, referer, subtitleCallback) { extracted ->
+                    emitted.set(true)
+                    callback(extracted)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Extracteur $label indisponible (${error.javaClass.simpleName})")
+            }
+            emitted.get()
+        } ?: emitted.get()
+    }
+
+    override suspend fun loadLinks(
+        data: String, isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val playback = Playback.decode(data) ?: return false
+        var origin = resolve()
+        var initial = readSeason(origin, playback.page)
+        if (initial == null && getHtml("$origin/")?.contains("catalogue", true) != true) {
+            origin = resolve(origin)
+            initial = readSeason(origin, playback.page)
+        }
+        var page = initial ?: return false
+        val referer = origin + playback.page + "/"
+        val links = linkedMapOf<String, Int>()
+        var refreshed = false
+        var limited = false
+        // Resolve IDs in order, respecting quotas. Restart from the new manifest once.
+        restart@ while (true) {
+            val row = page.players.getOrNull(playback.episodeIndex).orEmpty()
+            for (player in row) {
+                if (!player.usable(page.token) || player.rank in links.values) continue
+                val url = player.url ?: run {
+                    if (limited) null else player.id?.let { id ->
+                        page.token?.let { token -> linkFromPage(origin, playback.page + "/", token, id) }
+                    }
+                } ?: continue
+                when (url) {
+                    RATE_LIMIT -> limited = true
+                    TOKEN_EXPIRED -> if (!refreshed) {
+                        refreshed = true
+                        page = readSeason(origin, playback.page, fresh = true) ?: break@restart
+                        continue@restart
+                    } else limited = true
+                    else -> links.putIfAbsent(url, player.rank)
+                }
+            }
+            break
+        }
+        val safeCallback: (ExtractorLink) -> Unit = { synchronized(callback) { callback(it) } }
+        val safeSubtitle: (SubtitleFile) -> Unit = { synchronized(subtitleCallback) { subtitleCallback(it) } }
+        var found = false
+        for (batch in links.entries.chunked(3)) {
+            val results = coroutineScope {
+                batch.map { (url, rank) -> async {
+                    val label = if (rank == 1) "Lecteur 1" else "Secours $rank"
+                    emitSource(url, label, referer, safeSubtitle, safeCallback)
+                } }.awaitAll()
+            }
+            if (results.any { it }) found = true
+        }
+        return found
+    }
+
+    private companion object {
+        const val TAG = "AnimeSamaProvider"
+        const val TOKEN_EXPIRED = "@token-expired"
+        const val RATE_LIMIT = "@rate-limited"
+    }
+}
