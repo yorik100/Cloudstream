@@ -63,8 +63,9 @@ class AnimeSamaProvider : MainAPI() {
 
     private val domain = AnimeSamaDomainResolver()
     private val sourceSessions = AnimeSamaSourceSessions<Playback, ExtractorLink, SubtitleFile>()
-    // The host can cancel loadLinks as soon as the first stream starts playing.
-    // Continue resolving the remaining readers for a bounded time independently.
+    // All candidates are buffered until the search finishes; sending the first
+    // link early makes some hosts auto-play before remaining readers resolve.
+    // Keep the worker independent of a host-side premature cancellation.
     private val sourceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private data class CachedSeason(val at: Long, val value: AnimeSamaParser.SeasonPage)
     private val seasonCache = ConcurrentHashMap<String, CachedSeason>()
@@ -634,21 +635,20 @@ class AnimeSamaProvider : MainAPI() {
                 try {
                     withTimeout(60_000L) { loadEpisodeLinks(playback, session) }
                 } catch (_: CancellationException) {
-                    // Time limit / player closed: keep already published sources.
+                    // Time limit / player closed: release only the completed batch.
                 } catch (error: Exception) {
                     Log.w(TAG, "Résolution des autres lecteurs interrompue (${error.javaClass.simpleName})")
                 } finally {
                     session.finish()
-                    Log.i(TAG, "Recherche en arrière-plan finie : ${session.acceptedRanks().size} lecteurs")
+                    Log.i(TAG, "Recherche complète, sources transmises en lot : ${session.acceptedRanks().size} lecteurs")
                 }
             }
             session.start(worker)
         }
-        // CS3D and Android accept incremental callbacks while generateLinks is
-        // still running. Keep this call alive until the bounded worker finishes;
-        // otherwise CS3D's view-model job becomes inactive and silently drops
-        // late callbacks. If the host cancels it, the bounded worker still
-        // finishes the remaining readers and caches them for the next request.
+        // Do not trigger player auto-start before all usable readers have been
+        // checked. finish() emits the entire batch of distinct reader links.
+        // If the host cancels this call, the independent worker still finishes
+        // and keeps its result available to the next loadLinks request.
         session.worker?.join()
         return session.hasSources()
     }
@@ -671,7 +671,7 @@ class AnimeSamaProvider : MainAPI() {
         }
         fun forReader(rank: Int): (ExtractorLink) -> Boolean = { link ->
             session.publish(rank, link.url, link).also {
-                if (it) Log.i(TAG, "Source ajoutée : lecteur $rank")
+                if (it) Log.i(TAG, "Source résolue (en attente du lot) : lecteur $rank")
             }
         }
         val directSlots = Semaphore(3)

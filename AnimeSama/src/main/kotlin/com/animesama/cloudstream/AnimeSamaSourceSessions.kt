@@ -1,6 +1,5 @@
 package com.animesama.cloudstream
 
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import java.net.URI
 
@@ -8,6 +7,11 @@ import java.net.URI
  * One bounded lookup for an episode, shared by successive player requests.
  * Links remain associated with their published reader rank: the same reader
  * cannot be announced twice, even if its signed URL changes during a retry.
+ *
+ * Strict all-before-play contract: collect without calling the host callbacks,
+ * then publish the complete batch when the worker finishes (or times out).
+ * Otherwise CloudStream/CS3D can auto-start and cancel its source scan after
+ * the first resolved reader, leaving the other readers unavailable.
  */
 internal class AnimeSamaSourceSessions<K, L, S>(
     private val cacheMs: Long = 120_000L,
@@ -17,7 +21,6 @@ internal class AnimeSamaSourceSessions<K, L, S>(
     private val active = LinkedHashMap<K, Session>()
 
     inner class Session internal constructor(private val key: K, private val createdAt: Long) {
-        val firstResult = CompletableDeferred<Boolean>()
         private val links = LinkedHashMap<Int, Pair<String, L>>()
         private val urls = mutableSetOf<String>()
         private val subtitles = LinkedHashMap<Pair<String, String>, S>()
@@ -38,50 +41,59 @@ internal class AnimeSamaSourceSessions<K, L, S>(
 
         fun publish(rank: Int, url: String, link: L): Boolean = synchronized(this@AnimeSamaSourceSessions) {
             val id = urlKey(url)
-            if (closed || active[key] !== this || rank in links || id in urls) return@synchronized false
+            if (closed || complete || active[key] !== this || rank in links || id in urls) return@synchronized false
             links[rank] = id to link
             urls.add(id)
-            // A closed player UI should not stop resolution of the remaining readers.
-            runCatching { linkSink?.invoke(link) }
-            firstResult.complete(true)
+            // Do not invoke the host callback yet. Its first result may cause
+            // immediate playback and cancellation of all other pending readers.
+            // Every usable link stays buffered until finish().
             true
         }
 
         fun subtitle(language: String, url: String, subtitle: S) = synchronized(this@AnimeSamaSourceSessions) {
-            if (!closed && active[key] === this) {
+            if (!closed && !complete && active[key] === this) {
                 val id = language to urlKey(url)
                 if (!subtitles.containsKey(id)) {
                     subtitles[id] = subtitle
-                    runCatching { subtitleSink?.invoke(subtitle) }
                 }
             }
         }
 
         internal fun subscribe(onLink: (L) -> Unit, onSubtitle: (S) -> Unit) {
-            // All replay and publication are under the same lock, so newly
-            // completed readers cannot race ahead of the previously cached ones.
+            // An in-flight session must not leak partial results on re-entry.
+            // Only a finished session may replay its cached batch.
             linkSink = onLink
             subtitleSink = onSubtitle
-            links.values.forEach { (_, link) -> runCatching { onLink(link) } }
-            subtitles.values.forEach { subtitle -> runCatching { onSubtitle(subtitle) } }
+            if (complete) {
+                subtitles.values.forEach { subtitle -> runCatching { onSubtitle(subtitle) } }
+                links.values.forEach { (_, link) -> runCatching { onLink(link) } }
+            }
         }
 
         internal fun isFresh() = !closed && now() - createdAt < cacheMs && (!complete || links.isNotEmpty())
 
         fun finish() = synchronized(this@AnimeSamaSourceSessions) {
+            if (closed || complete) return@synchronized
             complete = true
-            firstResult.complete(links.isNotEmpty())
-            // Drop old UI callbacks after the lookup; cached values can still
-            // be replayed to the next loadLinks invocation.
+            // Publish all completed results back-to-back, with no suspension
+            // between callbacks. Subtitles are available before the player sees
+            // the first video link. There is deliberately no early release.
+            val onLink = linkSink
+            val onSubtitle = subtitleSink
             linkSink = null
             subtitleSink = null
+            if (onSubtitle != null) {
+                subtitles.values.forEach { track -> runCatching { onSubtitle(track) } }
+            }
+            if (onLink != null) {
+                links.values.forEach { (_, link) -> runCatching { onLink(link) } }
+            }
         }
 
         internal fun stop() {
             closed = true
             linkSink = null
             subtitleSink = null
-            firstResult.complete(links.isNotEmpty())
             worker?.cancel()
         }
     }
