@@ -28,7 +28,10 @@ import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -59,7 +62,10 @@ class AnimeSamaProvider : MainAPI() {
     )
 
     private val domain = AnimeSamaDomainResolver()
-    private val sourceSessions = AnimeSamaSourceSessions<Playback>()
+    private val sourceSessions = AnimeSamaSourceSessions<Playback, ExtractorLink, SubtitleFile>()
+    // The host can cancel loadLinks as soon as the first stream starts playing.
+    // Continue resolving the remaining readers for a bounded time independently.
+    private val sourceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private data class CachedSeason(val at: Long, val value: AnimeSamaParser.SeasonPage)
     private val seasonCache = ConcurrentHashMap<String, CachedSeason>()
     private var sitemapCache: Pair<Long, List<String>>? = null
@@ -620,19 +626,35 @@ class AnimeSamaProvider : MainAPI() {
         data: String, isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
-    ): Boolean = coroutineScope {
-        val playback = Playback.decode(data) ?: return@coroutineScope false
-        val session = sourceSessions.begin(playback, currentCoroutineContext()[Job]!!)
-        try {
-            loadEpisodeLinks(playback, session, subtitleCallback, callback)
-        } finally {
-            session.close()
+    ): Boolean {
+        val playback = Playback.decode(data) ?: return false
+        val (session, created) = sourceSessions.begin(playback, callback, subtitleCallback)
+        if (created) {
+            val worker = sourceScope.launch {
+                try {
+                    withTimeout(60_000L) { loadEpisodeLinks(playback, session) }
+                } catch (_: CancellationException) {
+                    // Time limit / player closed: keep already published sources.
+                } catch (error: Exception) {
+                    Log.w(TAG, "Résolution des autres lecteurs interrompue (${error.javaClass.simpleName})")
+                } finally {
+                    session.finish()
+                    Log.i(TAG, "Recherche en arrière-plan finie : ${session.acceptedRanks().size} lecteurs")
+                }
+            }
+            session.start(worker)
         }
+        // CS3D and Android accept incremental callbacks while generateLinks is
+        // still running. Keep this call alive until the bounded worker finishes;
+        // otherwise CS3D's view-model job becomes inactive and silently drops
+        // late callbacks. If the host cancels it, the bounded worker still
+        // finishes the remaining readers and caches them for the next request.
+        session.worker?.join()
+        return session.hasSources()
     }
 
     private suspend fun loadEpisodeLinks(
-        playback: Playback, session: AnimeSamaSourceSessions<Playback>.Session,
-        subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit,
+        playback: Playback, session: AnimeSamaSourceSessions<Playback, ExtractorLink, SubtitleFile>.Session,
     ): Boolean = coroutineScope {
         var origin = resolve()
         var initial = readSeason(origin, playback.page, fresh = true)
@@ -645,12 +667,11 @@ class AnimeSamaProvider : MainAPI() {
             return@coroutineScope false
         }
         val safeSubtitle: (SubtitleFile) -> Unit = { track ->
-            session.subtitle(track.lang, track.url) { subtitleCallback(track) }
+            session.subtitle(track.lang, track.url, track)
         }
         fun forReader(rank: Int): (ExtractorLink) -> Boolean = { link ->
-            session.publish(rank, link.url) {
-                callback(link)
-                Log.i(TAG, "Source ajoutée : lecteur $rank")
+            session.publish(rank, link.url, link).also {
+                if (it) Log.i(TAG, "Source ajoutée : lecteur $rank")
             }
         }
         val directSlots = Semaphore(3)
@@ -734,8 +755,8 @@ class AnimeSamaProvider : MainAPI() {
             }
             break
         }
-        // No detached jobs: continue sending additional readers while playback
-        // starts, as long as the application keeps this loadLinks request alive.
+        // This worker is independent of the host's loadLinks job, but bounded
+        // to 60 seconds. Finish all scheduled direct extractors too.
         directJobs.forEach { it.join() }
         val count = session.acceptedRanks().size
         Log.i(TAG, "Résolution terminée : $count lecteur(s) distinct(s) pour ${playback.page} épisode=${playback.episodeIndex + 1}")

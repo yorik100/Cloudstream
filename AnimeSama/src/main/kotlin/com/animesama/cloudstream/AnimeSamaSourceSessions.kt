@@ -1,51 +1,113 @@
 package com.animesama.cloudstream
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import java.net.URI
 
-/** A result belongs to one active loadLinks call, not to the episode cache. */
-internal class AnimeSamaSourceSessions<K> {
-    private val active = mutableMapOf<K, Session>()
+/**
+ * One bounded lookup for an episode, shared by successive player requests.
+ * Links remain associated with their published reader rank: the same reader
+ * cannot be announced twice, even if its signed URL changes during a retry.
+ */
+internal class AnimeSamaSourceSessions<K, L, S>(
+    private val cacheMs: Long = 120_000L,
+    private val maxSessions: Int = 6,
+    private val now: () -> Long = System::currentTimeMillis,
+) {
+    private val active = LinkedHashMap<K, Session>()
 
-    inner class Session internal constructor(private val key: K, internal val owner: Job) {
-        private val ranks = mutableSetOf<Int>()
+    inner class Session internal constructor(private val key: K, private val createdAt: Long) {
+        val firstResult = CompletableDeferred<Boolean>()
+        private val links = LinkedHashMap<Int, Pair<String, L>>()
         private val urls = mutableSetOf<String>()
-        private val subtitles = mutableSetOf<Pair<String, String>>()
-        private fun current() = active[key] === this && owner.isActive
+        private val subtitles = LinkedHashMap<Pair<String, String>, S>()
+        private var linkSink: ((L) -> Unit)? = null
+        private var subtitleSink: ((S) -> Unit)? = null
+        private var closed = false
+        private var complete = false
+        var worker: Job? = null
+            private set
 
-        fun acceptedRanks(): Set<Int> = synchronized(this@AnimeSamaSourceSessions) { ranks.toSet() }
-        fun hasSources(): Boolean = synchronized(this@AnimeSamaSourceSessions) { ranks.isNotEmpty() }
-        fun hasRank(rank: Int): Boolean = synchronized(this@AnimeSamaSourceSessions) { rank in ranks }
+        fun start(job: Job) = synchronized(this@AnimeSamaSourceSessions) {
+            if (closed) job.cancel() else worker = job
+        }
 
-        fun publish(rank: Int, url: String, deliver: () -> Unit): Boolean = synchronized(this@AnimeSamaSourceSessions) {
+        fun acceptedRanks(): Set<Int> = synchronized(this@AnimeSamaSourceSessions) { links.keys.toSet() }
+        fun hasSources(): Boolean = synchronized(this@AnimeSamaSourceSessions) { links.isNotEmpty() }
+        fun hasRank(rank: Int): Boolean = synchronized(this@AnimeSamaSourceSessions) { rank in links }
+
+        fun publish(rank: Int, url: String, link: L): Boolean = synchronized(this@AnimeSamaSourceSessions) {
             val id = urlKey(url)
-            if (!current() || rank in ranks || id in urls) return@synchronized false
-            ranks.add(rank)
+            if (closed || active[key] !== this || rank in links || id in urls) return@synchronized false
+            links[rank] = id to link
             urls.add(id)
-            try {
-                deliver()
-                true
-            } catch (error: Throwable) {
-                ranks.remove(rank)
-                urls.remove(id)
-                throw error
+            // A closed player UI should not stop resolution of the remaining readers.
+            runCatching { linkSink?.invoke(link) }
+            firstResult.complete(true)
+            true
+        }
+
+        fun subtitle(language: String, url: String, subtitle: S) = synchronized(this@AnimeSamaSourceSessions) {
+            if (!closed && active[key] === this) {
+                val id = language to urlKey(url)
+                if (!subtitles.containsKey(id)) {
+                    subtitles[id] = subtitle
+                    runCatching { subtitleSink?.invoke(subtitle) }
+                }
             }
         }
 
-        fun subtitle(language: String, url: String, deliver: () -> Unit) = synchronized(this@AnimeSamaSourceSessions) {
-            if (current() && subtitles.add(language to urlKey(url))) deliver()
+        internal fun subscribe(onLink: (L) -> Unit, onSubtitle: (S) -> Unit) {
+            // All replay and publication are under the same lock, so newly
+            // completed readers cannot race ahead of the previously cached ones.
+            linkSink = onLink
+            subtitleSink = onSubtitle
+            links.values.forEach { (_, link) -> runCatching { onLink(link) } }
+            subtitles.values.forEach { subtitle -> runCatching { onSubtitle(subtitle) } }
         }
 
-        fun close() = synchronized(this@AnimeSamaSourceSessions) {
-            if (active[key] === this) active.remove(key)
+        internal fun isFresh() = !closed && now() - createdAt < cacheMs && (!complete || links.isNotEmpty())
+
+        fun finish() = synchronized(this@AnimeSamaSourceSessions) {
+            complete = true
+            firstResult.complete(links.isNotEmpty())
+            // Drop old UI callbacks after the lookup; cached values can still
+            // be replayed to the next loadLinks invocation.
+            linkSink = null
+            subtitleSink = null
+        }
+
+        internal fun stop() {
+            closed = true
+            linkSink = null
+            subtitleSink = null
+            firstResult.complete(links.isNotEmpty())
+            worker?.cancel()
         }
     }
 
-    fun begin(key: K, owner: Job): Session {
-        val next = Session(key, owner)
-        val previous = synchronized(this) { active.put(key, next) }
-        if (previous != null && previous.owner !== owner) previous.owner.cancel()
-        return next
+    /** Returns the existing lookup when the same episode was just reopened. */
+    fun begin(key: K, onLink: (L) -> Unit, onSubtitle: (S) -> Unit): Pair<Session, Boolean> = synchronized(this) {
+        active.entries.toList().forEach { (k, session) ->
+            if (!session.isFresh()) {
+                active.remove(k)
+                session.stop()
+            }
+        }
+        val existing = active[key]
+        if (existing != null) {
+            existing.subscribe(onLink, onSubtitle)
+            return@synchronized existing to false
+        }
+        while (active.size >= maxSessions) {
+            val oldest = active.entries.first()
+            active.remove(oldest.key)
+            oldest.value.stop()
+        }
+        val fresh = Session(key, now())
+        active[key] = fresh
+        fresh.subscribe(onLink, onSubtitle)
+        fresh to true
     }
 
     private fun urlKey(raw: String): String {
