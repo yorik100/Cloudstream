@@ -155,6 +155,47 @@ internal class AfterDarkDomainResolver {
         }
     }
 
+    /** Recheck a previously discovered origin using the ordinary HTTP client.
+     * No challenge handling, alternate identity or automatic retry here. */
+    suspend fun recheckCatalogueAccess(origin: String): Boolean = resolutionMutex.withLock {
+        if (cachedOrigin != origin) return@withLock false
+        if (nativeValidatedOrigin == origin) return@withLock true
+        val response = try {
+            app.get(
+                url = "$origin/api/explore/films",
+                headers = mapOf("Accept" to "application/json"),
+                cacheTime = 0,
+                timeout = CLASSIC_TIMEOUT_SECONDS,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            lastFailureMessage = "GoStrm : connexion impossible (${error.javaClass.simpleName})"
+            Log.w(TAG, "Nouvel essai HTTP : ${error.javaClass.simpleName}")
+            return@withLock false
+        }
+        val raw = response.okhttpResponse
+        val finalOrigin = normalizeOrigin(raw.request.url.toString())
+        val code = raw.code
+        Log.i(TAG, "Nouvel essai HTTP $code ; cf-mitigated=${raw.header("cf-mitigated").orEmpty()} ; " +
+            "cf-ray=${raw.header("cf-ray").orEmpty()}")
+        if (code !in 200..299 || finalOrigin != origin) {
+            lastFailureMessage = "GoStrm : accès non confirmé (HTTP $code)"
+            return@withLock false
+        }
+        val valid = runCatching {
+            AfterDarkCatalogue.parse(response.text, home = true).any { it.optString("title").isNotBlank() }
+        }.getOrDefault(false)
+        if (!valid) {
+            lastFailureMessage = "GoStrm : réponse de validation non reconnue"
+            return@withLock false
+        }
+        nativeValidatedOrigin = origin
+        lastFailureMessage = null
+        cloudflareVerificationRequired = false
+        true
+    }
+
     private suspend fun resolveWithClassicHttp(attempted: MutableMap<String, Boolean>): String? {
         val source = runCatching {
             app.get(
@@ -260,7 +301,7 @@ internal class AfterDarkDomainResolver {
             if (trustedFallback && previousCloudflareDenial) {
                 Log.w(TAG, "Source de secours reconnue après précédent refus Cloudflare : $normalizedCandidate")
                 cloudflareVerificationRequired = true
-                lastFailureMessage = "GoStrm : vérification Cloudflare requise (HTTP 403)"
+                lastFailureMessage = "GoStrm : accès HTTP 403 non confirmé"
                 AfterDarkBrowserCatalogue.startVerification(normalizedCandidate)
                 return normalizedCandidate
             }
@@ -319,7 +360,7 @@ internal class AfterDarkDomainResolver {
             if (cloudflareDenial) attempted[normalizedCandidate] = true
             if (trustedFallback && cloudflareDenial) {
                 cloudflareVerificationRequired = true
-                lastFailureMessage = "GoStrm : vérification Cloudflare requise (HTTP $code)"
+                lastFailureMessage = "GoStrm : accès HTTP $code non confirmé"
                 Log.w(TAG, "Source de secours reconnue, mais accès HTTP $code : $normalizedCandidate")
                 AfterDarkBrowserCatalogue.startVerification(normalizedCandidate)
                 return normalizedCandidate

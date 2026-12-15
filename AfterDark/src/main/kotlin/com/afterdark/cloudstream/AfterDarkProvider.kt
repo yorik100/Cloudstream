@@ -83,23 +83,51 @@ class AfterDarkProvider : MainAPI() {
         "series" to "Séries populaires",
     )
 
-    /** The startup resolver may return a published but not yet verified host.
-     * Do not issue another verification request for each catalogue consumer. */
-    private suspend fun catalogueOrigin(): String? {
-        val origin = ensureAfterDarkDomain() ?: return null
+    private val homeRetryMutex = Mutex()
+    private var lastHomeFailureOrigin: String? = null
+    private var lastHomeFailureAt = 0L
+
+    /** Require positive access evidence. Never return an empty catalogue for a
+     * transport failure. A later first-page load can request a regular HTTP
+     * recheck; concurrent home sections share the failure cooldown. */
+    private suspend fun catalogueOrigin(retryFromHome: Boolean = false): String {
+        val origin = ensureAfterDarkDomain() ?: throw ErrorLoadingException(
+            domainResolver.lastFailureMessage ?: "GoStrm : domaine introuvable",
+        )
         if (domainResolver.isNativeValidated(origin)) return origin
-        return withTimeoutOrNull(240_000L) {
-            while (true) {
-                val state = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
-                when (state) {
-                    AfterDarkBrowserCatalogue.CatalogueVerification.VERIFIED -> return@withTimeoutOrNull origin
-                    AfterDarkBrowserCatalogue.CatalogueVerification.FAILED -> return@withTimeoutOrNull null
-                    AfterDarkBrowserCatalogue.CatalogueVerification.WAITING -> delay(250L)
+        val state = withTimeoutOrNull(240_000L) {
+            var current = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
+            while (current == AfterDarkBrowserCatalogue.CatalogueVerification.WAITING) {
+                delay(250L)
+                current = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
+            }
+            current
+        }
+        if (state == AfterDarkBrowserCatalogue.CatalogueVerification.VERIFIED) return origin
+        if (retryFromHome && state == AfterDarkBrowserCatalogue.CatalogueVerification.FAILED) {
+            val valid = homeRetryMutex.withLock {
+                if (domainResolver.isNativeValidated(origin)) return@withLock true
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (lastHomeFailureOrigin != origin) {
+                    lastHomeFailureOrigin = origin
+                    lastHomeFailureAt = now
+                    return@withLock false
+                }
+                if (now - lastHomeFailureAt < 5_000L) return@withLock false
+                lastHomeFailureAt = now
+                try {
+                    domainResolver.recheckCatalogueAccess(origin)
+                } finally {
+                    lastHomeFailureAt = android.os.SystemClock.elapsedRealtime()
                 }
             }
-            @Suppress("UNREACHABLE_CODE")
-            null
+            if (valid) return origin
         }
+        val reason = domainResolver.lastFailureMessage
+            ?: AfterDarkBrowserCatalogue.catalogueFailureMessage(origin)
+            ?: if (state == null) "GoStrm : délai de vérification dépassé"
+               else "GoStrm : accès non confirmé"
+        throw ErrorLoadingException(reason)
     }
 
     private fun JSONObject.stringOrNull(key: String): String? =
@@ -223,7 +251,7 @@ class AfterDarkProvider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (page !in 1..500) return newHomePageResponse(request, emptyList<SearchResponse>(), false)
-        val origin = catalogueOrigin() ?: return newHomePageResponse(request, emptyList<SearchResponse>(), false)
+        val origin = catalogueOrigin(retryFromHome = page == 1)
         val type = if (request.data == "series") "tv" else "movie"
         val data = homeRequests.get("$type:$page") {
             tmdbObject("$type/popular", mapOf("page" to page.toString()))
@@ -235,7 +263,7 @@ class AfterDarkProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         if (query.isBlank()) return emptyList()
-        val origin = catalogueOrigin() ?: return emptyList()
+        val origin = catalogueOrigin()
         val data = tmdbObject("search/multi", mapOf("query" to query.trim(), "page" to "1"))
         val results = data.optJSONArray("results") ?: throw ErrorLoadingException("TMDB : recherche invalide")
         // Exclude people (not playable media), not titles absent from GoStrm.
@@ -243,7 +271,7 @@ class AfterDarkProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val origin = catalogueOrigin() ?: throw ErrorLoadingException("GoStrm : domaine non validé")
+        val origin = catalogueOrigin()
         val path = runCatching { URI(url).path }.getOrNull().orEmpty()
         val match = Regex("""/(?:watch|title)/(movie|tv)-(\d+)/?$""").matchEntire(path)
             ?: throw ErrorLoadingException("URL AfterDark invalide")

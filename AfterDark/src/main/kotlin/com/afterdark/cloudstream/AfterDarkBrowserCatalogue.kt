@@ -82,6 +82,11 @@ internal object AfterDarkBrowserCatalogue {
 
     fun catalogueVerificationState(origin: String): CatalogueVerification =
         catalogueVerification?.takeIf { it.first == origin }?.second ?: CatalogueVerification.WAITING
+    @Volatile
+    private var catalogueFailure: Pair<String, String>? = null
+
+    fun catalogueFailureMessage(origin: String): String? =
+        catalogueFailure?.takeIf { it.first == origin }?.second
     private var contextRef: WeakReference<Context>? = null
     private var lastActivity: WeakReference<Activity>? = null
     private var registeredApplication: Application? = null
@@ -131,6 +136,7 @@ internal object AfterDarkBrowserCatalogue {
                 requestedVerificationOrigin = normalized
                 attemptedVerificationOrigin = null
                 catalogueVerification = normalized to CatalogueVerification.WAITING
+                catalogueFailure = null
             }
             Log.i(TAG, "Registre valide : vérification anticipée demandée pour $normalized")
             launchVerificationIfPossible()
@@ -2339,6 +2345,9 @@ internal object AfterDarkBrowserCatalogue {
                 return
             }
             if (status != 0) {
+                if (p.path == "/api/explore/films") {
+                    catalogueFailure = origin to "GoStrm : accès refusé ou indisponible (HTTP $status)"
+                }
                 Log.w(TAG, "WebView JSON indisponible HTTP $status (aucune relance en boucle)")
                 finish(p, null, keepSession = verified)
                 return
