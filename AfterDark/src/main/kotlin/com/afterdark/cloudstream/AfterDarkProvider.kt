@@ -82,18 +82,13 @@ class AfterDarkProvider : MainAPI() {
         "series" to "Séries populaires",
     )
 
-    private val homeRetryMutex = Mutex()
-    private var lastHomeFailureOrigin: String? = null
-    private var lastHomeFailureAt = 0L
-
-    /** Require positive access evidence. Never return an empty catalogue for a
-     * transport failure. A later first-page load can request a regular HTTP
-     * recheck; concurrent home sections share the failure cooldown. */
+    /** Require positive browser-session evidence. Domain discovery never probes
+     * the GoStrm origin with the native HTTP client. */
     private suspend fun catalogueOrigin(retryFromHome: Boolean = false): String {
+        @Suppress("UNUSED_VARIABLE") val retryRequested = retryFromHome
         val origin = ensureAfterDarkDomain() ?: throw ErrorLoadingException(
             domainResolver.lastFailureMessage ?: "GoStrm : domaine introuvable",
         )
-        if (domainResolver.isNativeValidated(origin)) return origin
         val state = withTimeoutOrNull(240_000L) {
             var current = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
             while (current == AfterDarkBrowserCatalogue.CatalogueVerification.WAITING) {
@@ -103,25 +98,6 @@ class AfterDarkProvider : MainAPI() {
             current
         }
         if (state == AfterDarkBrowserCatalogue.CatalogueVerification.VERIFIED) return origin
-        if (retryFromHome && state == AfterDarkBrowserCatalogue.CatalogueVerification.FAILED) {
-            val valid = homeRetryMutex.withLock {
-                if (domainResolver.isNativeValidated(origin)) return@withLock true
-                val now = android.os.SystemClock.elapsedRealtime()
-                if (lastHomeFailureOrigin != origin) {
-                    lastHomeFailureOrigin = origin
-                    lastHomeFailureAt = now
-                    return@withLock false
-                }
-                if (now - lastHomeFailureAt < 5_000L) return@withLock false
-                lastHomeFailureAt = now
-                try {
-                    domainResolver.recheckCatalogueAccess(origin)
-                } finally {
-                    lastHomeFailureAt = android.os.SystemClock.elapsedRealtime()
-                }
-            }
-            if (valid) return origin
-        }
         val reason = domainResolver.lastFailureMessage
             ?: AfterDarkBrowserCatalogue.catalogueFailureMessage(origin)
             ?: if (state == null) "GoStrm : délai de vérification dépassé"
