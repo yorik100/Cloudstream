@@ -1,22 +1,29 @@
 package com.afterdark.cloudstream
 
 import android.app.Activity
+import android.app.Dialog
 import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import android.view.KeyEvent
+import android.view.Gravity
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.widget.FrameLayout
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -24,7 +31,10 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -40,20 +50,21 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.Continuation
 
 /**
- * The browser handles the site's normal Cloudflare verification, and makes
- * same-origin catalogue requests using the verified session. The video player
- * remains native. The browser stays attached behind the host UI at alpha=0,
- * without any foreground dialog, focus, touch input or audio. Successful
- * JSON requests keep the browser alive for subsequent API calls.
+ * The browser handles the site's Cloudflare verification on the published
+ * AfterDark/GoStrm home page, then makes same-origin catalogue requests using
+ * the verified session. The video player remains native.
  *
- * A challenge requiring human interaction cannot be completed in this
- * non-interactive mode. We time out instead of opening UI or looping.
- * No automatic challenge clicks, token generation or external proxy are used.
+ * While Cloudflare verification is pending, the first-party WebView is shown
+ * full-screen. The v110 deep Turnstile locator is installed at document start
+ * in every frame, including the cross-origin Cloudflare frame. It resolves the
+ * rendered checkbox geometry and relays a native Android touch to the WebView.
+ * Once a real JSON API response succeeds, the same browser session is kept
+ * alive invisibly for subsequent catalogue/title requests.
  */
 internal object AfterDarkBrowserCatalogue {
     private const val TAG = "AfterDarkBrowser"
-    private const val TIMEOUT_MS = 29_000L
-    private const val CHALLENGE_WAIT_MS = 14_000L
+    private const val TIMEOUT_MS = 180_000L
+    private const val CHALLENGE_WAIT_MS = 170_000L
     private const val MAX_PASSIVE_RETRIES = 2
     private const val POLL_MS = 350L
     private const val CACHE_TTL_MS = 120_000L
@@ -103,7 +114,8 @@ internal object AfterDarkBrowserCatalogue {
     /**
      * Called immediately when the directory has confirmed the GoStrm origin
      * but the native HTTP probe has hit a genuine Cloudflare challenge.
-     * Never blocks the resolver or opens foreground UI.
+     * The resolver remains asynchronous; the verification WebView itself is
+     * deliberately promoted to a visible full-screen dialog.
      */
     fun startVerification(origin: String) {
         val normalized = canonicalOrigin(origin) ?: return
@@ -140,7 +152,7 @@ internal object AfterDarkBrowserCatalogue {
             if (result != null) {
                 Log.i(TAG, "Vérification anticipée réussie : JSON films en cache")
             } else {
-                Log.w(TAG, "Vérification anticipée non aboutie ; aucune relance automatique")
+                Log.w(TAG, "Vérification anticipée non aboutie")
             }
         }
     }
@@ -204,7 +216,7 @@ internal object AfterDarkBrowserCatalogue {
                     suspendCancellableCoroutine<String?> { continuation ->
                         val owner = activity()
                         if (owner == null) {
-                            Log.w(TAG, "Aucune activité CloudStream utilisable pour la WebView en arrière-plan")
+                            Log.w(TAG, "Aucune activité CloudStream utilisable pour la WebView de vérification")
                             continuation.resume(null)
                             return@suspendCancellableCoroutine
                         }
@@ -222,7 +234,7 @@ internal object AfterDarkBrowserCatalogue {
                             }
                             requested.request(path, continuation)
                         } catch (error: Exception) {
-                            Log.w(TAG, "Création de la WebView invisible impossible", error)
+                            Log.w(TAG, "Création de la WebView de vérification impossible", error)
                             if (continuation.isActive) continuation.resume(null)
                         }
                     }
@@ -274,6 +286,1403 @@ internal object AfterDarkBrowserCatalogue {
             document.addEventListener('DOMContentLoaded', install, {once:true});
           else install();
           setInterval(() => scan(document), 750);
+        })();
+    """.trimIndent()
+
+    private val turnstileDocumentStartScript = """
+        (() => {
+          // -------------------------------------------------
+          // Passive Cloudflare/Turnstile error watcher.
+          //
+          // This is the ONLY thing that can request a verification
+          // page reload. Merely seeing a checkbox never reloads.
+          // -------------------------------------------------
+          if (!window.__afterdarkCloudflareErrorWatcher) {
+            window.__afterdarkCloudflareErrorWatcher = true;
+          
+            const extractCloudflareCode = value => {
+              if (value == null) return null;
+          
+              let text;
+              if (value instanceof Error) {
+                text =
+                  String(value.name || "") +
+                  " " +
+                  String(value.message || "");
+              } else if (typeof value === "string") {
+                text = value;
+              } else {
+                try {
+                  text = JSON.stringify(value);
+                } catch (_) {
+                  text = String(value);
+                }
+              }
+          
+              const match = text.match(/\b(\d{6})\b/);
+              return match ? match[1] : null;
+            };
+          
+            const reportCloudflareError = (
+              code,
+              source,
+              details
+            ) => {
+              let serialized = "";
+          
+              if (typeof details === "string") {
+                serialized = details;
+              } else {
+                try {
+                  serialized = JSON.stringify(details);
+                } catch (_) {
+                  serialized = String(details || "");
+                }
+              }
+          
+              try {
+                window.AfterDarkNative.cloudflareError(
+                  String(code || ""),
+                  String(source || ""),
+                  serialized.slice(0, 2000)
+                );
+              } catch (_) {}
+            };
+          
+            window.addEventListener("error", event => {
+              if (event instanceof ErrorEvent) {
+                const text = [
+                  event.message,
+                  event.error && event.error.message,
+                  event.filename
+                ].filter(Boolean).join(" ");
+          
+                const looksLikeTurnstile =
+                  /cloudflare\s*turnstile/i.test(text) ||
+                  /challenges\.cloudflare\.com/i.test(text);
+          
+                const code = extractCloudflareCode(text);
+          
+                if (looksLikeTurnstile && code) {
+                  reportCloudflareError(
+                    code,
+                    "window.error",
+                    text
+                  );
+                }
+          
+                return;
+              }
+          
+              const target = event.target;
+              const src =
+                (target && (target.src || target.href)) || "";
+          
+              if (
+                typeof src === "string" &&
+                src.includes("challenges.cloudflare.com")
+              ) {
+                reportCloudflareError(
+                  "RESOURCE_LOAD_ERROR",
+                  "resource-error",
+                  src
+                );
+              }
+            }, true);
+          
+            window.addEventListener(
+              "unhandledrejection",
+              event => {
+                const reason = event.reason;
+                const text =
+                  reason instanceof Error
+                    ? String(reason.name || "Error") +
+                      ": " +
+                      String(reason.message || "")
+                    : String(reason);
+          
+                const code = extractCloudflareCode(text);
+          
+                if (
+                  code &&
+                  /cloudflare|turnstile/i.test(text)
+                ) {
+                  reportCloudflareError(
+                    code,
+                    "unhandledrejection",
+                    text
+                  );
+                }
+              }
+            );
+          
+            window.addEventListener("message", event => {
+              if (
+                event.origin !==
+                "https://challenges.cloudflare.com"
+              ) {
+                return;
+              }
+          
+              const code =
+                extractCloudflareCode(event.data);
+          
+              if (code) {
+                reportCloudflareError(
+                  code,
+                  "cloudflare-postMessage",
+                  event.data
+                );
+              }
+            });
+          }
+          
+          // -------------------------------------------------
+          // Deep Turnstile locator + Android bridge relay.
+          //
+          // No cross-frame postMessage is used here.
+          //
+          // Flow:
+          // Cloudflare frame finds control -> Android bridge ->
+          // main frame resolves the Cloudflare iframe rectangle ->
+          // Android dispatches the real WebView touch.
+          // -------------------------------------------------
+          if (!window.__afterdarkTrustedTurnstileLocator) {
+            window.__afterdarkTrustedTurnstileLocator = true;
+          
+            const turnstileRoots = new Set();
+            const turnstileLastRequest =
+              new WeakMap();
+          
+            turnstileRoots.add(document);
+          
+            const turnstileDebug = message => {
+              try {
+                window.AfterDarkNative.turnstileDebug(
+                  String(message || "")
+                );
+              } catch (_) {}
+            };
+          
+            const currentTurnstileHost = () => {
+              try {
+                return String(
+                  location.hostname || ""
+                ).toLowerCase();
+              } catch (_) {
+                return "";
+              }
+            };
+          
+            const isCloudflareTurnstileFrame = () =>
+              currentTurnstileHost() ===
+                "challenges.cloudflare.com";
+          
+            turnstileDebug(
+              "LOCATOR CHARGE frame=" +
+              String(location.href || "")
+            );
+          
+            /*
+             * Log what Chromium actually generates from the
+             * native WebView touch.
+             */
+            if (isCloudflareTurnstileFrame()) {
+              for (
+                const eventName of [
+                  "pointerdown",
+                  "pointerup",
+                  "mousedown",
+                  "mouseup",
+                  "click"
+                ]
+              ) {
+                window.addEventListener(
+                  eventName,
+                  event => {
+                    if (!event) return;
+          
+                    const target =
+                      event.target || null;
+          
+                    turnstileDebug(
+                      "EVENT " +
+                      eventName +
+                      " isTrusted=" +
+                      String(
+                        event.isTrusted === true
+                      ) +
+                      " target=" +
+                      String(
+                        target &&
+                        target.tagName || ""
+                      ) +
+                      " x=" +
+                      String(
+                        Math.round(
+                          Number(
+                            event.clientX || 0
+                          ) * 100
+                        ) / 100
+                      ) +
+                      " y=" +
+                      String(
+                        Math.round(
+                          Number(
+                            event.clientY || 0
+                          ) * 100
+                        ) / 100
+                      )
+                    );
+                  },
+                  true
+                );
+              }
+            }
+          
+            /*
+             * Capture CLOSED Shadow DOM roots created after
+             * document-start.
+             */
+            try {
+              const originalAttachShadow =
+                Element.prototype.attachShadow;
+          
+              Element.prototype.attachShadow =
+                function(init) {
+                  const shadow =
+                    originalAttachShadow.call(
+                      this,
+                      init
+                    );
+          
+                  turnstileRoots.add(shadow);
+          
+                  turnstileDebug(
+                    "SHADOW CAPTURE mode=" +
+                    String(
+                      init && init.mode
+                        ? init.mode
+                        : ""
+                    ) +
+                    " host=" +
+                    String(this.tagName || "")
+                  );
+          
+                  return shadow;
+                };
+          
+              turnstileDebug(
+                "Hook attachShadow installe"
+              );
+            } catch (error) {
+              turnstileDebug(
+                "attachShadow erreur " +
+                String(error || "")
+              );
+            }
+          
+            const visibleTurnstileElement =
+              element => {
+                if (!element) return false;
+          
+                try {
+                  const rect =
+                    element.getBoundingClientRect();
+                  const style =
+                    getComputedStyle(element);
+          
+                  return (
+                    rect.width > 0 &&
+                    rect.height > 0 &&
+                    style.display !== "none" &&
+                    style.visibility !==
+                      "hidden" &&
+                    style.opacity !== "0"
+                  );
+                } catch (_) {
+                  return false;
+                }
+              };
+          
+            const collectTurnstileRoots = () => {
+              const queue =
+                Array.from(turnstileRoots);
+              const seen = new Set();
+          
+              while (queue.length) {
+                const root = queue.shift();
+          
+                if (
+                  !root ||
+                  seen.has(root)
+                ) {
+                  continue;
+                }
+          
+                seen.add(root);
+                turnstileRoots.add(root);
+          
+                let elements = [];
+          
+                try {
+                  elements =
+                    root.querySelectorAll("*");
+                } catch (_) {}
+          
+                for (const element of elements) {
+                  try {
+                    if (
+                      element.shadowRoot &&
+                      !seen.has(
+                        element.shadowRoot
+                      )
+                    ) {
+                      turnstileRoots.add(
+                        element.shadowRoot
+                      );
+                      queue.push(
+                        element.shadowRoot
+                      );
+                    }
+                  } catch (_) {}
+                }
+              }
+          
+              return Array.from(
+                turnstileRoots
+              );
+            };
+          
+            const turnstilePriority = element => {
+              try {
+                if (
+                  element.matches(
+                    'input[type="checkbox"]'
+                  )
+                ) return 0;
+          
+                if (
+                  element.getAttribute(
+                    "role"
+                  ) === "checkbox"
+                ) return 1;
+          
+                if (
+                  String(
+                    element.tagName || ""
+                  ).toLowerCase() === "label"
+                ) return 2;
+          
+                if (
+                  String(
+                    element.tagName || ""
+                  ).toLowerCase() === "button"
+                ) return 3;
+          
+                if (
+                  element.getAttribute(
+                    "role"
+                  ) === "button"
+                ) return 4;
+              } catch (_) {}
+          
+              return 10;
+            };
+          
+            const findTurnstileCandidates = () => {
+              const result = [];
+          
+              for (
+                const root of
+                  collectTurnstileRoots()
+              ) {
+                let elements = [];
+          
+                try {
+                  elements =
+                    root.querySelectorAll(
+                      [
+                        'input[type="checkbox"]',
+                        '[role="checkbox"]',
+                        "label",
+                        "button",
+                        '[role="button"]'
+                      ].join(",")
+                    );
+                } catch (_) {}
+          
+                for (const element of elements) {
+                  if (
+                    !visibleTurnstileElement(
+                      element
+                    )
+                  ) {
+                    continue;
+                  }
+          
+                  const text = [
+                    element.textContent,
+                    element.getAttribute &&
+                      element.getAttribute(
+                        "aria-label"
+                      ),
+                    element.getAttribute &&
+                      element.getAttribute(
+                        "title"
+                      )
+                  ]
+                    .filter(Boolean)
+                    .join(" ")
+                    .toLowerCase();
+          
+                  const checkbox =
+                    (
+                      element.matches &&
+                      element.matches(
+                        'input[type="checkbox"]'
+                      )
+                    ) ||
+                    (
+                      element.getAttribute &&
+                      element.getAttribute(
+                        "role"
+                      ) === "checkbox"
+                    );
+          
+                  const interesting =
+                    checkbox ||
+                    text.includes("verify") ||
+                    text.includes(
+                      "verification"
+                    ) ||
+                    text.includes(
+                      "vérification"
+                    ) ||
+                    text.includes("human") ||
+                    text.includes("humain") ||
+                    text.includes(
+                      "turnstile"
+                    );
+          
+                  if (interesting) {
+                    result.push(element);
+                  }
+                }
+              }
+          
+              return Array.from(new Set(result))
+                .sort((a, b) => {
+                  const priority =
+                    turnstilePriority(a) -
+                    turnstilePriority(b);
+          
+                  if (priority !== 0) {
+                    return priority;
+                  }
+          
+                  try {
+                    const aRect =
+                      a.getBoundingClientRect();
+                    const bRect =
+                      b.getBoundingClientRect();
+          
+                    return (
+                      aRect.width *
+                        aRect.height -
+                      bRect.width *
+                        bRect.height
+                    );
+                  } catch (_) {
+                    return 0;
+                  }
+                });
+            };
+          
+            const describeTurnstile =
+              element => {
+                try {
+                  const rect =
+                    element.getBoundingClientRect();
+          
+                  return (
+                    "tag=" +
+                    String(
+                      element.tagName || ""
+                    ) +
+                    " role=" +
+                    String(
+                      element.getAttribute &&
+                      element.getAttribute(
+                        "role"
+                      ) || ""
+                    ) +
+                    " type=" +
+                    String(
+                      element.getAttribute &&
+                      element.getAttribute(
+                        "type"
+                      ) || ""
+                    ) +
+                    " rect=" +
+                    [
+                      Math.round(
+                        rect.x * 100
+                      ) / 100,
+                      Math.round(
+                        rect.y * 100
+                      ) / 100,
+                      Math.round(
+                        rect.width * 100
+                      ) / 100,
+                      Math.round(
+                        rect.height * 100
+                      ) / 100
+                    ].join(",")
+                  );
+                } catch (_) {
+                  return "description-error";
+                }
+              };
+          
+            /*
+             * Runs only in the TOP frame.
+             *
+             * The top frame already captured its closed shadow
+             * roots at document-start, so it can locate a
+             * Cloudflare iframe even when that iframe is inside
+             * a closed component shadow tree.
+             */
+            if (window === window.top) {
+              window.__afterdarkResolveTurnstileCandidate =
+                data => {
+                  if (!data) {
+                    return "NO_DATA";
+                  }
+          
+                  const childX =
+                    Number(data.x);
+                  const childY =
+                    Number(data.y);
+                  const childW =
+                    Number(
+                      data.viewportWidth
+                    );
+                  const childH =
+                    Number(
+                      data.viewportHeight
+                    );
+          
+                  if (
+                    !Number.isFinite(childX) ||
+                    !Number.isFinite(childY) ||
+                    !Number.isFinite(childW) ||
+                    !Number.isFinite(childH) ||
+                    childW <= 0 ||
+                    childH <= 0
+                  ) {
+                    return "BAD_CHILD_COORDS";
+                  }
+          
+                  const frames = [];
+          
+                  for (
+                    const root of
+                      collectTurnstileRoots()
+                  ) {
+                    let values = [];
+          
+                    try {
+                      values =
+                        root.querySelectorAll(
+                          "iframe,frame"
+                        );
+                    } catch (_) {}
+          
+                    for (const frame of values) {
+                      if (
+                        !frames.includes(frame)
+                      ) {
+                        frames.push(frame);
+                      }
+                    }
+                  }
+          
+                  const cloudflareFrames =
+                    frames
+                      .map(frame => {
+                        let src = "";
+          
+                        try {
+                          src =
+                            String(
+                              frame.src ||
+                              frame.getAttribute(
+                                "src"
+                              ) ||
+                              ""
+                            );
+                        } catch (_) {}
+          
+                        let host = "";
+          
+                        try {
+                          host =
+                            new URL(
+                              src,
+                              location.href
+                            ).hostname
+                              .toLowerCase();
+                        } catch (_) {}
+          
+                        let rect = null;
+          
+                        try {
+                          rect =
+                            frame
+                              .getBoundingClientRect();
+                        } catch (_) {}
+          
+                        if (
+                          host !==
+                            "challenges.cloudflare.com" ||
+                          !rect ||
+                          rect.width <= 0 ||
+                          rect.height <= 0
+                        ) {
+                          return null;
+                        }
+          
+                        // Prefer a frame whose rendered aspect
+                        // and dimensions resemble the child
+                        // viewport that reported the checkbox.
+                        const widthRatio =
+                          rect.width / childW;
+                        const heightRatio =
+                          rect.height / childH;
+          
+                        const score =
+                          Math.abs(
+                            Math.log(
+                              Math.max(
+                                widthRatio,
+                                0.0001
+                              )
+                            )
+                          ) +
+                          Math.abs(
+                            Math.log(
+                              Math.max(
+                                heightRatio,
+                                0.0001
+                              )
+                            )
+                          );
+          
+                        return {
+                          frame,
+                          src,
+                          rect,
+                          score
+                        };
+                      })
+                      .filter(Boolean)
+                      .sort(
+                        (a, b) =>
+                          a.score - b.score
+                      );
+          
+                  const match =
+                    cloudflareFrames[0] ||
+                    null;
+          
+                  if (!match) {
+                    turnstileDebug(
+                      "TOP iframe Cloudflare introuvable " +
+                      "frames=" +
+                      String(frames.length)
+                    );
+                    return "NO_CF_IFRAME";
+                  }
+          
+                  const rect = match.rect;
+          
+                  const mappedX =
+                    rect.left +
+                    childX *
+                      rect.width /
+                      childW;
+          
+                  const mappedY =
+                    rect.top +
+                    childY *
+                      rect.height /
+                      childH;
+          
+                  turnstileDebug(
+                    "TOP RESOLVE child=" +
+                    childX.toFixed(2) +
+                    "," +
+                    childY.toFixed(2) +
+                    " childViewport=" +
+                    childW.toFixed(2) +
+                    "x" +
+                    childH.toFixed(2) +
+                    " iframe=" +
+                    [
+                      rect.left,
+                      rect.top,
+                      rect.width,
+                      rect.height
+                    ]
+                      .map(value =>
+                        Number(value)
+                          .toFixed(2)
+                      )
+                      .join(",") +
+                    " mapped=" +
+                    mappedX.toFixed(2) +
+                    "," +
+                    mappedY.toFixed(2)
+                  );
+          
+                  try {
+                    window.AfterDarkNative
+                      .turnstileNativeTap(
+                        mappedX,
+                        mappedY,
+                        Number(
+                          window.innerWidth
+                        ),
+                        Number(
+                          window.innerHeight
+                        ),
+                        String(
+                          data.sourceHref ||
+                          ""
+                        )
+                      );
+                  } catch (error) {
+                    turnstileDebug(
+                      "TOP native tap erreur " +
+                      String(error || "")
+                    );
+                    return "NATIVE_TAP_ERROR";
+                  }
+          
+                  return (
+                    "OK:" +
+                    mappedX.toFixed(2) +
+                    "," +
+                    mappedY.toFixed(2)
+                  );
+                };
+            }
+          
+            const requestTurnstileNativeTap =
+              element => {
+                if (
+                  !element ||
+                  !isCloudflareTurnstileFrame()
+                ) {
+                  return false;
+                }
+          
+                const now = Date.now();
+                const lastRequest =
+                  turnstileLastRequest.get(
+                    element
+                  ) || 0;
+          
+                if (
+                  now - lastRequest < 1800
+                ) {
+                  return false;
+                }
+          
+                turnstileLastRequest.set(
+                  element,
+                  now
+                );
+          
+                let rect;
+          
+                try {
+                  rect =
+                    element.getBoundingClientRect();
+                } catch (_) {
+                  return false;
+                }
+          
+                let x =
+                  rect.left +
+                  rect.width / 2;
+                let y =
+                  rect.top +
+                  rect.height / 2;
+                let tapStrategy =
+                  "element-center";
+                let tapOffsetX = 0.0;
+                let tapOffsetY = 0.0;
+          
+                /*
+                 * Pick a floating-point point inside the central
+                 * half of a measured target rectangle.
+                 *
+                 * offsetX ∈ [-width/4, +width/4]
+                 * offsetY ∈ [-height/4, +height/4]
+                 *
+                 * There is no fixed pixel coordinate here.
+                 */
+                const offsetPointInCentralHalf =
+                  targetRect => {
+                    const centerX =
+                      targetRect.left +
+                      targetRect.width / 2;
+                    const centerY =
+                      targetRect.top +
+                      targetRect.height / 2;
+          
+                    const offsetX =
+                      (
+                        Math.random() * 2.0 -
+                        1.0
+                      ) *
+                      (
+                        targetRect.width /
+                        4.0
+                      );
+          
+                    const offsetY =
+                      (
+                        Math.random() * 2.0 -
+                        1.0
+                      ) *
+                      (
+                        targetRect.height /
+                        4.0
+                      );
+          
+                    return {
+                      x: centerX + offsetX,
+                      y: centerY + offsetY,
+                      offsetX,
+                      offsetY
+                    };
+                  };
+          
+                const elementTag =
+                  String(
+                    element.tagName || ""
+                  ).toLowerCase();
+          
+                /*
+                 * Fully geometry-driven checkbox targeting.
+                 *
+                 * No fixed X/Y coordinate and no absolute
+                 * checkbox size threshold is used.
+                 *
+                 * We first resolve the label rectangle, then
+                 * search its descendants for the visual box
+                 * whose geometry best matches a checkbox:
+                 * - square-ish
+                 * - close to the label height
+                 * - vertically centered
+                 * - towards the left edge
+                 *
+                 * All scores are dimensionless ratios, so the
+                 * result scales with CSS zoom, screen density,
+                 * emulator resolution and iframe resizing.
+                 */
+                let labelElement = null;
+          
+                try {
+                  if (elementTag === "label") {
+                    labelElement = element;
+                  } else if (element.closest) {
+                    labelElement =
+                      element.closest("label");
+                  }
+                } catch (_) {}
+          
+                const labelRect = (() => {
+                  try {
+                    if (labelElement) {
+                      const value =
+                        labelElement
+                          .getBoundingClientRect();
+          
+                      if (
+                        value.width > 0 &&
+                        value.height > 0
+                      ) {
+                        return value;
+                      }
+                    }
+                  } catch (_) {}
+          
+                  return rect;
+                })();
+          
+                const labelWidth =
+                  Math.max(
+                    Number.EPSILON,
+                    labelRect.width
+                  );
+                const labelHeight =
+                  Math.max(
+                    Number.EPSILON,
+                    labelRect.height
+                  );
+                const labelCenterY =
+                  labelRect.top +
+                  labelRect.height / 2;
+          
+                let bestVisualBox = null;
+                let bestVisualScore =
+                  Number.POSITIVE_INFINITY;
+          
+                try {
+                  const geometryCandidates = [];
+          
+                  if (labelElement) {
+                    geometryCandidates.push(
+                      labelElement
+                    );
+          
+                    for (
+                      const child of
+                        labelElement
+                          .querySelectorAll("*")
+                    ) {
+                      geometryCandidates.push(
+                        child
+                      );
+                    }
+                  } else {
+                    geometryCandidates.push(
+                      element
+                    );
+          
+                    if (element.querySelectorAll) {
+                      for (
+                        const child of
+                          element
+                            .querySelectorAll("*")
+                      ) {
+                        geometryCandidates.push(
+                          child
+                        );
+                      }
+                    }
+                  }
+          
+                  for (
+                    const candidateBox of
+                      geometryCandidates
+                  ) {
+                    let candidateRect;
+          
+                    try {
+                      candidateRect =
+                        candidateBox
+                          .getBoundingClientRect();
+                    } catch (_) {
+                      continue;
+                    }
+          
+                    if (
+                      candidateRect.width <= 0 ||
+                      candidateRect.height <= 0
+                    ) {
+                      continue;
+                    }
+          
+                    /*
+                     * Ignore anything whose box is effectively
+                     * the whole label. Comparison is relative,
+                     * not pixel-based.
+                     */
+                    const widthFraction =
+                      candidateRect.width /
+                      labelWidth;
+                    const heightFraction =
+                      candidateRect.height /
+                      labelHeight;
+          
+                    if (
+                      widthFraction > 0.8 &&
+                      heightFraction > 0.8
+                    ) {
+                      continue;
+                    }
+          
+                    const centerX =
+                      candidateRect.left +
+                      candidateRect.width / 2;
+                    const centerY =
+                      candidateRect.top +
+                      candidateRect.height / 2;
+          
+                    /*
+                     * Dimensionless score:
+                     *
+                     * squareError:
+                     *   0 when width == height
+                     *
+                     * sizeError:
+                     *   0 when box height == label height
+                     *
+                     * verticalError:
+                     *   0 when vertically centered
+                     *
+                     * leftError:
+                     *   0 at label's left edge
+                     */
+                    const squareError =
+                      Math.abs(
+                        Math.log(
+                          candidateRect.width /
+                          candidateRect.height
+                        )
+                      );
+          
+                    const sizeError =
+                      Math.abs(
+                        Math.log(
+                          candidateRect.height /
+                          labelHeight
+                        )
+                      );
+          
+                    const verticalError =
+                      Math.abs(
+                        centerY -
+                        labelCenterY
+                      ) /
+                      labelHeight;
+          
+                    const leftError =
+                      Math.max(
+                        0,
+                        centerX -
+                        labelRect.left
+                      ) /
+                      labelWidth;
+          
+                    const score =
+                      squareError * 2 +
+                      sizeError +
+                      verticalError +
+                      leftError;
+          
+                    if (
+                      Number.isFinite(score) &&
+                      score <
+                        bestVisualScore
+                    ) {
+                      bestVisualScore = score;
+                      bestVisualBox =
+                        candidateRect;
+                    }
+                  }
+                } catch (error) {
+                  turnstileDebug(
+                    "Recherche geometry dynamique erreur: " +
+                    String(error || "")
+                  );
+                }
+          
+                if (bestVisualBox) {
+                  const point =
+                    offsetPointInCentralHalf(
+                      bestVisualBox
+                    );
+          
+                  x = point.x;
+                  y = point.y;
+                  tapOffsetX =
+                    point.offsetX;
+                  tapOffsetY =
+                    point.offsetY;
+          
+                  tapStrategy =
+                    "dynamic-visual-box-offset";
+          
+                  turnstileDebug(
+                    "Case visuelle dynamique: " +
+                    [
+                      bestVisualBox.x,
+                      bestVisualBox.y,
+                      bestVisualBox.width,
+                      bestVisualBox.height
+                    ]
+                      .map(value =>
+                        Number(value)
+                          .toFixed(2)
+                      )
+                      .join(",") +
+                    " score=" +
+                    bestVisualScore.toFixed(4) +
+                    " offset=" +
+                    tapOffsetX.toFixed(3) +
+                    "," +
+                    tapOffsetY.toFixed(3)
+                  );
+                } else if (
+                  labelRect.width > 0 &&
+                  labelRect.height > 0
+                ) {
+                  /*
+                   * Pure layout fallback.
+                   *
+                   * The checkbox region is inferred as a square
+                   * whose side is the current label height.
+                   * Its center therefore depends only on the
+                   * measured layout:
+                   *
+                   * x = label.left + label.height / 2
+                   * y = label.top  + label.height / 2
+                   *
+                   * No pixel coordinate is hardcoded.
+                   */
+                  const inferredSide =
+                    Math.min(
+                      labelRect.height,
+                      labelRect.width
+                    );
+          
+                  const inferredRect = {
+                    left:
+                      labelRect.left,
+                    top:
+                      labelRect.top +
+                      (
+                        labelRect.height -
+                        inferredSide
+                      ) / 2,
+                    width:
+                      inferredSide,
+                    height:
+                      inferredSide
+                  };
+          
+                  const point =
+                    offsetPointInCentralHalf(
+                      inferredRect
+                    );
+          
+                  x = point.x;
+                  y = point.y;
+                  tapOffsetX =
+                    point.offsetX;
+                  tapOffsetY =
+                    point.offsetY;
+          
+                  tapStrategy =
+                    "dynamic-label-square-offset";
+          
+                  turnstileDebug(
+                    "Case déduite dynamiquement du label: " +
+                    "label=" +
+                    [
+                      labelRect.x,
+                      labelRect.y,
+                      labelRect.width,
+                      labelRect.height
+                    ]
+                      .map(value =>
+                        Number(value)
+                          .toFixed(2)
+                      )
+                      .join(",") +
+                    " inferredSide=" +
+                    inferredSide.toFixed(2) +
+                    " offset=" +
+                    tapOffsetX.toFixed(3) +
+                    "," +
+                    tapOffsetY.toFixed(3)
+                  );
+                }
+          
+                turnstileDebug(
+                  "CANDIDAT " +
+                  describeTurnstile(
+                    element
+                  ) +
+                  " strategy=" +
+                  tapStrategy +
+                  " tap=" +
+                  x.toFixed(3) +
+                  "," +
+                  y.toFixed(3) +
+                  " offset=" +
+                  tapOffsetX.toFixed(3) +
+                  "," +
+                  tapOffsetY.toFixed(3)
+                );
+          
+                try {
+                  window.AfterDarkNative
+                    .turnstileFrameCandidate(
+                      x,
+                      y,
+                      Number(
+                        window.innerWidth
+                      ),
+                      Number(
+                        window.innerHeight
+                      ),
+                      String(
+                        location.href || ""
+                      )
+                    );
+          
+                  turnstileDebug(
+                    "CANDIDAT envoye au bridge Android"
+                  );
+          
+                  return true;
+                } catch (error) {
+                  turnstileDebug(
+                    "bridge candidat erreur " +
+                    String(error || "")
+                  );
+                  return false;
+                }
+              };
+          
+            let lastTurnstileSummary = "";
+          
+            const scanTurnstile = () => {
+              if (
+                !isCloudflareTurnstileFrame()
+              ) {
+                return;
+              }
+          
+              const candidates =
+                findTurnstileCandidates();
+          
+              let totalElements = 0;
+              let buttons = 0;
+              let checkboxes = 0;
+          
+              for (
+                const root of turnstileRoots
+              ) {
+                try {
+                  totalElements +=
+                    root.querySelectorAll(
+                      "*"
+                    ).length;
+          
+                  buttons +=
+                    root.querySelectorAll(
+                      "button"
+                    ).length;
+          
+                  checkboxes +=
+                    root.querySelectorAll(
+                      'input[type="checkbox"],' +
+                      '[role="checkbox"]'
+                    ).length;
+                } catch (_) {}
+              }
+          
+              const summary =
+                "SCAN roots=" +
+                turnstileRoots.size +
+                " elements=" +
+                totalElements +
+                " buttons=" +
+                buttons +
+                " checkboxes=" +
+                checkboxes +
+                " candidates=" +
+                candidates.length +
+                " viewport=" +
+                String(
+                  window.innerWidth
+                ) +
+                "x" +
+                String(
+                  window.innerHeight
+                );
+          
+              if (
+                summary !==
+                lastTurnstileSummary
+              ) {
+                lastTurnstileSummary =
+                  summary;
+                turnstileDebug(summary);
+              }
+          
+              const candidate =
+                candidates[0] || null;
+          
+              if (candidate) {
+                requestTurnstileNativeTap(
+                  candidate
+                );
+              }
+            };
+          
+            const startTurnstileScanner = () => {
+              scanTurnstile();
+          
+              try {
+                const observer =
+                  new MutationObserver(
+                    scanTurnstile
+                  );
+          
+                observer.observe(
+                  document.documentElement,
+                  {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: [
+                      "class",
+                      "style",
+                      "role",
+                      "type",
+                      "aria-label",
+                      "disabled"
+                    ]
+                  }
+                );
+          
+                window
+                  .__afterdarkTurnstileObserver =
+                    observer;
+              } catch (error) {
+                turnstileDebug(
+                  "MutationObserver erreur " +
+                  String(error || "")
+                );
+              }
+          
+              window
+                .__afterdarkTurnstilePoller =
+                  setInterval(
+                    scanTurnstile,
+                    500
+                  );
+            };
+          
+            if (document.documentElement) {
+              startTurnstileScanner();
+            } else {
+              document.addEventListener(
+                "DOMContentLoaded",
+                startTurnstileScanner,
+                { once: true }
+              );
+            }
+          }
         })();
     """.trimIndent()
 
@@ -332,21 +1741,13 @@ internal object AfterDarkBrowserCatalogue {
             .onFailure { Log.i(TAG, "Script de mute différé à la fin de la navigation") }
     }
 
-    /** Does not take any pointer, keyboard, hover or accessibility input. */
-    private class PassiveWebView(context: Context) : WebView(context) {
-        override fun dispatchTouchEvent(event: MotionEvent): Boolean = false
-        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean = false
-        override fun dispatchHoverEvent(event: MotionEvent): Boolean = false
-        override fun dispatchKeyEvent(event: KeyEvent): Boolean = false
-        override fun onCheckIsTextEditor(): Boolean = false
-    }
-
     private class Session(val activity: Activity, val origin: String) {
         private val siteHost: String = Uri.parse(origin).host!!.lowercase()
         private val cookieManager = CookieManager.getInstance()
-        private val web = PassiveWebView(activity)
-        private val parent = activity.findViewById<FrameLayout>(android.R.id.content)
-            ?: error("Conteneur CloudStream introuvable pour la WebView invisible")
+        private val web = WebView(activity)
+        private var dialog: Dialog? = null
+        private val cloudflareErrorReloadInProgress = AtomicBoolean(false)
+        private val turnstileNativeTapInProgress = AtomicBoolean(false)
         private var pageReady = false
         private var navigationEpoch = 0
         private var nextId = 0
@@ -375,16 +1776,178 @@ internal object AfterDarkBrowserCatalogue {
             var passiveRetries = 0
         }
 
+        private fun applyVerificationVisibility(visible: Boolean) {
+            if (closed) return
+            web.isClickable = visible
+            web.isLongClickable = visible
+            web.isFocusable = visible
+            web.isFocusableInTouchMode = visible
+            web.importantForAccessibility = if (visible) {
+                View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            } else {
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            }
+            dialog?.window?.let { window ->
+                window.setDimAmount(0f)
+                window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                val attributes = window.attributes
+                attributes.alpha = if (visible) 1.0f else 0.0f
+                window.attributes = attributes
+                if (visible) {
+                    window.clearFlags(
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    )
+                } else {
+                    window.addFlags(
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    )
+                }
+            }
+            if (visible) {
+                web.requestFocus()
+                Log.i(TAG, "Vérification Cloudflare affichée au premier plan sur $origin")
+            } else {
+                Log.i(TAG, "Vérification terminée : WebView conservée invisible pour la session")
+            }
+        }
+
+        private fun showVerificationUi() = applyVerificationVisibility(true)
+        private fun hideVerificationUi() = applyVerificationVisibility(false)
+
+        private fun resolveTurnstileCandidateFromFrame(
+            childX: Double,
+            childY: Double,
+            childViewportWidth: Double,
+            childViewportHeight: Double,
+            sourceHref: String?,
+        ) {
+            if (closed || pending == null || cloudflareErrorReloadInProgress.get()) return
+            val href = sourceHref.orEmpty()
+            if (!href.startsWith("https://challenges.cloudflare.com/", ignoreCase = true)) {
+                Log.w(TAG, "Candidat Turnstile ignoré: frame non Cloudflare: $href")
+                return
+            }
+            if (!childX.isFinite() || !childY.isFinite() ||
+                !childViewportWidth.isFinite() || !childViewportHeight.isFinite() ||
+                childViewportWidth <= 0.0 || childViewportHeight <= 0.0
+            ) {
+                Log.w(TAG, "Candidat Turnstile invalide: point=($childX,$childY) " +
+                    "viewport=($childViewportWidth,$childViewportHeight)")
+                return
+            }
+            web.post {
+                if (closed) return@post
+                val hrefJson = JSONObject.quote(href)
+                web.evaluateJavascript(
+                    """
+                    (() => {
+                      const resolver = window.__afterdarkResolveTurnstileCandidate;
+                      if (typeof resolver !== "function") return "NO_TOP_RESOLVER";
+                      try {
+                        return String(resolver({
+                          x: $childX,
+                          y: $childY,
+                          viewportWidth: $childViewportWidth,
+                          viewportHeight: $childViewportHeight,
+                          sourceHref: $hrefJson
+                        }));
+                      } catch (error) {
+                        return "TOP_RESOLVER_ERROR:" + String(error || "");
+                      }
+                    })();
+                    """.trimIndent(),
+                ) { result ->
+                    Log.i(TAG, "Résolution Turnstile top-frame: ${result.orEmpty().take(1000)}")
+                }
+            }
+        }
+
+        private fun dispatchTurnstileNativeTap(
+            cssX: Double,
+            cssY: Double,
+            viewportWidth: Double,
+            viewportHeight: Double,
+            sourceHref: String?,
+        ) {
+            if (closed || pending == null || cloudflareErrorReloadInProgress.get() ||
+                !turnstileNativeTapInProgress.compareAndSet(false, true)
+            ) return
+            val href = sourceHref.orEmpty()
+            if (!href.startsWith("https://challenges.cloudflare.com/", ignoreCase = true)) {
+                turnstileNativeTapInProgress.set(false)
+                Log.w(TAG, "Tap Turnstile ignoré: frame non Cloudflare: $href")
+                return
+            }
+            web.post {
+                if (closed || web.width <= 0 || web.height <= 0) {
+                    turnstileNativeTapInProgress.set(false)
+                    return@post
+                }
+                val viewportW = viewportWidth.takeIf { it.isFinite() && it > 0.0 }
+                    ?: web.width.toDouble()
+                val viewportH = viewportHeight.takeIf { it.isFinite() && it > 0.0 }
+                    ?: web.height.toDouble()
+                val localX = (cssX * web.width.toDouble() / viewportW).toFloat()
+                val localY = (cssY * web.height.toDouble() / viewportH).toFloat()
+                if (!localX.isFinite() || !localY.isFinite() || localX < 0f || localY < 0f ||
+                    localX > web.width.toFloat() || localY > web.height.toFloat()
+                ) {
+                    turnstileNativeTapInProgress.set(false)
+                    Log.w(TAG, "Coordonnées Turnstile hors WebView: css=($cssX,$cssY) " +
+                        "viewport=($viewportW,$viewportH) view=${web.width}x${web.height} " +
+                        "local=($localX,$localY)")
+                    return@post
+                }
+                web.requestFocus()
+                val downTime = SystemClock.uptimeMillis()
+                val down = MotionEvent.obtain(
+                    downTime, downTime, MotionEvent.ACTION_DOWN, localX, localY, 0,
+                ).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
+                val downHandled = runCatching { web.dispatchTouchEvent(down) }.getOrDefault(false)
+                down.recycle()
+                val pressDurationMs = kotlin.random.Random.nextLong(45L, 61L)
+                web.postDelayed({
+                    val upTime = SystemClock.uptimeMillis()
+                    val up = MotionEvent.obtain(
+                        downTime, upTime, MotionEvent.ACTION_UP, localX, localY, 0,
+                    ).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
+                    val upHandled = runCatching { web.dispatchTouchEvent(up) }.getOrDefault(false)
+                    up.recycle()
+                    Log.i(TAG, "Tap Turnstile natif envoyé: css=($cssX,$cssY) " +
+                        "viewport=($viewportW,$viewportH) local=($localX,$localY) " +
+                        "DOWN=$downHandled UP=$upHandled press=${pressDurationMs}ms frame=$href")
+                    web.postDelayed({ turnstileNativeTapInProgress.set(false) }, 650L)
+                }, pressDurationMs)
+            }
+        }
+
+        private fun reloadForCloudflareError(code: String?, source: String?, details: String?) {
+            if (closed || pending == null ||
+                !cloudflareErrorReloadInProgress.compareAndSet(false, true)
+            ) return
+            Log.w(TAG, "Erreur Cloudflare détectée, reload: code=${code.orEmpty()} " +
+                "source=${source.orEmpty()} details=${details.orEmpty().take(500)}")
+            web.post {
+                if (!closed) {
+                    showVerificationUi()
+                    web.reload()
+                } else {
+                    cloudflareErrorReloadInProgress.set(false)
+                }
+            }
+        }
+
         init {
             web.apply {
-                alpha = 0f
-                visibility = View.VISIBLE // Invisible alpha, not GONE: renderer stays alive.
-                isClickable = false
-                isLongClickable = false
-                isFocusable = false
-                isFocusableInTouchMode = false
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                setBackgroundColor(Color.BLACK)
+                visibility = View.VISIBLE
+                isClickable = true
+                isLongClickable = true
+                isFocusable = true
+                isFocusableInTouchMode = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
@@ -395,20 +1958,87 @@ internal object AfterDarkBrowserCatalogue {
                     cacheMode = WebSettings.LOAD_DEFAULT
                 }
             }
-            // A native mute is strictly confined to THIS WebView when supported.
-            // Framework mediaPlaybackRequiresUserGesture is always enabled;
-            // standard JS fallback runs on each navigation, not just at creation.
+
             val (nativeMuted, documentMuted) = configureAudio(web)
             Log.i(TAG, "Audio WebView: natif=$nativeMuted documentStart=$documentMuted " +
                 "secoursJS=true gesteMediaRequis=${web.settings.mediaPlaybackRequiresUserGesture}")
+
             cookieManager.setAcceptCookie(true)
             cookieManager.setAcceptThirdPartyCookies(web, true)
+
+            web.addJavascriptInterface(
+                object {
+                    @JavascriptInterface
+                    fun turnstileDebug(message: String?) {
+                        Log.i(TAG, "Turnstile JS: ${message.orEmpty().take(1000)}")
+                    }
+
+                    @JavascriptInterface
+                    fun turnstileFrameCandidate(
+                        childX: Double,
+                        childY: Double,
+                        childViewportWidth: Double,
+                        childViewportHeight: Double,
+                        sourceHref: String?,
+                    ) {
+                        handler.post {
+                            resolveTurnstileCandidateFromFrame(
+                                childX, childY, childViewportWidth, childViewportHeight, sourceHref,
+                            )
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun turnstileNativeTap(
+                        cssX: Double,
+                        cssY: Double,
+                        viewportWidth: Double,
+                        viewportHeight: Double,
+                        sourceHref: String?,
+                    ) {
+                        handler.post {
+                            dispatchTurnstileNativeTap(
+                                cssX, cssY, viewportWidth, viewportHeight, sourceHref,
+                            )
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun cloudflareError(code: String?, source: String?, details: String?) {
+                        handler.post { reloadForCloudflareError(code, source, details) }
+                    }
+                },
+                "AfterDarkNative",
+            )
+
+            val frameDetectorInstalled = runCatching {
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    false
+                } else {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        web,
+                        turnstileDocumentStartScript,
+                        setOf("*"),
+                    )
+                    true
+                }
+            }.getOrElse { error ->
+                Log.e(TAG, "Impossible d'installer le détecteur Turnstile multi-frame", error)
+                false
+            }
+            if (frameDetectorInstalled) {
+                Log.i(TAG, "Locator Turnstile v110 + relay Android installé dans toutes les frames")
+            } else {
+                Log.w(TAG, "Locator Turnstile v110 indisponible : vérification visible conservée")
+            }
+
             web.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     if (request?.isForMainFrame != true) return false
                     val uri = request.url
                     return uri.scheme != "https" || uri.host?.lowercase() != siteHost
                 }
+
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     navigationEpoch++
                     pageReady = false
@@ -421,41 +2051,109 @@ internal object AfterDarkBrowserCatalogue {
                     super.onPageStarted(view, url, favicon)
                     if (!documentMuted) injectMute(view)
                 }
+
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
                     super.onPageCommitVisible(view, url)
                     if (!documentMuted) injectMute(view)
                 }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    cloudflareErrorReloadInProgress.set(false)
                     if (!documentMuted) injectMute(view)
                     val uri = runCatching { Uri.parse(url) }.getOrNull()
                     pageReady = uri?.scheme == "https" && uri.host?.lowercase() == siteHost
-                    if (pageReady) {
-                        // A passive Cloudflare redirect may have completed.
-                        pending?.let(::launchFetch)
+                    if (pageReady) pending?.let(::launchFetch)
+                }
+
+                override fun onReceivedError(
+                    view: WebView?, request: WebResourceRequest?, error: WebResourceError?,
+                ) {
+                    if (request?.isForMainFrame == true) {
+                        Log.w(TAG, "WebView réseau : ${error?.errorCode}")
                     }
                 }
-                override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                    if (request?.isForMainFrame == true) Log.w(TAG, "WebView réseau : ${error?.errorCode}")
-                }
-                override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, response: WebResourceResponse?) {
-                    if (request?.isForMainFrame == true) Log.i(TAG, "WebView navigation HTTP ${response?.statusCode}")
+
+                override fun onReceivedHttpError(
+                    view: WebView?, request: WebResourceRequest?, response: WebResourceResponse?,
+                ) {
+                    if (request?.isForMainFrame == true) {
+                        Log.i(TAG, "WebView navigation HTTP ${response?.statusCode}")
+                    }
                 }
             }
+
             web.webChromeClient = object : WebChromeClient() {
                 override fun onCreateWindow(
                     view: WebView?, isDialog: Boolean, isUserGesture: Boolean,
                     resultMsg: android.os.Message?,
-                ): Boolean = false // No pop-ups or foreground browser windows.
+                ): Boolean = false
             }
-            // Insert at index 0 so native CloudStream controls are ABOVE it.
-            // Full geometry is deliberate: script, fetch and cookies keep working.
-            parent.addView(web, 0, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            ))
+
+            val info = TextView(activity).apply {
+                text = buildString {
+                    append("AfterDark — vérification Cloudflare\n")
+                    append("La page officielle est affichée pendant la vérification. ")
+                    append("Le navigateur repassera automatiquement en arrière-plan une fois la session validée.")
+                }
+                setTextColor(Color.WHITE)
+                textSize = 14f
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(24, 20, 24, 12)
+            }
+            val cancel = Button(activity).apply {
+                text = "Annuler"
+                setOnClickListener { dispose() }
+            }
+            val controls = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(16, 0, 16, 10)
+                addView(
+                    cancel,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+            }
+            val root = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(Color.BLACK)
+                addView(
+                    info,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+                addView(
+                    controls,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+                addView(
+                    web,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f,
+                    ),
+                )
+            }
+
+            dialog = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+                setContentView(root)
+                setCancelable(true)
+                setOnCancelListener { dispose() }
+                setOnDismissListener { if (!closed) dispose() }
+                show()
+            }
+            showVerificationUi()
             web.loadUrl("$origin/")
-            Log.i(TAG, "WebView lancée derrière CloudStream, alpha=0, entrée bloquée, sans fenêtre")
+            Log.i(TAG, "WebView de vérification visible lancée sur la page d'accueil $origin")
         }
 
         private fun clearance(): String? = cookieManager.getCookie("$origin/")
@@ -519,9 +2217,8 @@ internal object AfterDarkBrowserCatalogue {
                             launchFetch(p)
                         } else if (p.challengeAtMs > 0L &&
                             SystemClock.elapsedRealtime() - p.challengeAtMs >= CHALLENGE_WAIT_MS) {
-                            Log.w(TAG, "Cloudflare : vérification interactive requise; " +
-                                "WebView cachée, aucun rechargement ni clic automatique")
-                            finish(p, null, keepSession = verified)
+                            Log.w(TAG, "Cloudflare : délai de vérification interactive dépassé")
+                            finish(p, null, keepSession = false)
                             return
                         }
                     }
@@ -554,7 +2251,8 @@ internal object AfterDarkBrowserCatalogue {
                 verified = true
                 cache[p.path] = Cached(body, SystemClock.elapsedRealtime())
                 while (cache.size > 48) cache.remove(cache.keys.first())
-                Log.i(TAG, "JSON reçu : HTTP $status, session déjà invisible en arrière-plan")
+                hideVerificationUi()
+                Log.i(TAG, "JSON reçu : HTTP $status, vérification validée et session conservée")
                 finish(p, body, keepSession = true)
                 return
             }
@@ -565,8 +2263,9 @@ internal object AfterDarkBrowserCatalogue {
                 p.waitingChallenge = true
                 p.clearanceAtChallenge = clearance()
                 p.challengeAtMs = SystemClock.elapsedRealtime()
-                Log.w(TAG, "HTTP $status depuis WebView : challenge passif, " +
-                    "attente limitée de la validation, sans interface ni rechargement")
+                showVerificationUi()
+                Log.w(TAG, "HTTP $status depuis WebView : challenge Cloudflare interactif, " +
+                    "interface visible + locator Turnstile v110 actif")
                 return
             }
             if (status != 0) {
@@ -606,9 +2305,17 @@ internal object AfterDarkBrowserCatalogue {
             poller = null
             val p = pending
             pending = null
+            cloudflareErrorReloadInProgress.set(false)
+            turnstileNativeTapInProgress.set(false)
             runCatching { web.stopLoading() }
             runCatching { web.onPause() }
-            runCatching { (web.parent as? ViewGroup)?.removeView(web) }
+            runCatching { dialog?.setOnDismissListener(null) }
+            runCatching { dialog?.setOnCancelListener(null) }
+            runCatching { dialog?.dismiss() }
+            dialog = null
+            runCatching { web.removeJavascriptInterface("AfterDarkNative") }
+            runCatching { web.loadUrl("about:blank") }
+            runCatching { web.removeAllViews() }
             runCatching { web.destroy() }
             cache.clear()
             if (session === this) session = null
