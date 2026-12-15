@@ -78,7 +78,7 @@ internal class AfterDarkDomainResolver {
             // true: the same trusted domain was denied by Cloudflare already.
             // Avoid sending another identical request via KeepLink/default.
             val attempted = mutableMapOf<String, Boolean>()
-            Log.i(TAG, "Diagnostic v123 : début résolution du domaine")
+            Log.i(TAG, "Diagnostic v134 : début résolution du domaine")
             resolveWithClassicHttp(attempted)?.let { origin ->
                 cachedOrigin = origin
                 lastFailureMessage = null
@@ -101,6 +101,14 @@ internal class AfterDarkDomainResolver {
                     AfterDarkBrowserCatalogue.startVerification(published)
                     return@withLock published
                 }
+            }
+            // The registry has positively identified the origin. A plain 403
+            // is an access denial, not evidence that the origin has changed.
+            // Do not probe the same denied site again through fallback paths.
+            if (registryHealthy && lastFailureMessage == ACCESS_DENIED_403) {
+                lastDeniedAt = android.os.SystemClock.elapsedRealtime()
+                Log.w(TAG, "Domaine publié confirmé, accès refusé HTTP 403 ; arrêt sans WebView ni secours redondant")
+                return@withLock null
             }
             Log.w(TAG, if (registryHealthy) {
                 "Registre fonctionnel, mais accès GoStrm non confirmé : essai de KeepLinkAfterDark.txt"
@@ -334,9 +342,19 @@ internal class AfterDarkDomainResolver {
                 val cloudflareServer = response.okhttpResponse.header("Server")
                     ?.contains("cloudflare", ignoreCase = true) == true
                 val cloudflareRay = response.okhttpResponse.header("cf-ray") != null
-                val challenge = isChallengeResponse(mitigation, runCatching { response.text }.getOrDefault(""))
+                val errorHtml = runCatching { response.text }.getOrDefault("")
+                val challenge = isChallengeResponse(mitigation, errorHtml)
+                val title = ERROR_PAGE_TITLE.find(errorHtml.take(12_000))?.groupValues?.get(1)
+                    ?.replace(HTML_TAG, " ")?.replace(WHITESPACE, " ")?.trim()?.take(120).orEmpty()
                 Log.w(TAG, "Réponse HTTP $code : challengeCloudflare=$challenge " +
-                    "serveurCloudflare=$cloudflareServer cfRayPrésent=$cloudflareRay")
+                    "serveurCloudflare=$cloudflareServer cfRayPrésent=$cloudflareRay " +
+                    "cf-mitigated=${mitigation.orEmpty()} cf-ray=${response.okhttpResponse.header("cf-ray").orEmpty()} " +
+                    "titreErreur=$title")
+                if (code == 403 && !challenge) {
+                    lastFailureMessage = ACCESS_DENIED_403
+                    Log.w(TAG, "HTTP 403 sans challenge identifié : accès refusé, pas de vérification automatique")
+                    return null
+                }
                 if (challenge) cloudflareVerificationRequired = true
                 if (code == 403 || challenge) {
                     lastFailureMessage = if (challenge) {
@@ -442,21 +460,24 @@ internal class AfterDarkDomainResolver {
         const val KEEP_LINK_TIMEOUT_SECONDS = 8L
         const val TAG = "AfterDarkResolver"
         const val DENIAL_COOLDOWN_MS = 5_000L
+        private const val ACCESS_DENIED_403 = "GoStrm : accès refusé par le serveur (HTTP 403)"
+        private val ERROR_PAGE_TITLE = Regex(
+            """<title\b[^>]*>(.*?)</title\s*>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
 
         // The Server and CF-Ray headers alone do not prove a challenge.
-        /** A published link is worth probing in a browser after a native
-         * connection failure or denial, never after a definite 404/410. */
+        /** A published link may be checked after a transport failure or 503,
+         * but not after a definite access denial or 404/410. */
         internal fun browserProbeUseful(failure: String?): Boolean = failure != null &&
             (failure.startsWith("GoStrm : connexion impossible") ||
-                failure.startsWith("GoStrm : HTTP 403") ||
                 failure.startsWith("GoStrm : HTTP 503"))
 
         internal fun cloudflareServerHeader(header: String?): Boolean =
             header?.contains("cloudflare", ignoreCase = true) == true
 
-        /** Trust only an existing registry-fallback domain when its HTTP result is
-         * a Cloudflare verification or an identifiable Cloudflare 403. A bare 403
-         * without Cloudflare evidence is NOT treated as a completed verification. */
+        /** A published fallback may enter verification only on positive challenge
+         * evidence. Server and CF-Ray headers alone do not identify a challenge. */
         internal fun mayUseTrustedFallbackWithCloudflare(
             trustedFallback: Boolean,
             code: Int,
@@ -465,8 +486,7 @@ internal class AfterDarkDomainResolver {
             cloudflareServer: Boolean,
             cloudflareRay: Boolean,
         ): Boolean = trustedFallback && (code == 403 || code == 503) &&
-            (isChallengeResponse(mitigation, html) ||
-                (code == 403 && cloudflareServer && cloudflareRay))
+            isChallengeResponse(mitigation, html)
 
         internal fun isChallengeResponse(mitigation: String?, html: String): Boolean =
             mitigation?.trim()?.equals("challenge", ignoreCase = true) == true ||

@@ -57,7 +57,6 @@ class AfterDarkProvider : MainAPI() {
     private val tmdbApiKey = "f3d757824f08ea2cff45eb8f47ca3a1e"
     private val homeRequests = AfterDarkHomeRequests<String, JSONObject>()
 
-    private val domainResolver = AfterDarkDomainResolver()
     private val apiHeaders = AfterDarkDomainResolver.SOURCE_HEADERS + mapOf(
         "Accept" to "application/json,application/x-ndjson;q=0.9,*/*;q=0.8",
     )
@@ -653,6 +652,8 @@ class AfterDarkProvider : MainAPI() {
     }
 
     private companion object {
+        // Share discovery state and its mutex across provider instances in this classloader.
+        val domainResolver = AfterDarkDomainResolver()
         const val PROVIDER_TAG = "AfterDarkProvider"
         const val LOAD_LINKS_HOST_MS = 210_000L
         const val LOAD_LINKS_WORK_MS = 200_000L
