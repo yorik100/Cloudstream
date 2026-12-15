@@ -11,7 +11,11 @@ internal object AnimeSamaParser {
         val name: String, val path: String, val lang: String, val group: String, val season: Int,
         val kind: Kind = Kind.SERIES,
     ) {
-        fun key() = when (kind) {
+        val cardLang: String get() = AnimeSamaCatalog.language(lang)
+
+        // The language switch may be present only on a film or special.
+        // Discover it independently even when all routes share one card.
+        fun discoveryKey() = when (kind) {
             Kind.SERIES -> "series-$lang"
             Kind.FILM -> "film-$group-$lang"
             else -> "extra-$group-$lang"

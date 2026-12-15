@@ -14,8 +14,7 @@ internal object AnimeSamaCatalog {
     private val placeholder = Regex("""(?i)^(?:(?:[ée]pisode|ep\.?|film|movie)\s*[-#: ]*\s*)?\d+$""")
 
     fun classify(input: List<Edition>): List<Edition> {
-        // Keep works with all named arcs together (e.g. Steins;Gate). When
-        // numbered seasons coexist with separately titled works, split those out.
+        // Classification controls the season and episode labels inside a card.
         val numbered = input.any { it.season > 0 && regular.containsMatchIn(it.name) }
         val editions = input.map { e ->
             val kind = when {
@@ -53,15 +52,32 @@ internal object AnimeSamaCatalog {
         return result
     }
 
-    fun cards(editions: List<Edition>): List<Edition> =
-        editions.groupBy { it.key() }.values.map { group ->
-            group.minBy { if (it.season > 0) it.season else Int.MAX_VALUE }
-        }.sortedBy { it.kind != Kind.SERIES }
+    // Older favourites can carry series-vf, film-film-vostfr or extra-oav-vf.
+    // Keep the original route/language on every episode, including VF1 and VF2.
+    fun language(key: String): String = when (val lang = key.substringAfterLast('-').lowercase()) {
+        "vf1", "vf2" -> "vf"
+        else -> lang
+    }
 
-    // Always retain a language's complete, named season selector on the
-    // main series. Direct film, OAV and spin-off cards open only their page.
-    fun select(editions: List<Edition>, key: String?): List<Edition> =
-        editions.filter { key == null || it.key() == key || key == "series-${it.lang}" }.distinctBy { it.path }
+    /** One real entry URL per language. Never let a film or OAV listed first
+     * displace an available regular season. Film-only catalogues still work. */
+    fun cards(editions: List<Edition>): List<Edition> =
+        editions.groupBy { it.cardLang }.values.map { group ->
+            group.minWith(compareBy<Edition>(
+                { it.kind != Kind.SERIES },
+                { if (it.season > 0) it.season else Int.MAX_VALUE },
+                { it.lang != it.cardLang },
+                { it.path },
+            ))
+        }
+
+    fun select(editions: List<Edition>, key: String?): List<Edition> {
+        val lang = key?.let { language(it) }
+        return editions.filter { lang == null || it.cardLang == lang }.distinctBy { it.path }
+    }
+
+    fun isSingleMovie(group: List<Edition>, count: Int?): Boolean =
+        group.singleOrNull()?.isMovie(count) == true
 
     fun caption(e: Edition, count: Int?): String = when {
         e.kind == Kind.FILM && count != null && count > 1 && generic.matches(e.name) -> "Films"
@@ -69,12 +85,7 @@ internal object AnimeSamaCatalog {
         else -> e.name
     }
 
-    fun display(title: String, e: Edition, count: Int?): String {
-        val lang = e.lang.uppercase()
-        if (e.kind == Kind.SERIES) return "$lang · $title"
-        val label = caption(e, count)
-        return if (label.equals(title, true)) "$lang · $title" else "$lang · $label · $title"
-    }
+    fun display(title: String, e: Edition): String = "${e.cardLang.uppercase()} · $title"
 
     /** CloudStream keys a TV episode by (season, number). Reserve ordinary
      * seasons first, then allocate positive, non-colliding slots for extras,
