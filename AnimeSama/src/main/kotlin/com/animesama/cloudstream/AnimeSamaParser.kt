@@ -12,13 +12,16 @@ internal object AnimeSamaParser {
     data class Entry(val number: Int, val language: String, val pagePath: String, val label: String)
     data class Player(val rank: Int, val id: String?, val url: String?, val host: String?, val removed: Boolean) {
         fun usable(token: String?) = !removed && (url != null || (id != null && !token.isNullOrBlank()))
+        // Metadata and episode visibility must not depend on whether the
+        // current session has already obtained a fresh URL-resolving token.
+        fun declared() = !removed && (url != null || id != null)
     }
     data class SeasonPage(val valid: Boolean, val token: String?, val count: Int, val players: List<List<Player>>)
     data class Card(val slug: String, val title: String, val poster: String?)
 
     private val slug = Regex("[a-z0-9][a-z0-9._-]{0,130}")
     private val panel = Regex("""panneauAnime\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)""")
-    private val epsArray = Regex("""\b(?:var|const|let)\s+eps(\d+)\s*=\s*\[([^]]*)]""", RegexOption.DOT_MATCHES_ALL)
+    private val epsArray = Regex("""\b(?:(?:var|const|let)\s+|(?:window|globalThis)\s*\.\s*)?eps(\d+)\s*=\s*\[([^]]*)]""", RegexOption.DOT_MATCHES_ALL)
     // Keep nulls and sparse slots so indices always refer to the original episode.
     private val slot = Regex(""",\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|[^,]*)""")
     private val langs = setOf("vostfr", "vf", "vf1", "vf2", "vo", "vosteng", "va")
@@ -135,7 +138,7 @@ internal object AnimeSamaParser {
     }
 
     fun season(html: String, fallbackToken: String? = null): SeasonPage {
-        val token = Regex("""\b(?:var|const|let)\s+epsJeton\s*=\s*['\"]([^'\"]+)['\"]""")
+        val token = Regex("""\b(?:(?:var|const|let)\s+|(?:window|globalThis)\s*\.\s*)?epsJeton\s*=\s*['\"]([^'\"]+)['\"]""")
             .find(html)?.groupValues?.getOrNull(1) ?: fallbackToken
         val metadata = Regex("""\b(?:var|const|let)\s+epsMeta\s*=\s*(\{[\s\S]*?\})\s*;""")
             .find(html)?.groupValues?.getOrNull(1)?.let { runCatching { JSONObject(it) }.getOrNull() }
@@ -163,8 +166,26 @@ internal object AnimeSamaParser {
                 } else null
             }
         }
-        val valid = entries.any { row -> row.any { it.usable(token) } }
-        return SeasonPage(valid, token, count, entries)
+        val valid = entries.any { row -> row.any { it.declared() } }
+        if (valid) return SeasonPage(true, token, count, entries)
+        // Modern film/episode pages can declare their episode tiles in HTML,
+        // before any player is selected. These are only a navigational index:
+        // no fictitious player or media URL is invented.
+        val document = Jsoup.parse(html)
+        val numbers = document.select(
+            "[data-episode], [data-episode-number], a[href*=episode], button[data-index], " +
+                "button, [role=button], .episode, .episode-btn, .episode-item",
+        ).mapNotNull { element ->
+            val raw = listOf("data-episode", "data-episode-number", "data-index")
+                .firstNotNullOfOrNull { key -> element.attr(key).toIntOrNull() }
+                ?: Regex("""(?:episode|épisode|ep)[-/= ]+(\d{1,5})""", RegexOption.IGNORE_CASE)
+                    .find(element.attr("href"))?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?: Regex("""^(?:épisode|episode|ep|e)\s*0*(\d{1,4})$""", RegexOption.IGNORE_CASE)
+                    .matchEntire(element.text().trim())?.groupValues?.getOrNull(1)?.toIntOrNull()
+            raw?.takeIf { it in 1..5000 }
+        }
+        val episodeCount = numbers.maxOrNull() ?: 0
+        return SeasonPage(false, token, episodeCount, List(episodeCount) { emptyList() })
     }
 
     fun catalogue(html: String, origin: String): List<Card> {

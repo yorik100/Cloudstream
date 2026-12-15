@@ -318,18 +318,34 @@ class AnimeSamaProvider : MainAPI() {
             ?: return null
         var result = AnimeSamaParser.season(html)
         if (!result.valid || result.count == 0) {
-            // Compatibility fallback for older seasons. Never request every
-            // episode's link: this one JS file describes the season only.
-            val legacy = getHtml("$url/episodes.js", "$url/", "$pagePath/episodes.js")
-            if (!legacy.isNullOrBlank()) {
-                val old = AnimeSamaParser.season(legacy, result.token)
-                if (old.valid) result = old
+            // Older pages keep season arrays in a same-origin script instead
+            // of inline HTML. Inspect only scripts identified as episode
+            // manifests; never fetch every per-episode player link here.
+            val scriptUrls = Jsoup.parse(html, "$url/").select("script[src]")
+                .mapNotNull { element -> element.absUrl("src").takeIf(String::isNotBlank) }
+                .filter { candidate ->
+                    val uri = runCatching { URI(candidate) }.getOrNull()
+                    uri?.host == URI(origin).host && uri.scheme == "https" &&
+                        Regex("""(?:episodes?|lecteurs?|players?)(?:[-._][^/]*)?\.js$""", RegexOption.IGNORE_CASE)
+                            .containsMatchIn(uri.path.orEmpty())
+                }.take(3)
+            val scripts = (listOf("$url/episodes.js") + scriptUrls).distinct()
+            for (scriptUrl in scripts) {
+                val js = getHtml(scriptUrl, "$url/") ?: continue
+                val parsed = AnimeSamaParser.season(js, result.token)
+                if (parsed.valid) {
+                    result = parsed
+                    break
+                }
             }
         }
-        if (!result.valid) {
-            Log.w(TAG, "Page de saison sans lecteurs exploitables : $pagePath " +
-                "episodes=${result.count} jetonPresent=${!result.token.isNullOrBlank()}")
+        if (result.count == 0) {
+            Log.w(TAG, "Page de saison sans épisodes reconnus : $pagePath " +
+                "lecteursDéclarés=${result.valid} jetonPrésent=${!result.token.isNullOrBlank()}")
             return null
+        }
+        if (!result.valid) {
+            Log.i(TAG, "Saison avec ${result.count} épisodes affichés, mais lecteurs absents du HTML : $pagePath")
         }
         seasonCache.entries.filter { now - it.value.at >= 120_000L }.forEach { seasonCache.remove(it.key, it.value) }
         seasonCache[url] = CachedSeason(now, result)
@@ -387,7 +403,10 @@ class AnimeSamaProvider : MainAPI() {
         }
         val episodes = seasons.flatMap { (edition, seasonPage) ->
             seasonPage.players.mapIndexedNotNull { episodeIndex, row ->
-                if (row.none { it.usable(seasonPage.token) }) return@mapIndexedNotNull null
+                // Show only episodes which have explicitly declared sources,
+                // or an episode tile published by the season page. Missing
+                // tokens must not make an otherwise valid episode disappear.
+                if (row.isNotEmpty() && row.none { it.declared() }) return@mapIndexedNotNull null
                 val file = edition.isFilm()
                 val label = when {
                     file -> "${edition.name} · ${edition.lang.uppercase()}"
@@ -400,7 +419,7 @@ class AnimeSamaProvider : MainAPI() {
                 }
             }
         }.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }, { it.name ?: "" }))
-        if (episodes.isEmpty()) throw ErrorLoadingException("Anime-Sama : épisodes indisponibles")
+        if (episodes.isEmpty()) throw ErrorLoadingException("Anime-Sama : aucun épisode déclaré dans les saisons accessibles")
         Log.i(TAG, "Fiche ${path.substringAfterLast('/')} : ${seasons.size} éditions, ${episodes.size} épisodes")
         return newTvSeriesLoadResponse(responseTitle, responseUrl, TvType.Anime, episodes) {
             posterUrl = info.poster
@@ -496,6 +515,10 @@ class AnimeSamaProvider : MainAPI() {
             initial = readSeason(origin, playback.page)
         }
         var page = initial ?: return false
+        if (page.players.getOrNull(playback.episodeIndex).isNullOrEmpty() ||
+            (page.token.isNullOrBlank() && page.players.getOrNull(playback.episodeIndex)?.any { it.id != null } == true)) {
+            page = readSeason(origin, playback.page, fresh = true) ?: return false
+        }
         val referer = origin + playback.page + "/"
         val links = linkedMapOf<String, Int>()
         var refreshed = false
