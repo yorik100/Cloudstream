@@ -1,8 +1,8 @@
 version = 2
 
 dependencies {
-    // CloudStream supplies the runtime coroutine classes.
     compileOnly("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    compileOnly("org.jspecify:jspecify:1.0.0")
 }
 
 cloudstream {
