@@ -43,6 +43,13 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 - Lecture native.
 - Résolution automatique du domaine actif.
 
+### Anime-sama
+
+- Catalogue natif.
+- Recherche native.
+- Lecture native.
+- Résolution automatique du domaine actif.
+
 Les extensions sont capables de suivre automatiquement les changements d'URL des services dont elles dépendent.
 
 ## Installation
