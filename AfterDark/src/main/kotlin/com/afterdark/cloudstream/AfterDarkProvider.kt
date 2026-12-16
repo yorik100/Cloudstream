@@ -340,28 +340,25 @@ class AfterDarkProvider : MainAPI() {
         withTimeoutOrNull(LOAD_LINKS_WORK_MS) {
             val request = PlaybackRequest.decode(data)
                 ?: throw ErrorLoadingException("Données AfterDark invalides")
-            // The official TV APK does not make device attestation a universal
-            // prerequisite to source discovery. Its ads API requires a session
-            // Bearer; registration by itself does not grant ad access. Do NOT
-            // block public playback on a knowingly unauthorized ad request.
-            // In particular, HTTP 426 on /library/devices/challenge is not a
-            // negative answer about independently published media sources.
-            // Try the native endpoint first, as the TV client does. A 401 is
-            // cached during this extension launch and is NOT interpreted as
-            // proof of ad completion or accepted device registration.
-            val tv = AfterDarkTvGuest.play(request)
-            // Only if that request cannot serve a source, try public watch
-            // endpoints. Cloudflare 403 is recorded separately from TV 401.
-            val discovery = if (tv.sources.isEmpty()) {
-                AfterDarkTvEmbeddedSources.discover(request, mainUrl)
-            } else AfterDarkTvEmbeddedSources.Attempt(emptyList(), "API Web non sollicitée : sources TV obtenues")
-            val sources = (tv.sources.takeIf { it.isNotEmpty() } ?: discovery.sources)
+            // The official TV APK also resolves embed/film and embed/series
+            // URLs through the /api/films and /api/series family, without adding a
+            // Bearer token in the methods inspected in the supplied APK.
+            // Look there before calling OAuth-only /play, otherwise guests
+            // repeatedly encounter HTTP 401 without trying their actual route.
+            val discovery = AfterDarkTvEmbeddedSources.discover(request, mainUrl)
+            val tv = if (discovery.sources.isEmpty()) {
+                AfterDarkTvGuest.play(request)
+            } else {
+                AfterDarkTvGuest.Attempt(null, emptyList(), "API /play non appelée : liens d'embed publics trouvés")
+            }
+            val sources = (discovery.sources + tv.sources)
+                .distinctBy { AfterDarkSourcePolicy.sourceKey(it) }
                 .sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
             if (sources.isEmpty()) {
                 val reason = buildString {
                     append(discovery.diagnostic)
                     append(" ; API TV : ").append(tv.diagnostic)
-                    append(" ; publicités : l'APK nécessite un jeton de session pour /ads/session")
+                    append(" ; publicité invité : une URL de visionnage doit venir du serveur, aucune validation simulée")
                     append(" ; nouvelle clé locale créée au chargement, mais elle ne confère pas d'accès serveur")
                 }
                 Log.w(PROVIDER_TAG, "Guest source lookup failure: $reason")
@@ -371,7 +368,9 @@ class AfterDarkProvider : MainAPI() {
             // unreachable; advertising errors do not invalidate already public
             // source URLs. We NEVER mark a paid advert as watched, nor issue a
             // playback grant. No separate ad requests are performed here.
-            val origin = if (tv.sources.isNotEmpty()) AfterDarkTvGuest.API_ORIGIN else mainUrl
+            val origin = if (tv.sources.isNotEmpty() ||
+                sources.any { it.referer?.startsWith(AfterDarkTvGuest.API_ORIGIN) == true })
+                AfterDarkTvGuest.API_ORIGIN else mainUrl
             val title = JSONObject()
             Log.i(PROVIDER_TAG, "GoStrm guest embedded sources: ${sources.size}")
             Log.i(PROVIDER_TAG, "GoStrm ${request.sessionKey}: ${sources.size} sources")

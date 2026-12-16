@@ -199,7 +199,8 @@ internal object AfterDarkMediaProbe {
         // An explicit Cookie header has no domain metadata. Do not send it to
         // unrelated segment/key hosts. NiceHttp's cookie jar keeps normal scope.
         headers = if (host(parent.url) == host(url)) parent.headers else parent.headers.filterKeys {
-            !it.equals("Cookie", true) && !it.equals("Authorization", true)
+            !it.equals("Cookie", true) && !it.equals("Authorization", true) &&
+                !it.equals("X-Play-Grant", true)
         },
     )
 

@@ -33,7 +33,7 @@ internal object AfterDarkNativeHttps {
                 Log.w(TAG, "HttpEngine indisponible : ${error.javaClass.simpleName}")
             }
         }
-        Log.i(TAG, "v162 : transport=${if (modern != null) "HttpEngine" else "HttpsURLConnection"} ; Tor désactivé ; WebView désactivée")
+        Log.i(TAG, "v163 : transport=${if (modern != null) "HttpEngine" else "HttpsURLConnection"} ; Tor désactivé ; WebView désactivée")
     }
 
     internal data class Response(

@@ -62,7 +62,7 @@ internal object AfterDarkTvGuest {
                 Log.w(TAG, "AndroidKeyStore is unavailable for this host")
             }
         }
-        Log.i(TAG, "v162 TV-build=$TV_APP_BUILD session=${launchId.take(8)} clefECDSA=${AfterDarkEphemeralIdentity.fingerprint()} générée dès le chargement ; appareil GoStrm non enregistré")
+        Log.i(TAG, "v163 TV-build=$TV_APP_BUILD session=${launchId.take(8)} clefECDSA=${AfterDarkEphemeralIdentity.fingerprint()} générée dès le chargement ; appareil GoStrm non enregistré")
     }
 
     internal data class Enrollment(val registered: Boolean, val diagnostic: String)
@@ -164,6 +164,26 @@ internal object AfterDarkTvGuest {
         } catch (error: Exception) {
             Log.w(TAG, "TV ads endpoint unavailable: ${error.javaClass.simpleName}")
             AdHttpResult(null, "", "Erreur réseau : ${error.javaClass.simpleName}")
+        }
+    }
+
+    /** Anonymous source lookup route observed in the TV APK's embed resolver.
+     * This is a separate API surface from the OAuth-backed /play and ads APIs.
+     * No JWT, device ID, attestation, or pretend ad confirmation is attached.
+     */
+    suspend fun publicEmbedCatalogue(path: String): AdHttpResult {
+        require(path.startsWith("/api/films?id=") || path.startsWith("/api/series?id="))
+        require(path.length < 400)
+        return try {
+            val response = request("GET", path, timeoutSeconds = 16)
+            Log.i(TAG, "TV embed catalogue ${path.substringBefore('?')} ${response.diagnostic} " +
+                "rayPresent=${response.ray != null}")
+            AdHttpResult(response.code, if (response.code == 200) response.body else "", response.diagnostic)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "Public embed catalogue: ${error.javaClass.simpleName}")
+            AdHttpResult(null, "", "API TV embed : ${error.javaClass.simpleName}")
         }
     }
 

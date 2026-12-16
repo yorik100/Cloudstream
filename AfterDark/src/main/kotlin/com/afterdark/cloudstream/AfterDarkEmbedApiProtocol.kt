@@ -14,7 +14,7 @@ internal object AfterDarkEmbedApiProtocol {
     private val videoSuffix = Regex("""\.(?:m3u8|mp4|m4v|webm|mkv|mpd)(?:$|[?#])""", RegexOption.IGNORE_CASE)
     private val deniedSuffix = Regex("""\.(?:jpg|jpeg|png|gif|webp|svg|ico|css|js|woff2?|ttf|vtt|srt)(?:$|[?#])""", RegexOption.IGNORE_CASE)
     private val directKeys = setOf("url", "src", "file", "embed", "iframe", "streaming_url", "stream_url", "hls", "mp4", "video_url", "play_url")
-    private val branches = setOf("streams", "sources", "links", "embeds", "players", "videos", "results", "data", "items", "detail", "media", "episodes", "seasons", "link")
+    private val branches = setOf("streams", "sources", "links", "embeds", "players", "videos", "results", "data", "items", "detail", "media", "episodes", "seasons", "link", "vf", "vo", "vostfr", "vf_fr", "vost", "languages", "langs")
     private val linkKey = Regex("""link\d*(?:_?(?:vostfr|vo|vf))?""", RegexOption.IGNORE_CASE)
     private val filecode = Regex("""^/(?:e|v|embed|f|file)/([A-Za-z0-9_-]{3,80})(?:/)?$|^/embed-([A-Za-z0-9_-]{3,80})(?:\.html)?$""", RegexOption.IGNORE_CASE)
 
@@ -26,7 +26,8 @@ internal object AfterDarkEmbedApiProtocol {
             // Avoid interpreting arbitrary JSON strings (titles, ids) as URLs.
             if (!candidate.startsWith("https://", true) &&
                 !candidate.startsWith("/") && !candidate.startsWith("./")) return@runCatching null
-            val uri = URI(base.trimEnd('/') + "/").resolve(candidate)
+            val uri = if (candidate.startsWith("//")) URI("https:$candidate")
+                else URI(base.trimEnd('/') + "/").resolve(candidate)
             val host = uri.host?.lowercase(Locale.ROOT) ?: return@runCatching null
             if (uri.scheme != "https" || uri.userInfo != null || uri.port !in listOf(-1, 443) ||
                 host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
@@ -106,9 +107,18 @@ internal object AfterDarkEmbedApiProtocol {
             val quality = node.optString("quality").takeIf(String::isNotBlank)
             val language = node.optString("language").takeIf(String::isNotBlank)
             val referer = safeUrl(node.optString("referer").takeIf(String::isNotBlank), origin) ?: origin + "/"
+            // The official embed resolver may carry a server-issued, temporary
+            // x-play-grant. Preserve it for same-origin URLs only, never send
+            // grants from one video host to a different provider or CDN.
             val headers = node.optJSONObject("headers")?.let { obj ->
-                obj.keys().asSequence().filter { it.equals("User-Agent", true) || it.equals("Referer", true) }
-                    .mapNotNull { key -> obj.optString(key).takeIf(String::isNotBlank)?.let { key to it } }.toMap()
+                obj.keys().asSequence().filter {
+                    it.equals("User-Agent", true) || it.equals("Referer", true) ||
+                        it.equals("Origin", true) || it.equals("X-Play-Grant", true)
+                }.mapNotNull { key ->
+                    obj.optString(key).takeIf { it.isNotBlank() && it.length <= 2048 &&
+                        it.none { char -> char == '\n' || char == '\r' } }
+                        ?.let { key to it }
+                }.toMap()
             }.orEmpty()
             for (key in node.keys()) {
                 val value = node.opt(key)
@@ -117,9 +127,19 @@ internal object AfterDarkEmbedApiProtocol {
                     val raw = value as? String
                     val url = safeUrl(raw, origin)
                     if (url != null && (hlsOrVideo(url) || lower in setOf("embed", "iframe", "streaming_url", "stream_url", "url", "src", "file", "hls", "mp4") || linkKey.matches(lower))) {
+                        val sameHost = runCatching { URI(url).host.equals(URI(origin).host, true) }.getOrDefault(false)
+                        val scopedHeaders = if (sameHost) headers else headers.filterKeys {
+                            !it.equals("X-Play-Grant", true) && !it.equals("Origin", true)
+                        }
+                        val serverGrant = node.optString("grant").takeIf {
+                            sameHost && URI(url).path.orEmpty().contains("/api/stream/") &&
+                                it.length in 12..1024 && it.all { c -> c.isLetterOrDigit() || c in "-_.~" }
+                        }
+                        val mediaHeaders = if (serverGrant != null && scopedHeaders.keys.none { it.equals("X-Play-Grant", true) })
+                            scopedHeaders + ("X-Play-Grant" to serverGrant) else scopedHeaders
                         val source = ParsedSource("TV intégré", service.ifBlank { key }, "TV intégré", url,
                             quality, language, if (hlsOrVideo(url)) "direct" else "embed", false,
-                            referer, headers, emptyList())
+                            referer, mediaHeaders, emptyList())
                         results[AfterDarkSourcePolicy.sourceKey(source)] = source
                     }
                 }

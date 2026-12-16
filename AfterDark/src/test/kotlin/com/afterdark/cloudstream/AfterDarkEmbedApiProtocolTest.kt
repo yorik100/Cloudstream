@@ -26,4 +26,21 @@ class AfterDarkEmbedApiProtocolTest {
         assertEquals("https://video.example/a.m3u8",
             AfterDarkEmbedApiProtocol.safeUrl("https://video.example/a.m3u8", "https://example.com"))
     }
+
+    @Test fun followsNestedPublicGuestSourceGroups() {
+        val json = """{"links":{"vf":[{"name":"Serveur VF","url":"https://player.example/embed/movie-771"}],"vostfr":[{"name":"VO","url":"//cdn.example/movie.m3u8"}]}}"""
+        val sources = AfterDarkEmbedApiProtocol.parse(json, "https://api.gstrm.mom", PlaybackRequest(771, "movie", "Film"))
+        assertEquals(2, sources.size)
+        assertTrue(sources.any { it.url == "https://player.example/embed/movie-771" })
+        assertTrue(sources.any { it.url == "https://cdn.example/movie.m3u8" })
+    }
+
+    @Test fun forwardsOnlySameOriginServerIssuedPlaybackGrant() {
+        val token = "server-issued-guest-token-123"
+        val json = """{"streams":[{"url":"https://api.gstrm.mom/api/stream/demo.m3u8","headers":{"X-Play-Grant":"$token"}},{"url":"https://external.example/movie.m3u8","headers":{"X-Play-Grant":"$token"}}]}"""
+        val sources = AfterDarkEmbedApiProtocol.parse(json, "https://api.gstrm.mom")
+        assertEquals(2, sources.size)
+        assertEquals(token, sources.first { it.url.startsWith("https://api.gstrm.mom/") }.headers["X-Play-Grant"])
+        assertTrue(sources.first { it.url.startsWith("https://external.example/") }.headers.keys.none { it.equals("X-Play-Grant", true) })
+    }
 }
