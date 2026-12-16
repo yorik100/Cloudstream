@@ -13,7 +13,7 @@ import javax.net.ssl.HttpsURLConnection
 
 /** Direct HTTPS only. Never retries an HTTP denial through another transport. */
 internal object AfterDarkNativeHttps {
-    const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+    const val USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
     const val ACCEPT = "*/*"
     private const val TAG = "AfterDarkNativeHttps"
     @Volatile private var modern: DirectTransport? = null
@@ -33,7 +33,7 @@ internal object AfterDarkNativeHttps {
                 Log.w(TAG, "HttpEngine indisponible : ${error.javaClass.simpleName}")
             }
         }
-        Log.i(TAG, "v155 : transport=${if (modern != null) "HttpEngine" else "HttpsURLConnection"} ; Tor désactivé ; WebView désactivée")
+        Log.i(TAG, "v157 : transport=${if (modern != null) "HttpEngine" else "HttpsURLConnection"} ; Tor désactivé ; WebView désactivée")
     }
 
     internal data class Response(

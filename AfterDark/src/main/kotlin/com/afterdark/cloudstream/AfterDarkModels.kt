@@ -10,6 +10,7 @@ data class PlaybackRequest(
     val releaseYear: Int? = null,
     val season: Int? = null,
     val episode: Int? = null,
+    val imdb: String? = null,
 ) {
     val titleKey: String
         get() = "$type-$tmdbId"
@@ -37,6 +38,7 @@ data class PlaybackRequest(
             "title" to title,
         )
         releaseYear?.let { values["releaseYear"] = it.toString() }
+        imdb?.takeIf { Regex("""tt\d{7,10}""").matches(it) }?.let { values["imdb"] = it }
         season?.let { values["season"] = it.toString() }
         episode?.let { values["episode"] = it.toString() }
 
@@ -68,6 +70,7 @@ data class PlaybackRequest(
                 releaseYear = values["releaseYear"]?.toIntOrNull(),
                 season = season,
                 episode = episode,
+                imdb = values["imdb"]?.takeIf { Regex("""tt\d{7,10}""").matches(it) },
             )
         }
 

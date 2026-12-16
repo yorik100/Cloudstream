@@ -46,7 +46,7 @@ internal class AfterDarkDomainResolver {
 
     /** Explicit retry after an error on the CloudStream home screen.
      * Removes both the cached candidate and the 403 cooldown so the complete
-     * registry -> candidate -> WebView validation is performed again.
+     * registry -> candidate -> direct HTTPS validation is performed again.
      */
     suspend fun resetForRetry() = resolutionMutex.withLock {
         cachedOrigin = null
@@ -194,7 +194,7 @@ internal class AfterDarkDomainResolver {
         return validateWithClassicHttp(publishedOrigin, attempted).also { validated ->
             if (validated == null && browserProbeUseful(lastFailureMessage)) {
                 publishedBrowserCandidate = publishedOrigin
-                Log.w(TAG, "Registre : candidat publié conservé pour vérification WebView")
+                Log.w(TAG, "Registre : candidat publié conservé pour diagnostic HTTPS direct")
             }
         }
     }
@@ -240,7 +240,7 @@ internal class AfterDarkDomainResolver {
             validateWithClassicHttp(candidate, attempted, trustedFallback = true)?.let { return it }
             if (publishedBrowserCandidate == null && browserProbeUseful(lastFailureMessage)) {
                 publishedBrowserCandidate = candidate
-                Log.w(TAG, "KeepLink : candidat publié conservé pour vérification WebView")
+                Log.w(TAG, "KeepLink : candidat publié conservé pour diagnostic HTTPS direct")
             }
         }
         return null
@@ -394,7 +394,7 @@ internal class AfterDarkDomainResolver {
         const val DENIAL_COOLDOWN_MS = 5_000L
 
         // The Server and CF-Ray headers alone do not prove a challenge.
-        /** A published link is worth probing in a browser after a native
+        /** A published link is worth keeping for diagnostics after a native
          * connection failure or denial, never after a definite 404/410. */
         internal fun browserProbeUseful(failure: String?): Boolean = failure != null &&
             (failure.startsWith("GoStrm : connexion impossible") ||

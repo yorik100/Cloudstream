@@ -29,7 +29,6 @@ import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.async
@@ -64,10 +63,8 @@ class AfterDarkProvider : MainAPI() {
     private val apiHeaders = (AfterDarkDomainResolver.SOURCE_HEADERS - "User-Agent") + mapOf(
         "Accept" to "application/json,application/x-ndjson;q=0.9,*/*;q=0.8",
     )
-    // Stream hosts are distinct from the first-party GoStrm API. Keep the
-    // existing media/extractor UA for those hosts, but NEVER fetch it from
-    // apiHeaders, which intentionally has no User-Agent since v133.
-    private val mediaUserAgent = AfterDarkDomainResolver.SOURCE_HEADERS.getValue("User-Agent")
+    // Use the user's verified real Chrome User-Agent consistently on media.
+    private val mediaUserAgent = AfterDarkNativeHttps.USER_AGENT
 
     private suspend fun ensureAfterDarkDomain(): String? = domainResolver.resolve()?.also {
         mainUrl = it
@@ -78,10 +75,11 @@ class AfterDarkProvider : MainAPI() {
     }
 
     private suspend fun requireAfterDarkDomainForPlayback() {
-        if (ensureAfterDarkDomain() == null) {
-            throw ErrorLoadingException(
-                domainResolver.lastFailureMessage ?: "Le lien AfterDark / GoStrm n'a pas été trouvé",
-            )
+        val origin = ensureAfterDarkDomain() ?: throw ErrorLoadingException(
+            domainResolver.lastFailureMessage ?: "Le lien AfterDark / GoStrm n'a pas été trouvé",
+        )
+        if (!domainResolver.isNativeValidated(origin)) {
+            throw ErrorLoadingException("Accès HTTPS direct GoStrm non confirmé : aucun navigateur de secours")
         }
     }
 
@@ -90,25 +88,12 @@ class AfterDarkProvider : MainAPI() {
         "series" to "Séries populaires",
     )
 
-    private val homeRetryMutex = Mutex()
-    private var lastHomeFailureOrigin: String? = null
-    private var lastHomeFailureSeenAtMs = 0L
-
-    /** The published origin alone is NOT proof that the site accepts us.
-     * CloudStream's own ErrorLoadingException screen supplies a Retry action.
-     * After a failure has been visible for at least 2 seconds, a new first
-     * home-page request can restart discovery + WebView validation from zero.
-     * The mutex makes Film and Series requests share that one restart.
+    /** TMDB catalogue/details need no GoStrm validation.
+     * The published GoStrm URL remains only a local CloudStream media ID.
+     * Do not turn an unrelated Cloudflare denial into empty home/search rows.
      */
-    private suspend fun catalogueOrigin(retryFromHome: Boolean = false): String {
-        val origin = ensureAfterDarkDomain() ?: throw ErrorLoadingException(
-            domainResolver.lastFailureMessage ?: "GoStrm : domaine introuvable",
-        )
-        if (!domainResolver.isNativeValidated(origin)) {
-            throw ErrorLoadingException("GoStrm : accès HTTPS direct non confirmé")
-        }
-        return origin
-    }
+    private suspend fun catalogueOrigin(retryFromHome: Boolean = false): String = mainUrl
+
 
     private fun JSONObject.stringOrNull(key: String): String? =
         if (isNull(key)) null else optString(key).trim().takeIf(String::isNotEmpty)
@@ -252,7 +237,7 @@ class AfterDarkProvider : MainAPI() {
         val currentUrl = "$origin/watch/$type-$id"
         if (type == "movie") {
             return newMovieLoadResponse(title, currentUrl, TvType.Movie,
-                PlaybackRequest(id, type, title, year).encode()) {
+                PlaybackRequest(id, type, title, year, imdb = details.stringOrNull("imdb_id")).encode()) {
                 posterUrl = poster
                 backgroundPosterUrl = backdrop
                 this.year = year
@@ -353,27 +338,50 @@ class AfterDarkProvider : MainAPI() {
     ): Boolean {
         var emitted = false
         withTimeoutOrNull(LOAD_LINKS_WORK_MS) {
-            requireAfterDarkDomainForPlayback()
             val request = PlaybackRequest.decode(data)
                 ?: throw ErrorLoadingException("Données AfterDark invalides")
-            val title = apiObject("/api/watch-title?${GostrmProtocol.targetQuery(request)}")
-            val query = runCatching { GostrmProtocol.streamsQuery(request, title) }.getOrElse {
-                throw ErrorLoadingException("GoStrm a renvoyé un autre titre ou épisode")
+            // Prefer the native TV API discovered in the official APK. The
+            // account-based /play endpoint might reject guest/device-only access.
+            // No OAuth flow or official-app credentials are borrowed.
+            val tv = AfterDarkTvGuest.play(request)
+            val origin: String
+            val title: JSONObject
+            val sources: List<ParsedSource>
+            if (tv.sources.isNotEmpty()) {
+                origin = AfterDarkTvGuest.API_ORIGIN
+                title = JSONObject()
+                sources = tv.sources.sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
+                Log.i(PROVIDER_TAG, "GoStrm TV native guest path: ${sources.size} sources")
+            } else {
+                // Preserve the original watch-page route only when usable.
+                // A denial of both paths reports both diagnoses, not a false
+                // 'no sources' message or another Tor/browser retry.
+                try {
+                    requireAfterDarkDomainForPlayback()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Log.w(PROVIDER_TAG, "TV guest failed: ${tv.diagnostic}; web route unavailable", failure)
+                    throw ErrorLoadingException("${tv.diagnostic} ; accès Web GoStrm : ${failure.message ?: "indisponible"}")
+                }
+                origin = mainUrl
+                title = apiObject("/api/watch-title?${GostrmProtocol.targetQuery(request)}")
+                val query = runCatching { GostrmProtocol.streamsQuery(request, title) }.getOrElse {
+                    throw ErrorLoadingException("GoStrm a renvoyé un autre titre ou épisode")
+                }
+                // Preserve the native NDJSON parser and existing extractors.
+                sources = apiRequest(
+                    "/api/streams?$query", request.watchUrl(origin), 60L,
+                    nativeDecode = { response ->
+                        runInterruptible(Dispatchers.IO) {
+                            response.body?.charStream()?.buffered()?.use { reader ->
+                                GostrmProtocol.parseStreamLines(reader.lineSequence(), origin)
+                            } ?: emptyList()
+                        }
+                    },
+                    browserDecode = { GostrmProtocol.parseStreams(it, origin) },
+                ).sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
             }
-            val origin = mainUrl
-            // Native NDJSON is decoded a line at a time; the browser path still
-            // returns a complete response. Do not retain signed playback responses.
-            val sources = apiRequest(
-                "/api/streams?$query", request.watchUrl(origin), 60L,
-                nativeDecode = { response ->
-                    runInterruptible(Dispatchers.IO) {
-                        response.body?.charStream()?.buffered()?.use { reader ->
-                            GostrmProtocol.parseStreamLines(reader.lineSequence(), origin)
-                        } ?: emptyList()
-                    }
-                },
-                browserDecode = { GostrmProtocol.parseStreams(it, origin) },
-            ).sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
             if (sources.isEmpty()) {
                 Log.w(PROVIDER_TAG, "GoStrm /api/streams : aucune source exploitable " +
                     "pour ${request.type}-${request.tmdbId}, vérifier JSON/NDJSON et disponibilité")
