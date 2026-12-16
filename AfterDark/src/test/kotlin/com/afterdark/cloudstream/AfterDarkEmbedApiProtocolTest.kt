@@ -1,0 +1,29 @@
+package com.afterdark.cloudstream
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class AfterDarkEmbedApiProtocolTest {
+    @Test fun resolvesFilecodeFromPublicEmbedPath() {
+        assertEquals("abc123", AfterDarkEmbedApiProtocol.fileCode("https://video.example/e/abc123"))
+        assertEquals("abc123", AfterDarkEmbedApiProtocol.fileCode("https://video.example/embed-abc123.html"))
+        assertNull(AfterDarkEmbedApiProtocol.fileCode("https://video.example/not-embed/abc123"))
+    }
+
+    @Test fun derivesMoviezJsonEndpointOnSameHost() {
+        assertEquals("/api/films?id=771&idType=tmdb",
+            AfterDarkEmbedApiProtocol.moviezCataloguePath("https://video.example/embed/movie-771"))
+        assertEquals("/api/series?id=1399&idType=tmdb&sa=2&epi=3",
+            AfterDarkEmbedApiProtocol.moviezCataloguePath("https://video.example/embed/serie-1399?sa=2&epi=3"))
+        assertNull(AfterDarkEmbedApiProtocol.moviezCataloguePath("https://video.example/elsewhere/movie-771"))
+    }
+
+    @Test fun blocksLocalAndUnsafeMediaAddresses() {
+        assertNull(AfterDarkEmbedApiProtocol.safeUrl("http://video.example/a.m3u8", "https://example.com"))
+        assertNull(AfterDarkEmbedApiProtocol.safeUrl("https://127.0.0.1/a.m3u8", "https://example.com"))
+        assertNull(AfterDarkEmbedApiProtocol.safeUrl("https://localhost/a.m3u8", "https://example.com"))
+        assertNull(AfterDarkEmbedApiProtocol.safeUrl("title of an episode", "https://example.com"))
+        assertEquals("https://video.example/a.m3u8",
+            AfterDarkEmbedApiProtocol.safeUrl("https://video.example/a.m3u8", "https://example.com"))
+    }
+}
