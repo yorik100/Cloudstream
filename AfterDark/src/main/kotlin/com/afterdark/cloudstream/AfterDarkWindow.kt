@@ -334,13 +334,11 @@ internal class AfterDarkWindow(
     }
 
     fun open() {
-        val choices = arrayOf("WebView native (diagnostic)", "WebView UA configuré (diagnostic)", "Navigateur externe (manuel)", "TLS · WebView native", "TLS · WebView UA configuré", "TLS · GeckoView expérimental")
-        AlertDialog.Builder(activity).setTitle("AfterDark v169 · Diagnostic")
+        val choices = arrayOf("WebView native (diagnostic)", "WebView UA configuré (diagnostic)", "Navigateur externe (manuel)", "TLS · WebView native", "TLS · WebView UA configuré")
+        AlertDialog.Builder(activity).setTitle("AfterDark v167 · Diagnostic")
             .setItems(choices) { _, which ->
                 if (closed) return@setItems
-                if (which == 5) {
-                    GeckoProbe.show(activity) { cancel("Diagnostic GeckoView terminé.") }
-                } else if (which == 2) {
+                if (which == 2) {
                     record("external.browser", JSONObject().put("host", host(startUrl)))
                     runCatching { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(startUrl))) }
                     cancel("Test externe : le journal WebView ne couvre pas le navigateur externe.")

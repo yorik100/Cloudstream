@@ -1,6 +1,6 @@
 import com.lagradost.cloudstream3.gradle.tasks.CompileDexTask
 
-version = 169
+version = 171
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
         (System.getenv("GITHUB_REPOSITORY") ?: "yorik100/Cloudstream") +
@@ -50,29 +50,4 @@ cloudstream {
     language = "fr"
     iconUrl = "$publishedIconBase/KeepLinkAfterDark.png"
     isCrossPlatform = false
-}
-
-// Include the experimental diagnostic payload in ordinary builds unless explicitly disabled.
-if (providers.gradleProperty("geckoProbe").orNull != "false") {
-    repositories { maven { url = uri("https://maven.mozilla.org/maven2/") } }
-    val geckoArchive = configurations.create("geckoProbeArchive") {
-        isCanBeConsumed = false
-        isTransitive = false
-    }
-    val geckoVersion = providers.gradleProperty("geckoVersion").orElse("+").get()
-    dependencies { add(geckoArchive.name, "org.mozilla.geckoview:geckoview:$geckoVersion@aar") }
-    val unpackGecko = tasks.register<Sync>("unpackGeckoProbe") {
-        from(provider { zipTree(zipTree(geckoArchive.singleFile).matching { include("classes.jar") }.singleFile) })
-        include("**/*.class")
-        into(layout.buildDirectory.dir("intermediates/gecko-probe"))
-    }
-    tasks.withType<CompileDexTask>().configureEach { input.from(unpackGecko) }
-    tasks.withType<Zip>().configureEach {
-        if (name == "make") {
-            from(provider { zipTree(geckoArchive.singleFile) }) {
-                include("jni/arm64-v8a/**", "assets/**", "res/**", "AndroidManifest.xml", "R.txt", "libs/**")
-                into("gecko-probe-aar")
-            }
-        }
-    }
 }
