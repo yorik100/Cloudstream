@@ -340,51 +340,38 @@ class AfterDarkProvider : MainAPI() {
         withTimeoutOrNull(LOAD_LINKS_WORK_MS) {
             val request = PlaybackRequest.decode(data)
                 ?: throw ErrorLoadingException("Données AfterDark invalides")
-            // The APK's /catalog/titles is metadata, not a stream API.
-            // Resolve public media URLs before asking for an ad session: the
-            // ad service uses an account Bearer token in the TV application.
-            // The v159 route asked for an ad even when the catalog exposed
-            // no playable source, then sent an unsigned request after HTTP 426.
-            val discovery = AfterDarkTvEmbeddedSources.discover(request, mainUrl)
-            val registration = AfterDarkTvGuest.enrollment()
-            val gate = if (registration.registered || discovery.sources.isNotEmpty()) {
-                AfterDarkTvAdGate.checkpoint(request)
-            } else AfterDarkTvAdGate.State.Unavailable(
-                "Service publicitaire non interrogé sans attestation acceptée : ${registration.diagnostic}",
-            )
-            if (gate is AfterDarkTvAdGate.State.Pending) {
-                throw ErrorLoadingException(gate.instructions)
-            }
-            val tv = if (gate is AfterDarkTvAdGate.State.Complete && discovery.sources.isEmpty()) {
-                // Do not mistake server-verified advertising for OAuth access.
-                // The official TV /play API still attaches an account Bearer.
-                AfterDarkTvGuest.play(request)
-            } else null
-            val sources = (tv?.sources?.takeIf { it.isNotEmpty() } ?: discovery.sources)
+            // The official TV APK does not make device attestation a universal
+            // prerequisite to source discovery. Its ads API requires a session
+            // Bearer; registration by itself does not grant ad access. Do NOT
+            // block public playback on a knowingly unauthorized ad request.
+            // In particular, HTTP 426 on /library/devices/challenge is not a
+            // negative answer about independently published media sources.
+            // Try the native endpoint first, as the TV client does. A 401 is
+            // cached during this extension launch and is NOT interpreted as
+            // proof of ad completion or accepted device registration.
+            val tv = AfterDarkTvGuest.play(request)
+            // Only if that request cannot serve a source, try public watch
+            // endpoints. Cloudflare 403 is recorded separately from TV 401.
+            val discovery = if (tv.sources.isEmpty()) {
+                AfterDarkTvEmbeddedSources.discover(request, mainUrl)
+            } else AfterDarkTvEmbeddedSources.Attempt(emptyList(), "API Web non sollicitée : sources TV obtenues")
+            val sources = (tv.sources.takeIf { it.isNotEmpty() } ?: discovery.sources)
                 .sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
             if (sources.isEmpty()) {
                 val reason = buildString {
                     append(discovery.diagnostic)
-                    append(" ; appareil : ").append(registration.diagnostic)
-                    when (gate) {
-                        is AfterDarkTvAdGate.State.Unavailable ->
-                            append(" ; publicités : ").append(gate.explanation)
-                        is AfterDarkTvAdGate.State.Complete ->
-                            append(" ; publicités vérifiées, ").append(tv?.diagnostic ?: "aucun lien vidéo public")
-                        else -> Unit
-                    }
+                    append(" ; API TV : ").append(tv.diagnostic)
+                    append(" ; publicités : l'APK nécessite un jeton de session pour /ads/session")
+                    append(" ; nouvelle clé locale créée au chargement, mais elle ne confère pas d'accès serveur")
                 }
-                Log.w(PROVIDER_TAG, "Guest API failure: $reason")
+                Log.w(PROVIDER_TAG, "Guest source lookup failure: $reason")
                 throw ErrorLoadingException("GoStrm : $reason")
             }
-            if (gate is AfterDarkTvAdGate.State.Unavailable) {
-                // The APK handles an unavailable ad service separately from
-                // source resolution. A source must genuinely be public here;
-                // we neither forge `done=true` nor a playback grant.
-                Log.w(PROVIDER_TAG, "Ad service unavailable; attempting only sources already public: ${gate.explanation}")
-            }
-            // Existing native media extraction/probes remain unchanged.
-            val origin = if (tv?.sources?.isNotEmpty() == true) AfterDarkTvGuest.API_ORIGIN else mainUrl
+            // The official TV APK continues when its advertising service is
+            // unreachable; advertising errors do not invalidate already public
+            // source URLs. We NEVER mark a paid advert as watched, nor issue a
+            // playback grant. No separate ad requests are performed here.
+            val origin = if (tv.sources.isNotEmpty()) AfterDarkTvGuest.API_ORIGIN else mainUrl
             val title = JSONObject()
             Log.i(PROVIDER_TAG, "GoStrm guest embedded sources: ${sources.size}")
             Log.i(PROVIDER_TAG, "GoStrm ${request.sessionKey}: ${sources.size} sources")

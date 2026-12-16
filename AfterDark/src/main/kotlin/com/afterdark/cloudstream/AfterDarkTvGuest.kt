@@ -33,6 +33,7 @@ internal object AfterDarkTvGuest {
     private var registrationAttempted = false
     @Volatile private var enrollmentDiagnostic = "Inscription appareil non tentée"
     private var launchId = UUID.randomUUID().toString()
+    @Volatile private var anonymousPlayRefusal: Attempt? = null
     // RAM-only. A new device enrollment is attempted on every extension load.
     private var sessionDeviceId: String? = null
 
@@ -41,7 +42,9 @@ internal object AfterDarkTvGuest {
         sessionDeviceId = null
         registrationAttempted = false
         launchId = UUID.randomUUID().toString()
-        enrollmentDiagnostic = "Nouvelle session, défi d'attestation non demandé"
+        anonymousPlayRefusal = null
+        val identity = AfterDarkEphemeralIdentity.beginNewLaunch()
+        enrollmentDiagnostic = "Identité ECDSA locale ${identity.fingerprint}, non enregistrée auprès du serveur"
         // Remove the persistent registration ID written by the previous version.
         appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
         // Attestation certificates must bind to a fresh server challenge.
@@ -56,7 +59,7 @@ internal object AfterDarkTvGuest {
                 Log.w(TAG, "AndroidKeyStore is unavailable for this host")
             }
         }
-        Log.i(TAG, "v160 session unique=${launchId.take(8)} ; clé précédente effacée ; nouvel appareil non enregistré")
+        Log.i(TAG, "v161 session=${launchId.take(8)} clefECDSA=${AfterDarkEphemeralIdentity.fingerprint()} générée dès le chargement ; appareil GoStrm non enregistré")
     }
 
     internal data class Enrollment(val registered: Boolean, val diagnostic: String)
@@ -133,9 +136,10 @@ internal object AfterDarkTvGuest {
         }
     }
 
-    /** The APK's advertising API normally obtains a Bearer access token from
-     * its encrypted account store. No OAuth, no invented credential. A refused
-     * enrollment is not followed by a knowingly unauthorized ad request.
+    /**
+     * The TV APK's advertising API obtains an OAuth Bearer access token. This
+     * method is reserved for an actually authorized client; registration is
+     * not a substitute for account access. The playback path does not call it.
      */
     internal data class AdHttpResult(val status: Int?, val body: String, val diagnostic: String = "")
 
@@ -208,12 +212,13 @@ internal object AfterDarkTvGuest {
     }
 
     /**
-     * The TV APK sends a Bearer token on /play. We deliberately do not invent
-     * one or require a login. If the server requires one, report HTTP 401/403.
-     * The route may independently allow an anonymous, device-attested request.
+     * Probe /play without pretending to have the Bearer token that the TV APK
+     * normally obtains from its session store. Only HTTP 401 is cached for
+     * this extension load; HTTP 403 can be specific to the requested media.
+     * No registration/attestation is forced as a prerequisite to this probe.
      */
     suspend fun play(request: PlaybackRequest): Attempt {
-        val deviceId = ownRegisteredDevice()
+        anonymousPlayRefusal?.let { return it }
         val query = linkedMapOf(
             "type" to request.type, "tmdb" to request.tmdbId.toString(),
             "title" to request.title, "delivery" to "direct",
@@ -227,10 +232,10 @@ internal object AfterDarkTvGuest {
         val path = "/play?${GostrmProtocol.query(query)}"
         return try {
             val reply = request(
-                "GET", path, accept = "application/x-ndjson", signedDeviceId = deviceId,
+                "GET", path, accept = "application/x-ndjson", signedDeviceId = null,
                 timeoutSeconds = 55,
             )
-            Log.i(TAG, "TV /play ${reply.diagnostic} signed=${deviceId != null} rayPresent=${reply.ray != null}")
+            Log.i(TAG, "TV /play ${reply.diagnostic} auth=absent rayPresent=${reply.ray != null}")
             val sources = if (reply.code == 200) {
                 GostrmProtocol.parseStreams(reply.body, API_ORIGIN)
             } else emptyList()
@@ -240,7 +245,9 @@ internal object AfterDarkTvGuest {
                 403 -> "API TV HTTP 403 : accès non autorisé (attestation ou règles serveur)"
                 else -> "API TV HTTP ${reply.code}"
             }
-            Attempt(reply.code, sources, summary)
+            val attempt = Attempt(reply.code, sources, summary)
+            if (reply.code == 401) anonymousPlayRefusal = attempt
+            attempt
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {

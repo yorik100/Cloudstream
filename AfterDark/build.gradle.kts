@@ -1,5 +1,5 @@
 
-version = 160
+version = 161
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
         (System.getenv("GITHUB_REPOSITORY") ?: "yorik100/Cloudstream") +
