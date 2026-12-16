@@ -31,6 +31,7 @@ internal object AfterDarkEmbeddedTor {
     private const val TAG = "AfterDarkEmbeddedTor"
     private const val BOOTSTRAP_TIMEOUT_MS = 150_000L
     private const val MAX_REDIRECTS = 5
+    private const val MAX_TOR_ATTEMPTS = 30
 
     @Volatile private var appContext: Context? = null
     @Volatile private var torClient: TorClient? = null
@@ -119,13 +120,16 @@ internal object AfterDarkEmbeddedTor {
         val maxTime = timeoutSeconds.coerceIn(5L, 120L)
 
         // SOCKS-style stream isolation creates separate exit circuits in
-        // Orchid. If a Tor exit receives HTTP 403, try two other isolation
-        // groups instead of assuming every Tor exit is denied.
+        // Orchid. Try up to MAX_TOR_ATTEMPTS isolation groups, starting
+        // with the last successful group. Stop on a non-403 HTTP response.
         val firstCircuit = preferredCircuit
         var last403: AfterDarkNativeHttps.Response? = null
         var lastNetworkError: IOException? = null
-        for (offset in 0..2) {
-            val circuitIndex = (firstCircuit + offset) % 3
+        for (offset in 0 until MAX_TOR_ATTEMPTS) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException("GoStrm Tor retry interrupted")
+            val attempt = offset + 1
+            val circuitIndex = (firstCircuit + offset) % MAX_TOR_ATTEMPTS
+            Log.i(TAG, "GoStrm Tor tentative $attempt/$MAX_TOR_ATTEMPTS ; groupe=${circuitIndex + 1}")
             val http = OkHttpClient.Builder()
                 .proxy(Proxy.NO_PROXY)
                 .socketFactory(client.getSocketFactory("afterdark-gostrm-$circuitIndex"))
@@ -144,13 +148,14 @@ internal object AfterDarkEmbeddedTor {
                 fetchOnCircuit(http, url, originalHost, maxBodyBytes)
             } catch (error: IOException) {
                 lastNetworkError = error
-                Log.w(TAG, "Circuit Tor ${circuitIndex + 1} non joignable", error)
-                if (offset < 2) continue
+                Log.w(TAG, "Circuit Tor ${circuitIndex + 1} non joignable ($attempt/$MAX_TOR_ATTEMPTS)", error)
+                if (Thread.currentThread().isInterrupted) throw InterruptedException("GoStrm Tor retry interrupted")
+                if (attempt < MAX_TOR_ATTEMPTS) continue
                 throw error
             }
-            if (result.statusCode == 403 && offset < 2) {
+            if (result.statusCode == 403 && attempt < MAX_TOR_ATTEMPTS) {
                 last403 = result
-                Log.w(TAG, "GoStrm Tor 403 sur circuit ${circuitIndex + 1}; nouvel essai isolé")
+                Log.w(TAG, "GoStrm Tor 403 sur circuit ${circuitIndex + 1} ($attempt/$MAX_TOR_ATTEMPTS); nouvel essai isolé")
                 continue
             }
             if (result.statusCode in 200..299) {
