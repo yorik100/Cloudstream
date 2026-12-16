@@ -51,6 +51,7 @@ internal class AfterDarkDomainResolver {
     suspend fun resetForRetry() = resolutionMutex.withLock {
         cachedOrigin = null
         nativeValidatedOrigin = null
+        AfterDarkEmbeddedTor.resetRouting()
         lastDeniedAt = 0L
         lastCatalogueInvalidation = 0L
         lastFailureMessage = null
@@ -72,6 +73,7 @@ internal class AfterDarkDomainResolver {
         lastCatalogueInvalidation = now
         cachedOrigin = null
         nativeValidatedOrigin = null
+        AfterDarkEmbeddedTor.resetRouting()
         Log.i(TAG, "Domaine invalidé après erreur catalogue")
         true
     }
@@ -296,6 +298,9 @@ internal class AfterDarkDomainResolver {
             return null
         }
         attempted[normalizedCandidate] = false
+        // Only registry / KeepLink / built-in GoStrm candidates may use Tor.
+        // Never allow TMDB or any arbitrary redirect into the Tor transport.
+        AfterDarkEmbeddedTor.allowOrigin(normalizedCandidate)
         Log.i(TAG, "Validation HTTP de $normalizedCandidate")
 
         val response = runCatching {

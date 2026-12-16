@@ -4,6 +4,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 
@@ -46,10 +48,38 @@ internal object AfterDarkNativeHttps {
         }
     }
 
+    /** Direct first; on a 403 from an explicitly published GoStrm origin,
+     * bootstrap Tor inside the plugin and retry over a Tor exit circuit.
+     * Once selected, the SAME Tor network transport is also used for playback
+     * APIs, never the CloudStream-wide client or TMDB. */
     suspend fun get(
         url: String,
         timeoutSeconds: Long,
         maxBodyBytes: Int = 512 * 1024,
+    ): Response {
+        if (AfterDarkEmbeddedTor.prefersTor(url)) {
+            return AfterDarkEmbeddedTor.get(url, timeoutSeconds, maxBodyBytes)
+        }
+        val direct = directGet(url, timeoutSeconds, maxBodyBytes)
+        if (direct.statusCode != 403 || !AfterDarkEmbeddedTor.permits(url)) return direct
+        Log.i("AfterDarkNativeHttps", "GoStrm HTTP 403 ; tentative réseau Tor embarqué")
+        return try {
+            AfterDarkEmbeddedTor.get(url, timeoutSeconds, maxBodyBytes)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw interrupted
+        } catch (error: Exception) {
+            Log.w("AfterDarkNativeHttps", "Tor indisponible après HTTP 403 ; repli sur la vérification classique", error)
+            direct
+        }
+    }
+
+    private suspend fun directGet(
+        url: String,
+        timeoutSeconds: Long,
+        maxBodyBytes: Int,
     ): Response = runInterruptible(Dispatchers.IO) {
         require(url.startsWith("https://", ignoreCase = true)) { "Only HTTPS is supported" }
         require(maxBodyBytes in 1..(4 * 1024 * 1024)) { "Invalid response size limit" }

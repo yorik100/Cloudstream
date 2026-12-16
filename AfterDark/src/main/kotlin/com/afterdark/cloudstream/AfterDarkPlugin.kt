@@ -14,6 +14,7 @@ class AfterDarkPlugin : Plugin() {
 
     override fun load(context: Context) {
         AfterDarkBrowserCatalogue.init(context)
+        AfterDarkEmbeddedTor.initialize(context)
         // Delete values written by older resolver versions. The current
         // domain is deliberately cached in RAM only.
         context.getSharedPreferences(
