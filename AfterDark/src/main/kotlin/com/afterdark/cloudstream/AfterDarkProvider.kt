@@ -340,48 +340,19 @@ class AfterDarkProvider : MainAPI() {
         withTimeoutOrNull(LOAD_LINKS_WORK_MS) {
             val request = PlaybackRequest.decode(data)
                 ?: throw ErrorLoadingException("Données AfterDark invalides")
-            // Prefer the native TV API discovered in the official APK. The
-            // account-based /play endpoint might reject guest/device-only access.
-            // No OAuth flow or official-app credentials are borrowed.
-            val tv = AfterDarkTvGuest.play(request)
-            val origin: String
-            val title: JSONObject
-            val sources: List<ParsedSource>
-            if (tv.sources.isNotEmpty()) {
-                origin = AfterDarkTvGuest.API_ORIGIN
-                title = JSONObject()
-                sources = tv.sources.sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
-                Log.i(PROVIDER_TAG, "GoStrm TV native guest path: ${sources.size} sources")
-            } else {
-                // Preserve the original watch-page route only when usable.
-                // A denial of both paths reports both diagnoses, not a false
-                // 'no sources' message or another Tor/browser retry.
-                try {
-                    requireAfterDarkDomainForPlayback()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    Log.w(PROVIDER_TAG, "TV guest failed: ${tv.diagnostic}; web route unavailable", failure)
-                    throw ErrorLoadingException("${tv.diagnostic} ; accès Web GoStrm : ${failure.message ?: "indisponible"}")
-                }
-                origin = mainUrl
-                title = apiObject("/api/watch-title?${GostrmProtocol.targetQuery(request)}")
-                val query = runCatching { GostrmProtocol.streamsQuery(request, title) }.getOrElse {
-                    throw ErrorLoadingException("GoStrm a renvoyé un autre titre ou épisode")
-                }
-                // Preserve the native NDJSON parser and existing extractors.
-                sources = apiRequest(
-                    "/api/streams?$query", request.watchUrl(origin), 60L,
-                    nativeDecode = { response ->
-                        runInterruptible(Dispatchers.IO) {
-                            response.body?.charStream()?.buffered()?.use { reader ->
-                                GostrmProtocol.parseStreamLines(reader.lineSequence(), origin)
-                            } ?: emptyList()
-                        }
-                    },
-                    browserDecode = { GostrmProtocol.parseStreams(it, origin) },
-                ).sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
+            // First-party JSON sources and the public TV catalog, then native
+            // embedded-player APIs. No account Bearer, no /play, no WebView.
+            val discovery = AfterDarkTvEmbeddedSources.discover(request, mainUrl)
+            if (discovery.sources.isEmpty()) {
+                Log.w(PROVIDER_TAG, "Guest embedded sources unavailable: ${discovery.diagnostic}")
+                throw ErrorLoadingException("GoStrm : ${discovery.diagnostic}")
             }
+            // A TV catalog response can contain external HTTPS embed sources;
+            // each source retains its own referer and origin for native probes.
+            val origin = mainUrl
+            val title = JSONObject()
+            val sources = discovery.sources.sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
+            Log.i(PROVIDER_TAG, "GoStrm guest embedded sources: ${sources.size}")
             if (sources.isEmpty()) {
                 Log.w(PROVIDER_TAG, "GoStrm /api/streams : aucune source exploitable " +
                     "pour ${request.type}-${request.tmdbId}, vérifier JSON/NDJSON et disponibilité")
@@ -512,11 +483,12 @@ class AfterDarkProvider : MainAPI() {
 
                 if (isEmbed) {
                     val nativeResolved = runCatching {
-                        AfterDarkNativeEmbedResolver.resolve(
-                            source = source,
-                            referer = sourceReferer,
-                            userAgent = mediaUserAgent,
-                        )
+                        AfterDarkNativeEmbedApi.resolve(source, sourceReferer)
+                            ?: AfterDarkNativeEmbedResolver.resolve(
+                                source = source,
+                                referer = sourceReferer,
+                                userAgent = mediaUserAgent,
+                            )
                     }.onFailure {
                         if (it is CancellationException) throw it
                         Log.w(
