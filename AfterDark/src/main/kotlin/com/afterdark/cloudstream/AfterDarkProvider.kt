@@ -30,12 +30,15 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
@@ -482,34 +485,53 @@ class AfterDarkProvider : MainAPI() {
             }
 
             Log.i(PROVIDER_TAG, "GoStrm ${request.sessionKey}: ${sources.size} sources")
-            val seenSubtitles = HashSet<ParsedSubtitle>()
-            suspend fun emitSubtitle(subtitle: ParsedSubtitle) {
-                if (!seenSubtitles.add(subtitle)) return
-                subtitleCallback(newSubtitleFile(subtitle.language, subtitle.url) {
-                    headers = subtitle.headers
-                })
-            }
-            // Collect embedded subtitles before the optional network request.
-            sources.forEach { source -> source.subtitles.forEach { emitSubtitle(it) } }
-            // The watch page supplements streams without embedded subtitles through
-            // this separate endpoint. A subtitle outage must not prevent playback.
-            title.stringOrNull("imdb")?.let { imdb ->
-                val params = linkedMapOf("type" to request.type, "imdb" to imdb)
-                if (request.type == "tv") {
-                    params["season"] = (request.season ?: 1).toString()
-                    params["episode"] = (request.episode ?: 1).toString()
-                }
-                try {
-                    withTimeoutOrNull(10_000L) {
-                        val subtitles = apiObject("/api/subtitles?${GostrmProtocol.query(params)}", 10L)
-                        GostrmProtocol.parseSubtitles(subtitles.optJSONArray("subtitles"), mainUrl)
-                            .forEach { emitSubtitle(it) }
+            // Subtitle metadata and checks are independent of media probes.
+            // Use a structured child: it cannot outlive this loadLinks request.
+            launch {
+                withTimeoutOrNull(30_000L) {
+                    val tracks = LinkedHashSet<ParsedSubtitle>()
+                    sources.forEach { tracks.addAll(it.subtitles) }
+                    title.stringOrNull("imdb")?.let { imdb ->
+                        val params = linkedMapOf("type" to request.type, "imdb" to imdb)
+                        if (request.type == "tv") {
+                            params["season"] = (request.season ?: 1).toString()
+                            params["episode"] = (request.episode ?: 1).toString()
+                        }
+                        try {
+                            withTimeoutOrNull(10_000L) {
+                                val subs = apiObject("/api/subtitles?${GostrmProtocol.query(params)}", 10L)
+                                tracks.addAll(GostrmProtocol.parseSubtitles(subs.optJSONArray("subtitles"), origin))
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Log.w(PROVIDER_TAG, "Sous-titres complémentaires indisponibles: ${error.javaClass.simpleName}")
+                        }
                     }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    Log.w(PROVIDER_TAG, "Sous-titres complémentaires indisponibles")
-                }
+                    val gate = Semaphore(4)
+                    val emitLock = Mutex()
+                    val emittedTracks = HashSet<ParsedSubtitle>()
+                    coroutineScope {
+                        tracks.forEach { track ->
+                            launch trackLaunch@ {
+                                try {
+                                    val playable = gate.withPermit { AfterDarkSubtitles.playable(track, origin) } ?: return@trackLaunch
+                                    emitLock.withLock {
+                                        if (emittedTracks.add(playable)) {
+                                            subtitleCallback(newSubtitleFile(playable.language, playable.url) {
+                                                headers = playable.headers
+                                            })
+                                        }
+                                    }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (error: Exception) {
+                                    Log.w(PROVIDER_TAG, "Piste ${track.language}: ${error.javaClass.simpleName}")
+                                }
+                            }
+                        }
+                    }
+                } ?: Log.w(PROVIDER_TAG, "Budget sous-titres atteint; les pistes validées restent disponibles")
             }
 
             val seen = HashSet<List<String>>()

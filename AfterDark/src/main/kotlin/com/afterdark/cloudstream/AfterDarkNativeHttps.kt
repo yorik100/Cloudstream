@@ -24,9 +24,9 @@ import javax.net.ssl.HttpsURLConnection
  * headers, TLS and network fingerprints can still differ from desktop curl.
  */
 internal object AfterDarkNativeHttps {
-    // Deliberately minimal curl-like headers, instead of a fictitious Chrome UA
-    // or CloudStream's globally injected default UA.
-    const val USER_AGENT = "curl/8.5.0"
+    // v149: use the Chrome Windows UA confirmed by the direct GoStrm API test.
+    // Keep the other headers and the independent HTTPS transport unchanged.
+    const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
     const val ACCEPT = "*/*"
 
     internal data class Response(
