@@ -1,6 +1,6 @@
 import com.lagradost.cloudstream3.gradle.tasks.CompileDexTask
 
-version = 164
+version = 165
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
         (System.getenv("GITHUB_REPOSITORY") ?: "yorik100/Cloudstream") +
