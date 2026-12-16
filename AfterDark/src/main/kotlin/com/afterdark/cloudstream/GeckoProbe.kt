@@ -35,6 +35,8 @@ internal object GeckoProbe {
         var stage = "class-loading"
         try {
             val loader = GeckoProbe::class.java.classLoader
+            report.put("pluginClassLoader", loader?.javaClass?.name ?: "bootstrap")
+            report.put("probeVersion", 169)
             val rt = Class.forName("org.mozilla.geckoview.GeckoRuntime", true, loader)
             val sc = Class.forName("org.mozilla.geckoview.GeckoSession", true, loader)
             val vc = Class.forName("org.mozilla.geckoview.GeckoView", true, loader)

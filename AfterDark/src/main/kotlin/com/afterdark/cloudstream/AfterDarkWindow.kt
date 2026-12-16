@@ -335,7 +335,7 @@ internal class AfterDarkWindow(
 
     fun open() {
         val choices = arrayOf("WebView native (diagnostic)", "WebView UA configuré (diagnostic)", "Navigateur externe (manuel)", "TLS · WebView native", "TLS · WebView UA configuré", "TLS · GeckoView expérimental")
-        AlertDialog.Builder(activity).setTitle("AfterDark v168 · Diagnostic")
+        AlertDialog.Builder(activity).setTitle("AfterDark v169 · Diagnostic")
             .setItems(choices) { _, which ->
                 if (closed) return@setItems
                 if (which == 5) {

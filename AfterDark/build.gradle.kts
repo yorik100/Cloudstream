@@ -1,6 +1,6 @@
 import com.lagradost.cloudstream3.gradle.tasks.CompileDexTask
 
-version = 168
+version = 169
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
         (System.getenv("GITHUB_REPOSITORY") ?: "yorik100/Cloudstream") +
@@ -52,8 +52,8 @@ cloudstream {
     isCrossPlatform = false
 }
 
-// Opt-in experiment: do not publish this large, unverified package by default.
-if (providers.gradleProperty("geckoProbe").orNull == "true") {
+// Include the experimental diagnostic payload in ordinary builds unless explicitly disabled.
+if (providers.gradleProperty("geckoProbe").orNull != "false") {
     repositories { maven { url = uri("https://maven.mozilla.org/maven2/") } }
     val geckoArchive = configurations.create("geckoProbeArchive") {
         isCanBeConsumed = false
