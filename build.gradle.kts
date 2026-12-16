@@ -12,7 +12,9 @@ buildscript {
 
     dependencies {
         classpath("com.android.tools.build:gradle:8.7.3")
-        classpath("com.github.recloudstream:gradle:-SNAPSHOT")
+        // Pin a known source revision instead of JitPack's broken floating -SNAPSHOT.
+        // This revision uses AGP 8.7.3, matching the version declared above.
+        classpath("com.github.recloudstream:gradle:81b1d424d2")
         // CloudStream master/pre-release is currently built with Kotlin 2.4.0.
         classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.0")
     }
