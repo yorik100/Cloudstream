@@ -31,7 +31,7 @@ internal object AfterDarkEmbeddedTor {
     private const val TAG = "AfterDarkEmbeddedTor"
     private const val BOOTSTRAP_TIMEOUT_MS = 150_000L
     private const val MAX_REDIRECTS = 5
-    private const val MAX_TOR_ATTEMPTS = 30
+    private const val MAX_TOR_ATTEMPTS = 60
     private const val TOR_CONNECT_TIMEOUT_SECONDS = 2L
 
     @Volatile private var appContext: Context? = null
