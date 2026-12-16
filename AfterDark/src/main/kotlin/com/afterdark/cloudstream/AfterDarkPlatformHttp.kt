@@ -55,7 +55,7 @@ internal class AfterDarkPlatformHttp(context: Context) : AfterDarkNativeHttps.Di
                     completed = true
                     if (continuation.isActive) continuation.resume(response)
                 }
-                val callback = object : UrlRequest.Callback() {
+                val callback = object : UrlRequest.Callback {
                     override fun onRedirectReceived(request: UrlRequest, info: UrlResponseInfo, newLocationUrl: String) {
                         try {
                             if (++redirects > 5) throw IOException("Too many redirects")
