@@ -111,6 +111,28 @@ internal object AfterDarkTvGuest {
         }
     }
 
+    /** Same public ad session endpoints used by GoStrm TV, without an account.
+     * A 401/403 is reported and never retried using an impersonated credential.
+     */
+    internal data class AdHttpResult(val status: Int?, val body: String)
+
+    suspend fun adsRequest(method: String, path: String): AdHttpResult {
+        require((method == "GET" || method == "POST") &&
+            (path == "/ads/session" && method == "POST" ||
+             path.matches(Regex("""/ads/session/[A-Za-z0-9_-]{1,160}""")) && method == "GET"))
+        return try {
+            val deviceId = ownRegisteredDevice()
+            val reply = request(method, path, signedDeviceId = deviceId, timeoutSeconds = 12)
+            Log.i(TAG, "TV ads endpoint: $method ${path.substringBeforeLast('/', "")}/... HTTP ${reply.code} signed=${deviceId != null}")
+            AdHttpResult(reply.code, reply.body)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "TV ads endpoint unavailable: ${error.javaClass.simpleName}")
+            AdHttpResult(null, "")
+        }
+    }
+
     private suspend fun ownRegisteredDevice(): String? = registrationMutex.withLock {
         val ctx = context ?: return@withLock null
         if (Build.VERSION.SDK_INT < 24 || !AfterDarkTvAttestation.available()) {

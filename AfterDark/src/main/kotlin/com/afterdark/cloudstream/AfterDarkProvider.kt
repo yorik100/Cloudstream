@@ -340,18 +340,37 @@ class AfterDarkProvider : MainAPI() {
         withTimeoutOrNull(LOAD_LINKS_WORK_MS) {
             val request = PlaybackRequest.decode(data)
                 ?: throw ErrorLoadingException("Données AfterDark invalides")
-            // First-party JSON sources and the public TV catalog, then native
-            // embedded-player APIs. No account Bearer, no /play, no WebView.
-            val discovery = AfterDarkTvEmbeddedSources.discover(request, mainUrl)
-            if (discovery.sources.isEmpty()) {
-                Log.w(PROVIDER_TAG, "Guest embedded sources unavailable: ${discovery.diagnostic}")
-                throw ErrorLoadingException("GoStrm : ${discovery.diagnostic}")
+            // Official guest TV playback shows a sponsor QR session first.
+            // Never fabricate a completed view: only the server's `done=true`
+            // authorizes progression after the user scans the sponsor links.
+            val gate = AfterDarkTvAdGate.checkpoint(request)
+            if (gate is AfterDarkTvAdGate.State.Pending) {
+                throw ErrorLoadingException(gate.instructions)
             }
-            // A TV catalog response can contain external HTTPS embed sources;
-            // each source retains its own referer and origin for native probes.
-            val origin = mainUrl
+            val tv = if (gate is AfterDarkTvAdGate.State.Complete) {
+                // The published TV /play API may still require an account
+                // Bearer; an ad grant is not automatically an OAuth token.
+                AfterDarkTvGuest.play(request)
+            } else null
+            val discovery = if (tv?.sources.isNullOrEmpty()) {
+                AfterDarkTvEmbeddedSources.discover(request, mainUrl)
+            } else null
+            val sources = (tv?.sources?.takeIf { it.isNotEmpty() } ?: discovery?.sources.orEmpty())
+                .sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
+            if (sources.isEmpty()) {
+                val reason = when (gate) {
+                    is AfterDarkTvAdGate.State.Complete ->
+                        "Publicités validées, mais lecture TV indisponible : ${tv?.diagnostic}; ${discovery?.diagnostic}"
+                    is AfterDarkTvAdGate.State.Unavailable ->
+                        "${gate.explanation} ; ${discovery?.diagnostic}"
+                    else -> discovery?.diagnostic.orEmpty()
+                }
+                Log.w(PROVIDER_TAG, "Guest sources unavailable after advertising check: $reason")
+                throw ErrorLoadingException("GoStrm : $reason")
+            }
+            // Existing native media extraction/probes remain unchanged.
+            val origin = if (tv?.sources?.isNotEmpty() == true) AfterDarkTvGuest.API_ORIGIN else mainUrl
             val title = JSONObject()
-            val sources = discovery.sources.sortedBy { AfterDarkSourcePolicy.isEmbed(it) }
             Log.i(PROVIDER_TAG, "GoStrm guest embedded sources: ${sources.size}")
             if (sources.isEmpty()) {
                 Log.w(PROVIDER_TAG, "GoStrm /api/streams : aucune source exploitable " +
