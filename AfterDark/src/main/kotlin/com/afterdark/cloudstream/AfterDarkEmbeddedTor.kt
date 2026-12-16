@@ -37,8 +37,7 @@ internal object AfterDarkEmbeddedTor {
     @Volatile private var appContext: Context? = null
     @Volatile private var torClient: TorClient? = null
     @Volatile private var torStartFailure: Throwable? = null
-    @Volatile private var preferredHost: String? = null
-    @Volatile private var preferredCircuit: Int = 0
+    private val routing = AfterDarkTorRouteState()
     private val allowedHosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val startLock = Any()
 
@@ -56,12 +55,11 @@ internal object AfterDarkEmbeddedTor {
     fun permits(url: String): Boolean = acceptedHost(url) != null
 
     fun prefersTor(url: String): Boolean =
-        acceptedHost(url)?.equals(preferredHost, ignoreCase = true) == true
+        acceptedHost(url)?.let { routing.snapshot(it).preferredGroup != null } == true
 
     /** Called on a user Retry or domain invalidation. Keep the warm Tor client. */
     fun resetRouting() {
-        preferredHost = null
-        preferredCircuit = 0
+        routing.reset()
     }
 
     private fun acceptedHost(url: String): String? {
@@ -121,19 +119,24 @@ internal object AfterDarkEmbeddedTor {
         val maxTime = timeoutSeconds.coerceIn(5L, 120L)
 
         // SOCKS-style stream isolation creates separate exit circuits in
-        // Orchid. Try up to MAX_TOR_ATTEMPTS isolation groups, starting
-        // with the last successful group. Stop on a non-403 HTTP response.
-        val firstCircuit = preferredCircuit
+        // Orchid. Retain the successful group for this host only; the group
+        // allocator is independent of the per-request retry limit and never
+        // wraps back to an old group on Retry. A group is not an exit IP.
+        val route = routing.snapshot(originalHost)
         var last403: AfterDarkNativeHttps.Response? = null
         var lastNetworkError: IOException? = null
         for (offset in 0 until MAX_TOR_ATTEMPTS) {
             if (Thread.currentThread().isInterrupted) throw InterruptedException("GoStrm Tor retry interrupted")
             val attempt = offset + 1
-            val circuitIndex = (firstCircuit + offset) % MAX_TOR_ATTEMPTS
-            Log.i(TAG, "GoStrm Tor tentative $attempt/$MAX_TOR_ATTEMPTS ; groupe=${circuitIndex + 1}")
+            val group = if (offset == 0) {
+                route.preferredGroup ?: routing.allocate()
+            } else {
+                routing.allocate()
+            }
+            Log.i(TAG, "GoStrm Tor tentative $attempt/$MAX_TOR_ATTEMPTS ; groupe=$group")
             val http = OkHttpClient.Builder()
                 .proxy(Proxy.NO_PROXY)
-                .socketFactory(client.getSocketFactory("afterdark-gostrm-$circuitIndex"))
+                .socketFactory(client.getSocketFactory("afterdark-gostrm-$group"))
                 // Remote DNS: Orchid recognizes the 240.0.0.1 placeholder;
                 // no Android DNS query for the destination GoStrm host.
                 .dns(Dns { host -> listOf(OrchidSocketFactory.unresolvedAddress(host)) })
@@ -150,15 +153,18 @@ internal object AfterDarkEmbeddedTor {
                 fetchOnCircuit(http, url, originalHost, maxBodyBytes)
             } catch (error: IOException) {
                 lastNetworkError = error
-                Log.w(TAG, "Circuit Tor ${circuitIndex + 1} non joignable ($attempt/$MAX_TOR_ATTEMPTS)", error)
                 if (Thread.currentThread().isInterrupted) throw InterruptedException("GoStrm Tor retry interrupted")
+                routing.forget(originalHost, group, route)
+                Log.w(TAG, "Groupe Tor $group non joignable ($attempt/$MAX_TOR_ATTEMPTS) ; ${error.javaClass.simpleName}", error)
                 if (attempt < MAX_TOR_ATTEMPTS) continue
                 throw error
             }
-            if (result.statusCode == 403 && attempt < MAX_TOR_ATTEMPTS) {
+            if (result.statusCode == 403) {
                 last403 = result
-                Log.w(TAG, "GoStrm Tor 403 sur circuit ${circuitIndex + 1} ($attempt/$MAX_TOR_ATTEMPTS); nouvel essai isolé")
-                continue
+                routing.forget(originalHost, group, route)
+                Log.w(TAG, "GoStrm Tor 403 ; groupe=$group ($attempt/$MAX_TOR_ATTEMPTS) ; " +
+                    "cf-mitigated=${result.mitigation ?: "absent"} ; cf-ray=${result.rayId ?: "absent"}")
+                if (attempt < MAX_TOR_ATTEMPTS) continue
             }
             if (result.statusCode in 200..299) {
                 val api = URI(result.finalUrl).path?.startsWith("/api/") == true
@@ -170,12 +176,11 @@ internal object AfterDarkEmbeddedTor {
                 // The resolver still checks the returned HTML/JSON before
                 // allowing catalogue data from TMDB. HTTP 200 alone is not
                 // sufficient to mark the domain validated.
-                if (expectedContent) {
-                    preferredHost = originalHost
-                    preferredCircuit = circuitIndex
+                if (expectedContent && !result.mitigation.equals("challenge", ignoreCase = true)) {
+                    routing.remember(originalHost, group, route)
                 }
             }
-            Log.i(TAG, "Tor GoStrm HTTP ${result.statusCode} via groupe=${circuitIndex + 1} " +
+            Log.i(TAG, "Tor GoStrm HTTP ${result.statusCode} via groupe=$group " +
                 "type=${result.contentType.orEmpty().substringBefore(';')}")
             return@runInterruptible result
         }
@@ -245,5 +250,42 @@ internal object AfterDarkEmbeddedTor {
             }
         }
         throw IOException("GoStrm Tor redirect loop")
+    }
+}
+
+/**
+ * Process-local routing bookkeeping. A Retry clears the preferred route, not
+ * the group sequence. The group number is a stream-isolation key, not an exit
+ * address. No changes to Orchid's own relay selection or guard policy.
+ */
+internal class AfterDarkTorRouteState {
+    data class Snapshot(val generation: Long, val preferredGroup: Long?)
+    private data class Preferred(val host: String, val group: Long)
+    private var sequence = 0L
+    private var generation = 0L
+    private var preferred: Preferred? = null
+
+    @Synchronized fun allocate(): Long = ++sequence
+
+    @Synchronized fun snapshot(host: String): Snapshot =
+        Snapshot(generation, preferred?.takeIf { it.host == host }?.group)
+
+    @Synchronized fun reset() {
+        generation++
+        preferred = null
+    }
+
+    @Synchronized fun forget(host: String, group: Long, snapshot: Snapshot) {
+        if (snapshot.generation == generation && preferred == Preferred(host, group)) {
+            preferred = null
+        }
+    }
+
+    @Synchronized fun remember(host: String, group: Long, snapshot: Snapshot) {
+        if (snapshot.generation != generation) return
+        // A concurrent request may have invalidated the reused route. Do not
+        // resurrect it when an older in-flight response eventually succeeds.
+        if (snapshot.preferredGroup == group && preferred != Preferred(host, group)) return
+        preferred = Preferred(host, group)
     }
 }
