@@ -44,13 +44,34 @@ internal class AfterDarkWindow(
     private val request: PlaybackRequest?,
     private val abort: (String) -> Unit,
 ) {
+    private var nativeMode = true
+    private var diagnosticOnly = true
+    @Volatile private var mainDenied = false
+    private val requestTimes = ArrayDeque<Long>()
+    private var peakRequestsPerSecond = 0
+    @Synchronized private fun countRequest() {
+        val now = SystemClock.elapsedRealtime()
+        while (requestTimes.isNotEmpty() && now - requestTimes.first() >= 1000) requestTimes.removeFirst()
+        requestTimes.addLast(now)
+        peakRequestsPerSecond = maxOf(peakRequestsPerSecond, requestTimes.size)
+    }
+    private fun safeHeaders(headers: Map<String, String>?, response: Boolean): JSONObject {
+        val allowed = if (response) setOf("server", "content-type", "retry-after", "cf-mitigated", "alt-svc")
+            else setOf("user-agent", "accept", "accept-language", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user")
+        return JSONObject().apply {
+            headers.orEmpty().forEach { (key, value) ->
+                val name = key.lowercase(java.util.Locale.ROOT)
+                if (name in allowed) put(name, value.take(512))
+            }
+        }
+    }
     private val debugEvents = ArrayDeque<JSONObject>()
     private var droppedDebugEvents = 0
     @Synchronized private fun record(type: String, data: JSONObject = JSONObject()) {
         if (debugEvents.size >= 500) { debugEvents.removeFirst(); droppedDebugEvents++ }
         debugEvents.addLast(JSONObject().put("time", System.currentTimeMillis()).put("type", type).put("data", data))
     }
-    @Synchronized private fun report(): String = JSONObject().put("format", "afterdark-webview-debug").put("events", JSONArray(debugEvents.toList())).put("droppedEvents", droppedDebugEvents).put("httpHeadersComplete", false).toString(2)
+    @Synchronized private fun report(): String = JSONObject().put("format", "afterdark-webview-debug").put("events", JSONArray(debugEvents.toList())).put("droppedEvents", droppedDebugEvents).put("peakObservedRequestsPerSecond", peakRequestsPerSecond).put("httpHeadersComplete", false).toString(2)
     private fun copyReport() {
         val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("AfterDark diagnostic", report()))
@@ -113,7 +134,7 @@ internal class AfterDarkWindow(
 
             // The same settings apply before loadUrl and before WebViewTransport.
             view.settings.apply {
-                userAgentString = AfterDarkWebPolicy.USER_AGENT
+                if (!nativeMode) userAgentString = AfterDarkWebPolicy.USER_AGENT
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 allowFileAccess = false
@@ -131,14 +152,14 @@ internal class AfterDarkWindow(
                 .put("configuredUserAgent", view.settings.userAgentString)
                 .put("androidSdk", android.os.Build.VERSION.SDK_INT)
                 .put("engine", runCatching { WebViewCompat.getCurrentWebViewPackage(activity)?.versionName }.getOrNull() ?: "unknown"))
-            check(view.settings.userAgentString == AfterDarkWebPolicy.USER_AGENT)
+            record("diagnostic.mode", JSONObject().put("native", nativeMode).put("passive", diagnosticOnly))
             val muted = runCatching {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) return@runCatching false
                 WebViewCompat.setAudioMuted(view, true)
                 WebViewCompat.isAudioMuted(view)
             }.getOrDefault(false)
             if (secondary && !muted) throw IllegalStateException("Audio WebView indisponible")
-            if (!secondary && request != null) {
+            if (!diagnosticOnly && !secondary && request != null) {
                 // Older providers install the observer on the first DOM poll.
                 runCatching {
                     if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -154,7 +175,7 @@ internal class AfterDarkWindow(
                 override fun onCreateWindow(
                     view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message,
                 ): Boolean {
-                    if (closed || secondary || child != null || request == null ||
+                    if (diagnosticOnly || closed || secondary || child != null || request == null ||
                         !AfterDarkWebPolicy.target(view.url, request)) return false
                     val automated = !isUserGesture && consumeAutomatedPopup(view)
                     if (!isUserGesture && !automated) return false
@@ -233,7 +254,7 @@ internal class AfterDarkWindow(
             } else {
                 navigation++
                 finished = false
-                httpError = 0
+                if (!mainDenied) httpError = 0
                 capture = false
                 observations.clear()
                 panel.status(tip)
@@ -244,7 +265,7 @@ internal class AfterDarkWindow(
             record("page.finished", JSONObject().put("host", host(url)))
             if (!closed && panel === main && allowed(url) && url == view.url) {
                 finished = true
-                view.evaluateJavascript("""JSON.stringify({userAgent:navigator.userAgent,platform:navigator.platform,language:navigator.language,secureContext:isSecureContext,readyState:document.readyState,clientHints:navigator.userAgentData?{brands:navigator.userAgentData.brands,mobile:navigator.userAgentData.mobile,platform:navigator.userAgentData.platform}:null})""") { raw ->
+                view.evaluateJavascript("""JSON.stringify({userAgent:navigator.userAgent,platform:navigator.platform,language:navigator.language,secureContext:isSecureContext,readyState:document.readyState,cookieEnabled:navigator.cookieEnabled,navigation:(()=>{const n=performance.getEntriesByType("navigation")[0];return n?{protocol:n.nextHopProtocol,status:n.responseStatus||null,redirectCount:n.redirectCount,responseStart:n.responseStart}:null})(),clientHints:navigator.userAgentData?{brands:navigator.userAgentData.brands,mobile:navigator.userAgentData.mobile,platform:navigator.userAgentData.platform}:null})""") { raw ->
                     runCatching { record("browser", JSONObject(org.json.JSONTokener(raw).nextValue() as String)) }
                 }
             }
@@ -253,9 +274,10 @@ internal class AfterDarkWindow(
         override fun onReceivedHttpError(
             view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse,
         ) {
-            record("http.error", JSONObject().put("host", host(request.url.toString())).put("status", errorResponse.statusCode).put("mainFrame", request.isForMainFrame))
+            record("http.error", JSONObject().put("host", host(request.url.toString())).put("status", errorResponse.statusCode).put("mainFrame", request.isForMainFrame).put("responseHeaders", safeHeaders(errorResponse.responseHeaders, true)))
             if (closed || panel !== main || !request.isForMainFrame) return
             httpError = errorResponse.statusCode
+            mainDenied = true
             if (httpError in setOf(403, 429, 503)) {
                 panel.status("HTTP $httpError. Termine la vérification si le site la propose.")
             } else cancel("GoStrm a répondu HTTP $httpError.")
@@ -283,7 +305,8 @@ internal class AfterDarkWindow(
 
         // Runs off the UI thread. Do not consume a response or forward cookies.
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-            record("request.observed", JSONObject().put("host", host(request.url.toString())).put("method", request.method).put("mainFrame", request.isForMainFrame))
+            countRequest()
+            record("request.observed", JSONObject().put("host", host(request.url.toString())).put("method", request.method).put("mainFrame", request.isForMainFrame).put("observedHeaders", safeHeaders(request.requestHeaders, false)).put("cookieHeaderPresent", request.requestHeaders.orEmpty().keys.any { it.equals("Cookie", true) }))
             val target = this@AfterDarkWindow.request ?: return null
             if (panel.secondary || !capture || request.isForMainFrame || request.method != "GET") return null
             val url = request.url.toString()
@@ -298,6 +321,22 @@ internal class AfterDarkWindow(
     }
 
     fun open() {
+        val choices = arrayOf("WebView native (diagnostic)", "WebView UA configuré (diagnostic)", "Navigateur externe (manuel)")
+        AlertDialog.Builder(activity).setTitle("AfterDark v166 · Diagnostic")
+            .setItems(choices) { _, which ->
+                if (closed) return@setItems
+                if (which == 2) {
+                    record("external.browser", JSONObject().put("host", host(startUrl)))
+                    runCatching { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(startUrl))) }
+                    cancel("Test externe : le journal WebView ne couvre pas le navigateur externe.")
+                } else {
+                    nativeMode = which == 0
+                    openPanel()
+                }
+            }.setOnCancelListener { cancel("Diagnostic annulé.") }.show()
+    }
+
+    private fun openPanel() {
         val panel = Panel(false)
         main = panel
         panel.show()
@@ -395,6 +434,7 @@ internal class AfterDarkWindow(
 
     suspend fun poll(): JSONObject? {
         val view = main?.view ?: return null
+        if (diagnosticOnly || mainDenied) return null
         if (!AfterDarkWebPolicy.firstParty(view.url) || child != null) return null
         val version = navigation
         val allowPlay = request != null && !attempted && finished && stillOnTarget() && view.hasWindowFocus()

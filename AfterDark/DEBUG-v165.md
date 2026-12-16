@@ -1,0 +1,2 @@
+# AfterDark v165 Fixed Debug
+Base : v164 WebView Fixed. Le bouton Debug copie le JSON dans le presse-papiers ; une boîte de dialogue propose aussi la copie à la fermeture. Le journal garde 500 événements, indique les pertes et masque les chemins, cookies et jetons. Les Client Hints JavaScript ne sont pas les en-têtes HTTP. Les requêtes observées ne constituent pas une capture réseau exhaustive. Les mécanismes de navigation et de lecture existants sont conservés. Version de diagnostic uniquement.
