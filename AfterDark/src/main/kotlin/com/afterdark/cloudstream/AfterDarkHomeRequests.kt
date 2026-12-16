@@ -12,6 +12,10 @@ internal class AfterDarkHomeRequests<K : Any, V : Any>(
     private val cached = mutableMapOf<K, Cached<V>>()
     private val inFlight = mutableMapOf<K, CompletableDeferred<V>>()
 
+    fun invalidate(key: K) {
+        synchronized(lock) { cached.remove(key) }
+    }
+
     suspend fun get(
         key: K,
         cacheIf: (V) -> Boolean = { true },

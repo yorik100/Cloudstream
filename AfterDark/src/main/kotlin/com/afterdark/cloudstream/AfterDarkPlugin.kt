@@ -6,22 +6,18 @@ import com.lagradost.cloudstream3.plugins.Plugin
 
 @CloudstreamPlugin
 class AfterDarkPlugin : Plugin() {
+    private var browser: AfterDarkBrowser? = null
 
     override fun load(context: Context) {
-        AfterDarkNativeHttps.initialize(context)
-        AfterDarkTvGuest.initialize(context)
-        AfterDarkTvAdGate.reset()
-        // Delete values written by older resolver versions. The current
-        // domain is deliberately cached in RAM only.
-        context.getSharedPreferences(
-            AfterDarkDomainResolver.LEGACY_PREFERENCES_NAME,
-            Context.MODE_PRIVATE,
-        ).edit().clear().apply()
+        browser?.dispose()
+        val session = AfterDarkBrowser(context)
+        browser = session
+        registerMainAPI(AfterDarkProvider(session))
+    }
 
-        val provider = AfterDarkProvider()
-        registerMainAPI(provider)
-
-        // TMDB home/search require no GoStrm origin test. Native domain
-        // discovery only runs if TV guest playback cannot supply sources.
+    override fun beforeUnload() {
+        browser?.dispose()
+        browser = null
+        super.beforeUnload()
     }
 }
