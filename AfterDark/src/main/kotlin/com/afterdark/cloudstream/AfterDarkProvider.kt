@@ -101,57 +101,13 @@ class AfterDarkProvider : MainAPI() {
      * The mutex makes Film and Series requests share that one restart.
      */
     private suspend fun catalogueOrigin(retryFromHome: Boolean = false): String {
-        var origin = ensureAfterDarkDomain() ?: throw ErrorLoadingException(
+        val origin = ensureAfterDarkDomain() ?: throw ErrorLoadingException(
             domainResolver.lastFailureMessage ?: "GoStrm : domaine introuvable",
         )
-        if (domainResolver.isNativeValidated(origin)) return origin
-
-        if (retryFromHome) {
-            homeRetryMutex.withLock {
-                val state = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
-                if (state == AfterDarkBrowserCatalogue.CatalogueVerification.FAILED) {
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    if (lastHomeFailureOrigin != origin) {
-                        lastHomeFailureOrigin = origin
-                        lastHomeFailureSeenAtMs = now
-                    } else if (now - lastHomeFailureSeenAtMs >= 2_000L) {
-                        lastHomeFailureSeenAtMs = now
-                        Log.i(PROVIDER_TAG, "Retry CloudStream : redécouverte et nouvelle vérification GoStrm")
-                        AfterDarkBrowserCatalogue.resetForRetry(origin)
-                        domainResolver.resetForRetry()
-                        origin = ensureAfterDarkDomain() ?: throw ErrorLoadingException(
-                            domainResolver.lastFailureMessage ?: "GoStrm : redécouverte impossible",
-                        )
-                    }
-                }
-            }
+        if (!domainResolver.isNativeValidated(origin)) {
+            throw ErrorLoadingException("GoStrm : accès HTTPS direct non confirmé")
         }
-
-        val result = withTimeoutOrNull(240_000L) {
-            var state = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
-            while (state == AfterDarkBrowserCatalogue.CatalogueVerification.WAITING) {
-                delay(250L)
-                state = AfterDarkBrowserCatalogue.catalogueVerificationState(origin)
-            }
-            state
-        }
-        if (result == AfterDarkBrowserCatalogue.CatalogueVerification.VERIFIED ||
-            domainResolver.isNativeValidated(origin)
-        ) {
-            return origin
-        }
-        if (retryFromHome) {
-            homeRetryMutex.withLock {
-                if (lastHomeFailureOrigin != origin) {
-                    lastHomeFailureOrigin = origin
-                    lastHomeFailureSeenAtMs = android.os.SystemClock.elapsedRealtime()
-                }
-            }
-        }
-        val reason = AfterDarkBrowserCatalogue.catalogueFailureMessage(origin)
-            ?: domainResolver.lastFailureMessage
-            ?: if (result == null) "GoStrm : vérification expirée" else "GoStrm : accès non confirmé"
-        throw ErrorLoadingException("$reason. Réessayer pour relancer la vérification.")
+        return origin
     }
 
     private fun JSONObject.stringOrNull(key: String): String? =
@@ -210,14 +166,6 @@ class AfterDarkProvider : MainAPI() {
         }
     }
 
-    /** A browser clearance is bound to the browser's UA. Match both when present. */
-    private fun requestHeaders(origin: String): Map<String, String> =
-        apiHeaders + AfterDarkBrowserCatalogue.clearanceHeaders(origin)
-
-    private fun isChallengeResponse(code: Int, mitigation: String?, html: String): Boolean =
-        code in setOf(403, 503) &&
-            AfterDarkDomainResolver.isChallengeResponse(mitigation, html)
-
     private suspend fun apiText(
         path: String,
         referer: String = "$mainUrl/",
@@ -231,82 +179,30 @@ class AfterDarkProvider : MainAPI() {
         nativeDecode: suspend (com.lagradost.nicehttp.NiceResponse) -> T,
         browserDecode: (String) -> T,
     ): T {
-        // There are two independent ways to access GoStrm:
-        // 1. a verified first-party WebView session (if one exists),
-        // 2. native HTTPS, which was used to validate the site in v134.
-        //
-        // The v134 playback bug was falling back to CloudStream app.get()
-        // after successful native HTTPS validation. That reintroduced the
-        // different HTTP client/headers which had already returned HTTP 403.
-        // A successful domain probe is only useful for playback if the same
-        // transport is also used for /api/watch-title and /api/streams.
         val endpoint = path.substringBefore('?')
         val origin = mainUrl
-        if (AfterDarkBrowserCatalogue.hasVerifiedSession(origin)) {
-            val content = AfterDarkBrowserCatalogue.get(origin, path)
-            if (content != null) {
-                Log.i(PROVIDER_TAG, "GoStrm $endpoint via WebView vérifiée, chars=${content.length}")
-                return browserDecode(content)
-            }
-            Log.w(PROVIDER_TAG, "GoStrm $endpoint : session WebView sans réponse, transport natif suivant")
+        if (!domainResolver.isNativeValidated(origin)) {
+            throw ErrorLoadingException("GoStrm : accès HTTPS direct non confirmé")
         }
-
-        if (domainResolver.isNativeValidated(origin)) {
-            // Exactly the first-party HTTPS transport that succeeded during
-            // domain validation. No CloudStream-wide User-Agent override.
-            // Cache stays disabled for signed playback data.
-            val response = try {
-                AfterDarkNativeHttps.get(
-                    url = "$origin$path",
-                    timeoutSeconds = timeout,
-                    maxBodyBytes = 4 * 1024 * 1024,
-                )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w(PROVIDER_TAG, "GoStrm $endpoint : HTTPS natif impossible", error)
-                throw ErrorLoadingException("GoStrm $endpoint : connexion HTTPS impossible")
-            }
-            Log.i(PROVIDER_TAG, "GoStrm $endpoint via HTTPS natif HTTP ${response.statusCode} " +
-                "type=${response.contentType.orEmpty().substringBefore(';')} chars=${response.body.length} " +
-                "cfMitigated=${response.mitigation.orEmpty()} cfRayPresent=${response.rayId != null}")
-            if (response.statusCode !in 200..299) {
-                // A 200 on / does not prove that the /api/* endpoints work.
-                // Report the *actual* failing endpoint, without an extra
-                // blind retry or a silent 'no links'.
-                throw ErrorLoadingException("GoStrm $endpoint : HTTP ${response.statusCode}")
-            }
-            if (response.body.isBlank()) {
-                throw ErrorLoadingException("GoStrm $endpoint : réponse vide")
-            }
-            return browserDecode(response.body)
+        val response = try {
+            AfterDarkNativeHttps.get(
+                url = "$origin$path",
+                timeoutSeconds = timeout,
+                maxBodyBytes = 4 * 1024 * 1024,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(PROVIDER_TAG, "GoStrm $endpoint : HTTPS natif impossible", error)
+            throw ErrorLoadingException("GoStrm $endpoint : connexion HTTPS impossible")
         }
-
-        // For origins verified only through the browser, retain the original
-        // fallback behavior, including the challenge-detection diagnostics.
-        // This path is not used for a native-validated origin.
-        val response = app.get(
-            url = "$origin$path",
-            headers = requestHeaders(origin),
-            referer = referer,
-            cacheTime = 0,
-            timeout = timeout,
-        )
-        Log.i(PROVIDER_TAG, "GoStrm $endpoint via app.get HTTP ${response.code}")
-        if (response.code in 200..299) return nativeDecode(response)
-
-        val isChallenge = isChallengeResponse(
-            response.code,
-            response.okhttpResponse.header("cf-mitigated"),
-            if (response.code == 403 || response.code == 503) response.text.take(12_000) else "",
-        )
-        if (isChallenge && path.startsWith("/api/")) {
-            Log.w(PROVIDER_TAG, "GoStrm ${response.code} challenge: navigateur pour $endpoint")
-            val content = AfterDarkBrowserCatalogue.get(origin, path)
-            if (content != null) return browserDecode(content)
-            throw ErrorLoadingException("GoStrm $endpoint : vérification Cloudflare non terminée")
+        if (response.statusCode !in 200..299) {
+            throw ErrorLoadingException("GoStrm $endpoint : HTTP ${response.statusCode}")
         }
-        throw ErrorLoadingException("GoStrm $endpoint : HTTP ${response.code}")
+        if (response.body.isBlank()) {
+            throw ErrorLoadingException("GoStrm $endpoint : réponse vide")
+        }
+        return browserDecode(response.body)
     }
 
     private suspend fun apiObject(path: String, timeout: Long = 20L): JSONObject =

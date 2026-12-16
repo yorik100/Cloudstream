@@ -13,8 +13,7 @@ class AfterDarkPlugin : Plugin() {
     private val discoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun load(context: Context) {
-        AfterDarkBrowserCatalogue.init(context)
-        AfterDarkEmbeddedTor.initialize(context)
+        AfterDarkNativeHttps.initialize(context)
         // Delete values written by older resolver versions. The current
         // domain is deliberately cached in RAM only.
         context.getSharedPreferences(

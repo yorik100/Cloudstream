@@ -23,16 +23,13 @@ internal object AfterDarkSubtitles {
         // specific to the first-party GoStrm signed subtitle endpoint.
         if (!AfterDarkSubtitlePolicy.isFirstPartySubtitle(track.url, origin)) return track
         val source = AfterDarkSubtitlePolicy.stremioSource(track.url, origin)
-        val preferDirectProvider = AfterDarkEmbeddedTor.prefersTor(track.url)
+        // Tor is not initialized or packaged in this direct-only release.
         val candidates = buildList {
-            // Preserve a working first-party direct route where one exists.
-            // If the origin already needs Tor, check the public subtitle provider first.
-            if (!preferDirectProvider) add(track.url to track.headers)
+            add(track.url to track.headers)
             if (source != null) {
                 add(source to emptyMap<String, String>())
                 AfterDarkSubtitlePolicy.withoutServerConversion(source)?.let { add(it to emptyMap<String, String>()) }
             }
-            if (preferDirectProvider) add(track.url to track.headers)
         }.distinct()
         var best: Candidate? = null
         for ((url, headers) in candidates) {

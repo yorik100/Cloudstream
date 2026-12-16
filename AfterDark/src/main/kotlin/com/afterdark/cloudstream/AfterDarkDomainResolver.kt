@@ -51,7 +51,6 @@ internal class AfterDarkDomainResolver {
     suspend fun resetForRetry() = resolutionMutex.withLock {
         cachedOrigin = null
         nativeValidatedOrigin = null
-        AfterDarkEmbeddedTor.resetRouting()
         lastDeniedAt = 0L
         lastCatalogueInvalidation = 0L
         lastFailureMessage = null
@@ -73,7 +72,6 @@ internal class AfterDarkDomainResolver {
         lastCatalogueInvalidation = now
         cachedOrigin = null
         nativeValidatedOrigin = null
-        AfterDarkEmbeddedTor.resetRouting()
         Log.i(TAG, "Domaine invalidé après erreur catalogue")
         true
     }
@@ -120,16 +118,9 @@ internal class AfterDarkDomainResolver {
             // Its Cloudflare challenge is NOT a reason to run domain fallbacks.
             // Let catalogue/search use normal, user-assisted verification.
             if (registryHealthy && cloudflareVerificationRequired) {
-                registryPublishedOrigin?.let { published ->
-                    cachedOrigin = published
-                    lastFailureMessage = "GoStrm : vérification Cloudflare requise"
-                    Log.w(TAG, "Registre valide ; GoStrm demande une vérification Cloudflare : $published")
-                    // Do not wait for the first home/catalogue request: begin the
-                    // first-party browser verification as soon as the registry
-                    // positively identifies the host and reports a challenge.
-                    AfterDarkBrowserCatalogue.startVerification(published)
-                    return@withLock published
-                }
+                lastFailureMessage = "GoStrm : vérification Cloudflare requise ; accès direct non confirmé"
+                lastDeniedAt = android.os.SystemClock.elapsedRealtime()
+                return@withLock null
             }
             Log.w(TAG, if (registryHealthy) {
                 "Registre fonctionnel, mais accès GoStrm non confirmé : essai de KeepLinkAfterDark.txt"
@@ -152,24 +143,6 @@ internal class AfterDarkDomainResolver {
                 if (!cloudflareVerificationRequired) lastFailureMessage = null
                 lastDeniedAt = 0L
                 return@withLock origin
-            }
-            if (publishedBrowserCandidate == null && browserProbeUseful(lastFailureMessage)) {
-                // The built-in origin is the very last fallback, and its actual
-                // identity is still verified only by the JSON parser/WebView.
-                publishedBrowserCandidate = DEFAULT_ORIGIN
-                Log.w(TAG, "Secours intégré : échec HTTP natif ; vérification par WebView")
-            }
-            publishedBrowserCandidate?.let { advertised ->
-                // The published HTTPS URL is trusted, but its API will be
-                // checked by the existing first-party WebView/JSON parser.
-                // Never accept the URL merely because it looks like a site.
-                cachedOrigin = advertised
-                lastDeniedAt = 0L
-                lastFailureMessage = "GoStrm : vérification dans le navigateur requise"
-                Log.w(TAG, "Domaine publié non joignable par HTTP natif ; " +
-                    "vérification WebView sur $advertised")
-                AfterDarkBrowserCatalogue.startVerification(advertised)
-                return@withLock advertised
             }
             if (lastFailureMessage == null) {
                 lastFailureMessage = "GoStrm : résolution impossible (registre, KeepLink et secours indisponibles)"
@@ -287,20 +260,10 @@ internal class AfterDarkDomainResolver {
         }
         val previousCloudflareDenial = attempted[normalizedCandidate]
         if (previousCloudflareDenial != null) {
-            if (trustedFallback && previousCloudflareDenial) {
-                Log.w(TAG, "Source de secours reconnue après précédent refus Cloudflare : $normalizedCandidate")
-                cloudflareVerificationRequired = true
-                lastFailureMessage = "GoStrm : vérification Cloudflare requise (HTTP 403)"
-                AfterDarkBrowserCatalogue.startVerification(normalizedCandidate)
-                return normalizedCandidate
-            }
             Log.i(TAG, "Candidat déjà testé, requête ignorée : $normalizedCandidate")
             return null
         }
         attempted[normalizedCandidate] = false
-        // Only registry / KeepLink / built-in GoStrm candidates may use Tor.
-        // Never allow TMDB or any arbitrary redirect into the Tor transport.
-        AfterDarkEmbeddedTor.allowOrigin(normalizedCandidate)
         Log.i(TAG, "Validation HTTP de $normalizedCandidate")
 
         val response = runCatching {
@@ -318,7 +281,7 @@ internal class AfterDarkDomainResolver {
 
         Log.i(TAG, "Validation HTTPS native $normalizedCandidate HTTP ${response.statusCode} " +
             "type=${response.contentType?.substringBefore(';').orEmpty()} " +
-            "final=${response.finalUrl} transport=HttpsURLConnection " +
+            "final=${response.finalUrl} transport=${response.transport} protocole=${response.protocol ?: "inconnu"} " +
             "ua=${AfterDarkNativeHttps.USER_AGENT} accept=${AfterDarkNativeHttps.ACCEPT} " +
             "cfMitigated=${response.mitigation.orEmpty()} cfRayPresent=${response.rayId != null}")
         if (response.statusCode !in 200..299) {
@@ -352,13 +315,6 @@ internal class AfterDarkDomainResolver {
                 cloudflareRay = response.header("cf-ray") != null,
             )
             if (cloudflareDenial) attempted[normalizedCandidate] = true
-            if (trustedFallback && cloudflareDenial) {
-                cloudflareVerificationRequired = true
-                lastFailureMessage = "GoStrm : vérification Cloudflare requise (HTTP $code)"
-                Log.w(TAG, "Source de secours reconnue, mais accès HTTP $code : $normalizedCandidate")
-                AfterDarkBrowserCatalogue.startVerification(normalizedCandidate)
-                return normalizedCandidate
-            }
             lastFailureMessage = "GoStrm : HTTP $code"
             Log.w(TAG, "Domaine rejeté : HTTP $code")
             return null
