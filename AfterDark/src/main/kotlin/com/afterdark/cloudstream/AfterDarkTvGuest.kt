@@ -25,6 +25,9 @@ internal object AfterDarkTvGuest {
     private const val TAG = "AfterDarkTvGuest"
     const val API_ORIGIN = "https://api.gstrm.mom"
     private const val PREFS = "afterdark_tv_guest_v156"
+    // Extracted from the supplied GoStrm TV APK (versionCode=13).
+    // versionName is still 0.1.2; its protocol header uses versionCode.
+    private const val TV_APP_BUILD = "13"
     // Found in the supplied official APK on its /api/stream and /api/v2/stream calls.
     // Do not confuse this header with the Android HTTP stack fingerprint.
     private const val TV_USER_AGENT = AfterDarkNativeHttps.USER_AGENT
@@ -59,7 +62,7 @@ internal object AfterDarkTvGuest {
                 Log.w(TAG, "AndroidKeyStore is unavailable for this host")
             }
         }
-        Log.i(TAG, "v161 session=${launchId.take(8)} clefECDSA=${AfterDarkEphemeralIdentity.fingerprint()} générée dès le chargement ; appareil GoStrm non enregistré")
+        Log.i(TAG, "v162 TV-build=$TV_APP_BUILD session=${launchId.take(8)} clefECDSA=${AfterDarkEphemeralIdentity.fingerprint()} générée dès le chargement ; appareil GoStrm non enregistré")
     }
 
     internal data class Enrollment(val registered: Boolean, val diagnostic: String)
@@ -99,7 +102,7 @@ internal object AfterDarkTvGuest {
             connection.setRequestProperty("Accept", accept)
             // Public protocol metadata observed on the TV client. It is not a
             // credential and does not replace account authorization.
-            connection.setRequestProperty("X-App-Build", "12")
+            connection.setRequestProperty("X-App-Build", TV_APP_BUILD)
             connection.setRequestProperty("X-App-Platform", "android-tv")
             if (signedDeviceId != null) {
                 val headers = AfterDarkTvAttestation.headers(signedDeviceId, method, uri.toString(), body ?: ByteArray(0))
