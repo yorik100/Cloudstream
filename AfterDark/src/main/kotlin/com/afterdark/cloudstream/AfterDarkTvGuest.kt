@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URI
 import java.net.URL
+import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +31,8 @@ internal object AfterDarkTvGuest {
     private val registrationMutex = Mutex()
     @Volatile private var context: Context? = null
     private var registrationAttempted = false
+    @Volatile private var enrollmentDiagnostic = "Inscription appareil non tentée"
+    private var launchId = UUID.randomUUID().toString()
     // RAM-only. A new device enrollment is attempted on every extension load.
     private var sessionDeviceId: String? = null
 
@@ -37,6 +40,8 @@ internal object AfterDarkTvGuest {
         context = appContext.applicationContext
         sessionDeviceId = null
         registrationAttempted = false
+        launchId = UUID.randomUUID().toString()
+        enrollmentDiagnostic = "Nouvelle session, défi d'attestation non demandé"
         // Remove the persistent registration ID written by the previous version.
         appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
         // Attestation certificates must bind to a fresh server challenge.
@@ -51,8 +56,16 @@ internal object AfterDarkTvGuest {
                 Log.w(TAG, "AndroidKeyStore is unavailable for this host")
             }
         }
-        Log.i(TAG, "v157 TV session: registration ID reset; previous attestation key discarded")
+        Log.i(TAG, "v160 session unique=${launchId.take(8)} ; clé précédente effacée ; nouvel appareil non enregistré")
     }
+
+    internal data class Enrollment(val registered: Boolean, val diagnostic: String)
+
+    /** Evaluate enrollment at most once per extension session. Do not retry
+     * rejected attestation on every movie/episode selection. */
+    suspend fun enrollment(): Enrollment = Enrollment(
+        ownRegisteredDevice() != null, enrollmentDiagnostic,
+    )
 
     internal data class Attempt(
         val statusCode: Int?,
@@ -60,10 +73,12 @@ internal object AfterDarkTvGuest {
         val diagnostic: String,
     )
 
-    private data class HttpResult(val code: Int, val body: String, val ray: String?)
+    private data class HttpResult(
+        val code: Int, val body: String, val ray: String?, val diagnostic: String,
+    )
 
     private suspend fun request(
-        method: String, pathAndQuery: String, body: ByteArray = ByteArray(0),
+        method: String, pathAndQuery: String, body: ByteArray? = null,
         accept: String = "application/json", signedDeviceId: String? = null,
         timeoutSeconds: Int = 12,
     ): HttpResult = runInterruptible(Dispatchers.IO) {
@@ -84,12 +99,14 @@ internal object AfterDarkTvGuest {
             connection.setRequestProperty("X-App-Build", "12")
             connection.setRequestProperty("X-App-Platform", "android-tv")
             if (signedDeviceId != null) {
-                val headers = AfterDarkTvAttestation.headers(signedDeviceId, method, uri.toString(), body)
+                val headers = AfterDarkTvAttestation.headers(signedDeviceId, method, uri.toString(), body ?: ByteArray(0))
                 headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
             }
-            if (method == "POST") {
+            // The official TV client sends the POST /ads/session request
+            // without a JSON payload. A body is used only for registration.
+            if (method == "POST" && body != null) {
                 connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.setRequestProperty("Content-Type", "application/json")
                 connection.outputStream.use { it.write(body) }
             }
             val code = connection.responseCode
@@ -105,16 +122,22 @@ internal object AfterDarkTvGuest {
                     output.write(buffer, 0, count)
                 }
             }
-            HttpResult(code, output.toString(Charsets.UTF_8.name()), connection.getHeaderField("cf-ray"))
+            val contents = output.toString(Charsets.UTF_8.name())
+            val diagnostics = AfterDarkTvServerError.summarize(
+                code, contents, connection.getHeaderField("Upgrade"),
+                connection.getHeaderField("X-Min-App-Build"),
+            )
+            HttpResult(code, contents, connection.getHeaderField("cf-ray"), diagnostics)
         } finally {
             connection.disconnect()
         }
     }
 
-    /** Same public ad session endpoints used by GoStrm TV, without an account.
-     * A 401/403 is reported and never retried using an impersonated credential.
+    /** The APK's advertising API normally obtains a Bearer access token from
+     * its encrypted account store. No OAuth, no invented credential. A refused
+     * enrollment is not followed by a knowingly unauthorized ad request.
      */
-    internal data class AdHttpResult(val status: Int?, val body: String)
+    internal data class AdHttpResult(val status: Int?, val body: String, val diagnostic: String = "")
 
     suspend fun adsRequest(method: String, path: String): AdHttpResult {
         require((method == "GET" || method == "POST") &&
@@ -122,21 +145,29 @@ internal object AfterDarkTvGuest {
              path.matches(Regex("""/ads/session/[A-Za-z0-9_-]{1,160}""")) && method == "GET"))
         return try {
             val deviceId = ownRegisteredDevice()
+            if (deviceId == null) {
+                Log.w(TAG, "TV ad API not called without registered device: $enrollmentDiagnostic")
+                return AdHttpResult(null, "", enrollmentDiagnostic)
+            }
             val reply = request(method, path, signedDeviceId = deviceId, timeoutSeconds = 12)
-            Log.i(TAG, "TV ads endpoint: $method ${path.substringBeforeLast('/', "")}/... HTTP ${reply.code} signed=${deviceId != null}")
-            AdHttpResult(reply.code, reply.body)
+            Log.i(TAG, "TV ads endpoint: $method ${path.substringBeforeLast('/', "")}/... ${reply.diagnostic} signed=true")
+            AdHttpResult(reply.code, reply.body, reply.diagnostic)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             Log.w(TAG, "TV ads endpoint unavailable: ${error.javaClass.simpleName}")
-            AdHttpResult(null, "")
+            AdHttpResult(null, "", "Erreur réseau : ${error.javaClass.simpleName}")
         }
     }
 
     private suspend fun ownRegisteredDevice(): String? = registrationMutex.withLock {
-        val ctx = context ?: return@withLock null
+        if (context == null) {
+            enrollmentDiagnostic = "Contexte Android indisponible"
+            return@withLock null
+        }
         if (Build.VERSION.SDK_INT < 24 || !AfterDarkTvAttestation.available()) {
-            Log.i(TAG, "AndroidKeyStore attestation unavailable: anonymous unsigned mode")
+            enrollmentDiagnostic = "Attestation AndroidKeyStore indisponible (Android ou CS3D)"
+            Log.i(TAG, enrollmentDiagnostic)
             return@withLock null
         }
         sessionDeviceId?.let { return@withLock it }
@@ -144,25 +175,34 @@ internal object AfterDarkTvGuest {
         registrationAttempted = true
         try {
             val challengeReply = request("POST", "/library/devices/challenge", "{}".toByteArray())
-            Log.i(TAG, "Device challenge HTTP ${challengeReply.code}")
-            if (challengeReply.code != 200) return@withLock null
+            Log.i(TAG, "Device challenge ${challengeReply.diagnostic} rayPresent=${challengeReply.ray != null}")
+            if (challengeReply.code != 200) {
+                enrollmentDiagnostic = "Enregistrement GoStrm : ${challengeReply.diagnostic}"
+                return@withLock null
+            }
             val challenge = JSONObject(challengeReply.body).optString("challenge").takeIf { it.isNotBlank() }
                 ?: return@withLock null
             val registration = AfterDarkTvAttestation.registrationBody(challenge)
             val registrationReply = request("POST", "/library/devices", registration.toString().toByteArray(Charsets.UTF_8))
-            Log.i(TAG, "Own-device registration HTTP ${registrationReply.code}")
-            if (registrationReply.code !in 200..201) return@withLock null
+            Log.i(TAG, "Own-device registration ${registrationReply.diagnostic}")
+            if (registrationReply.code !in 200..201) {
+                enrollmentDiagnostic = "Enregistrement GoStrm : ${registrationReply.diagnostic}"
+                return@withLock null
+            }
             val id = JSONObject(registrationReply.body).optString("deviceId").takeIf { it.isNotBlank() }
                 ?: return@withLock null
             sessionDeviceId = id
+            enrollmentDiagnostic = "Appareil enregistré pour cette session seulement"
             return@withLock id
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            Log.w(TAG, "Own-device enrollment unavailable: ${error.javaClass.simpleName}")
+            enrollmentDiagnostic = "Enregistrement impossible (${error.javaClass.simpleName})"
+            Log.w(TAG, enrollmentDiagnostic)
             return@withLock null
         } catch (error: LinkageError) {
-            Log.w(TAG, "Android attestation not supported by this host")
+            enrollmentDiagnostic = "Attestation Android indisponible pour cet environnement"
+            Log.w(TAG, enrollmentDiagnostic)
             return@withLock null
         }
     }
@@ -190,7 +230,7 @@ internal object AfterDarkTvGuest {
                 "GET", path, accept = "application/x-ndjson", signedDeviceId = deviceId,
                 timeoutSeconds = 55,
             )
-            Log.i(TAG, "TV /play HTTP ${reply.code} signed=${deviceId != null} rayPresent=${reply.ray != null}")
+            Log.i(TAG, "TV /play ${reply.diagnostic} signed=${deviceId != null} rayPresent=${reply.ray != null}")
             val sources = if (reply.code == 200) {
                 GostrmProtocol.parseStreams(reply.body, API_ORIGIN)
             } else emptyList()

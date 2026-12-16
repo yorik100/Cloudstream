@@ -10,7 +10,8 @@ import org.json.JSONObject
 import java.net.URI
 
 /**
- * Guest TV advertising handshake observed in the supplied official APK:
+ * Official TV advertising handshake observed in the supplied APK.
+ * The original TV client normally attaches an OAuth Bearer access token:
  * POST /ads/session -> AdSession(id, ads, expiresIn)
  * GET /ads/session/{id} -> AdProgress(ads, done).
  *
@@ -61,7 +62,7 @@ internal object AfterDarkTvAdGate {
         val waiting = ads.filterNot { it.scanned }
         val urls = waiting.mapNotNull { it.scanUrl }.distinct().take(4)
         return buildString {
-            append("GoStrm TV : publicités à valider sur téléphone (aucun compte nécessaire). ")
+            append("GoStrm TV : publicités à valider sur téléphone. ")
             append("L'application officielle affiche ces adresses sous forme de QR codes. ")
             append("Ouvre chaque lien sur ton téléphone, regarde la publicité, puis clique sur Réessayer dans CloudStream. ")
             append("L'extension ne peut pas afficher les QR codes dans ce message.")
@@ -86,7 +87,9 @@ internal object AfterDarkTvAdGate {
             val response = AfterDarkTvGuest.adsRequest("POST", "/ads/session")
             if (response.status !in 200..201) {
                 Log.w(TAG, "Guest advertising session HTTP ${response.status ?: "network-error"}")
-                return@withLock State.Unavailable("Service des publicités TV : HTTP ${response.status ?: "indisponible"}")
+                return@withLock State.Unavailable(
+                    "Service des publicités TV : ${response.diagnostic.ifBlank { "HTTP ${response.status ?: "indisponible"}" }}"
+                )
             }
             val node = runCatching { JSONObject(response.body) }.getOrNull()
                 ?: return@withLock State.Unavailable("GoStrm TV : session publicitaire JSON invalide")
@@ -113,7 +116,9 @@ internal object AfterDarkTvAdGate {
         }
         if (response.status != 200) {
             Log.w(TAG, "Ad status HTTP ${response.status ?: "network-error"}")
-            return@withLock State.Unavailable("Vérification des publicités impossible : HTTP ${response.status ?: "indisponible"}")
+            return@withLock State.Unavailable(
+                "Vérification des publicités impossible : ${response.diagnostic.ifBlank { "HTTP ${response.status ?: "indisponible"}" }}"
+            )
         }
         val node = runCatching { JSONObject(response.body) }.getOrNull()
             ?: return@withLock State.Unavailable("GoStrm TV : état publicitaire JSON invalide")
