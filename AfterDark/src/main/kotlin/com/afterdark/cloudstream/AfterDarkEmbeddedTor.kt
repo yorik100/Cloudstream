@@ -32,6 +32,7 @@ internal object AfterDarkEmbeddedTor {
     private const val BOOTSTRAP_TIMEOUT_MS = 150_000L
     private const val MAX_REDIRECTS = 5
     private const val MAX_TOR_ATTEMPTS = 30
+    private const val TOR_CONNECT_TIMEOUT_SECONDS = 2L
 
     @Volatile private var appContext: Context? = null
     @Volatile private var torClient: TorClient? = null
@@ -139,7 +140,8 @@ internal object AfterDarkEmbeddedTor {
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .retryOnConnectionFailure(false)
-                .connectTimeout(maxTime, TimeUnit.SECONDS)
+                // Bound the stream-opening timeout without shortening API body reads.
+                .connectTimeout(minOf(maxTime, TOR_CONNECT_TIMEOUT_SECONDS), TimeUnit.SECONDS)
                 .readTimeout(maxTime, TimeUnit.SECONDS)
                 .callTimeout(maxTime + 10L, TimeUnit.SECONDS)
                 .build()
