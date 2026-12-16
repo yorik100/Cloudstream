@@ -45,6 +45,8 @@ internal class AfterDarkWindow(
     private val abort: (String) -> Unit,
 ) {
     private var nativeMode = true
+    private var tlsDiagnostic = false
+    private val tlsUrl = "https://tls.peet.ws/api/all"
     private var diagnosticOnly = true
     @Volatile private var mainDenied = false
     private val requestTimes = ArrayDeque<Long>()
@@ -56,7 +58,7 @@ internal class AfterDarkWindow(
         peakRequestsPerSecond = maxOf(peakRequestsPerSecond, requestTimes.size)
     }
     private fun safeHeaders(headers: Map<String, String>?, response: Boolean): JSONObject {
-        val allowed = if (response) setOf("server", "content-type", "retry-after", "cf-mitigated", "alt-svc")
+        val allowed = if (response) setOf("server", "content-type", "retry-after", "cf-mitigated", "alt-svc", "cf-ray")
             else setOf("user-agent", "accept", "accept-language", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user")
         return JSONObject().apply {
             headers.orEmpty().forEach { (key, value) ->
@@ -215,7 +217,7 @@ internal class AfterDarkWindow(
         }
 
         fun status(message: String) {
-            val caption = if (secondary) message else "GoStrm · gostrm.mom\n$message"
+            val caption = if (tlsDiagnostic) "Diagnostic TLS · tls.peet.ws\n$message" else if (secondary) message else "GoStrm · gostrm.mom\n$message"
             if (info.text.toString() != caption) info.text = caption
         }
 
@@ -229,13 +231,15 @@ internal class AfterDarkWindow(
     }
 
     private inner class Client(private val panel: Panel) : WebViewClient() {
-        private fun allowed(url: String?): Boolean = if (panel.secondary) {
+        private fun allowed(url: String?): Boolean = if (tlsDiagnostic) {
+            url == tlsUrl
+        } else if (panel.secondary) {
             url == "about:blank" || AfterDarkWebPolicy.publicPage(url)
         } else AfterDarkWebPolicy.firstParty(url)
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
             if (request.isForMainFrame) !allowed(request.url.toString())
-            else request.url.scheme !in setOf("https", "about", "blob")
+            else if (tlsDiagnostic) !allowed(request.url.toString()) else request.url.scheme !in setOf("https", "about", "blob")
 
         @Deprecated("Compatibility with Android 5 and 6")
         override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = !allowed(url)
@@ -265,6 +269,14 @@ internal class AfterDarkWindow(
             record("page.finished", JSONObject().put("host", host(url)))
             if (!closed && panel === main && allowed(url) && url == view.url) {
                 finished = true
+                if (tlsDiagnostic && url == tlsUrl) {
+                    view.evaluateJavascript("""(()=>{try{const j=JSON.parse(document.body.innerText);const t=j.tls||{};const h=j.http2||{};return JSON.stringify({userAgent:j.user_agent,httpVersion:j.http_version,ja3:t.ja3_hash,ja4:t.ja4,tlsVersion:t.tls_version_negotiated,ciphers:t.ciphers,extensions:(t.extensions||[]).map(e=>e.name),http2Fingerprint:h.akamai_fingerprint_hash})}catch(e){return JSON.stringify({error:"Diagnostic JSON indisponible"})}})()""") { raw ->
+                        if (!closed && view.url == tlsUrl) {
+                            runCatching { record("tls.diagnostic", JSONObject(org.json.JSONTokener(raw).nextValue() as String)) }
+                            panel.status("Test TLS terminé · Debug pour copier")
+                        }
+                    }
+                }
                 view.evaluateJavascript("""JSON.stringify({userAgent:navigator.userAgent,platform:navigator.platform,language:navigator.language,secureContext:isSecureContext,readyState:document.readyState,cookieEnabled:navigator.cookieEnabled,navigation:(()=>{const n=performance.getEntriesByType("navigation")[0];return n?{protocol:n.nextHopProtocol,status:n.responseStatus||null,redirectCount:n.redirectCount,responseStart:n.responseStart}:null})(),clientHints:navigator.userAgentData?{brands:navigator.userAgentData.brands,mobile:navigator.userAgentData.mobile,platform:navigator.userAgentData.platform}:null})""") { raw ->
                     runCatching { record("browser", JSONObject(org.json.JSONTokener(raw).nextValue() as String)) }
                 }
@@ -307,6 +319,7 @@ internal class AfterDarkWindow(
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             countRequest()
             record("request.observed", JSONObject().put("host", host(request.url.toString())).put("method", request.method).put("mainFrame", request.isForMainFrame).put("observedHeaders", safeHeaders(request.requestHeaders, false)).put("cookieHeaderPresent", request.requestHeaders.orEmpty().keys.any { it.equals("Cookie", true) }))
+            if (tlsDiagnostic) return null
             val target = this@AfterDarkWindow.request ?: return null
             if (panel.secondary || !capture || request.isForMainFrame || request.method != "GET") return null
             val url = request.url.toString()
@@ -321,8 +334,8 @@ internal class AfterDarkWindow(
     }
 
     fun open() {
-        val choices = arrayOf("WebView native (diagnostic)", "WebView UA configuré (diagnostic)", "Navigateur externe (manuel)")
-        AlertDialog.Builder(activity).setTitle("AfterDark v166 · Diagnostic")
+        val choices = arrayOf("WebView native (diagnostic)", "WebView UA configuré (diagnostic)", "Navigateur externe (manuel)", "TLS · WebView native", "TLS · WebView UA configuré")
+        AlertDialog.Builder(activity).setTitle("AfterDark v167 · Diagnostic")
             .setItems(choices) { _, which ->
                 if (closed) return@setItems
                 if (which == 2) {
@@ -330,7 +343,8 @@ internal class AfterDarkWindow(
                     runCatching { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(startUrl))) }
                     cancel("Test externe : le journal WebView ne couvre pas le navigateur externe.")
                 } else {
-                    nativeMode = which == 0
+                    tlsDiagnostic = which == 3 || which == 4
+                    nativeMode = which == 0 || which == 3
                     openPanel()
                 }
             }.setOnCancelListener { cancel("Diagnostic annulé.") }.show()
@@ -340,7 +354,7 @@ internal class AfterDarkWindow(
         val panel = Panel(false)
         main = panel
         panel.show()
-        panel.view.loadUrl(startUrl)
+        panel.view.loadUrl(if (tlsDiagnostic) tlsUrl else startUrl)
     }
 
     fun cancel(message: String) {
