@@ -48,8 +48,7 @@ Note : Si tu es le propriétaire de GoStrm, contacte moi sur Discord - yorik100
 
 ## Installation
 
-Ajoutez l'URL suivante comme dépôt dans CloudStream :
-
+Ajoutez ce texte en tant qu'URL comme dépôt dans CloudStream :
 ```text
 afterbed
 ```
