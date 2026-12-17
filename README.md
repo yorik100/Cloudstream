@@ -16,6 +16,8 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 
 - Android TV : [application officielle](https://gostrm.mom/application).
 
+Note : Si tu es le propriétaire de GoStrm, contacte moi sur Discord - yorik100
+
 ### Frembed
 
 - Support natif des films et séries.
