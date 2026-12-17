@@ -14,10 +14,11 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 
 ### AfterDark v173 – Offline
 
-- Extension temporairement indisponible, sans requêtes réseau ni WebView.
+<<<<<<< HEAD
 - Android TV : [application officielle](https://gostrm.mom/application).
-- Résolution TopSiteStreaming / KeepLink conservée hors des sources compilées.
-- Mise à jour automatique de KeepLinkAfterDark suspendue.
+=======
+- 
+>>>>>>> 569cbd56ac90ff4a1c1fa2c3ea2d80f1245dad09
 
 ### Frembed
 
