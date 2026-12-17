@@ -22,6 +22,7 @@ import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.extractorApis
@@ -75,6 +76,7 @@ class FrembedProvider : MainAPI() {
         const val SERIES_PAGE_CACHE_SECONDS = 60
         const val SERIES_PAGE_TIMEOUT_SECONDS = 25L
         const val LOG_TAG = "FrembedDebug"
+        val VOE_VARIANT = Regex("""voe(?:mp4|\d{3,4}p)""")
     }
 
     override var mainUrl = FrembedDomainResolver.KEEP_LINK_ORIGIN
@@ -1547,7 +1549,17 @@ class FrembedProvider : MainAPI() {
     }
 
     private fun rejectNativeLink(link: ExtractorLink): Boolean {
-        // Only reject unvalidated Uqload links returned by generic extractors.
+        // Voe's HLS master and its broken 720p variant can both be named "Voe".
+        // Filter before marking the extractor successful, independently for each player.
+        val source = normalizeExtractorName(link.source)
+        val label = normalizeExtractorName(link.name)
+        if (VOE_VARIANT.matches(source) || VOE_VARIANT.matches(label)) return true
+        if (source == "voe" || label == "voe") {
+            if (label != "voe") return true
+            if (link.quality > 0 && link.quality != Qualities.Unknown.value) return true
+        }
+
+        // Reject unvalidated Uqload links returned by generic extractors.
         // The dedicated resolver emits validated media directly.
         if (FrembedUqloadMediaPolicy.isUqloadName(link.source) || FrembedUqloadMediaPolicy.isUqloadName(link.name) ||
             FrembedUqloadMediaPolicy.isUqloadUrl(link.url) || FrembedUqloadMediaPolicy.isUqloadUrl(link.referer)) return true
