@@ -12,7 +12,7 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 
 ## Extensions
 
-### AfterDark v173 – Offline
+### AfterDark – Offline
 
 - Android TV : [application officielle](https://gostrm.mom/application).
 
@@ -30,12 +30,12 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 - Affichage du nom et de la description des épisodes.
 - Résolution automatique du domaine actif.
 
-### Purstream v33
+### Purstream
 
-- Catalogue paginé de films et de séries, avec recherche et recherche rapide dans Purstream.
-- Fiches et épisodes issus du catalogue Purstream. Les liens de lecture sont demandés au moment de lancer la vidéo.
-- Le bouton de [purstream.wiki](https://purstream.wiki/) indique le domaine actif. Si le wiki est indisponible, l’extension lit `KeepLinkPurstream.txt`.
-- Le workflow KeepLink actualise le lien et l’icône `icons/KeepLinkPurstream.png`. Une panne du wiki conserve les dernières valeurs valides.
+- Catalogue natif.
+- Recherche native.
+- Lecture native.
+- Résolution automatique du domaine actif.
 
 ### Anime-sama
 
