@@ -14,11 +14,7 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 
 ### AfterDark v173 – Offline
 
-<<<<<<< HEAD
 - Android TV : [application officielle](https://gostrm.mom/application).
-=======
-- 
->>>>>>> 569cbd56ac90ff4a1c1fa2c3ea2d80f1245dad09
 
 ### Frembed
 
