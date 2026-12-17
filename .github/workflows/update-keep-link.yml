@@ -898,6 +898,32 @@ jobs:
             candidate_url="$current_origin"
 
             for _ in {1..8}; do
+              # Purstream publishes the current address in a wiki button, populated by its status API.
+              if [[ "$file" == "KeepLinkPurstream.txt" ]]; then
+                local wiki="https://purstream.wiki/" host
+                local -a fetch=(curl -fsS --max-time 15 --max-filesize 8388608)
+                host="$("${fetch[@]}" "$wiki" |
+                  grep -oP 'id="hs-url-host-main"[^>]*>\s*\Kpurstream\.[a-z]{2,63}(?=\s*<)' |
+                  head -n1 || true)"
+                if [[ -z "$host" ]]; then
+                  host="$("${fetch[@]}" "${wiki}api/server-status" |
+                    jq -er 'first(.servers[]? | select(.id == "main") | .url |
+                      capture("^https://(?<host>purstream[.][a-z]{2,63})/?$").host)' || true)"
+                fi
+                if [[ ! "$host" =~ ^purstream\.[a-z]{2,63}$ || "$host" == "purstream.wiki" ]]; then
+                  echo "$file: wiki unavailable, keeping the previous address."
+                  return 0
+                fi
+                effective_url="https://$host/"
+                if ! "${fetch[@]}" "$effective_url" -o "$body_file" ||
+                   ! grep -qiE '<title[^>]*>[[:space:]]*Purstream\b' "$body_file"; then
+                  echo "$file: unconfirmed destination, keeping the previous address."
+                  return 0
+                fi
+                resolved_url="$effective_url"
+                break
+              fi
+
               if [[ -n "${visited[$candidate_url]+present}" ]]; then
                 echo "::warning file=$file::Redirect loop detected at $candidate_url"
                 return 0
@@ -992,6 +1018,11 @@ jobs:
           failed=false
 
           for file in "${files[@]}"; do
+            # AfterDark v173 offline: preserve the last URL without contacting its sources.
+            if [[ "$file" == "KeepLinkAfterDark.txt" ]]; then
+              echo "Skipping AfterDark (offline)"
+              continue
+            fi
             echo "Checking $file"
 
             if ! resolve_file "$file"; then

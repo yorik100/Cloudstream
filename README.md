@@ -1,4 +1,4 @@
-# CloudStream — AfterDark + Anime-Sama + Frembed + Flemmix/Wiflix + Xalaflix
+# CloudStream — AfterDark + Anime-Sama + Frembed + Flemmix/Wiflix + Purstream
 
 Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/recloudstream/cloudstream).
 
@@ -12,15 +12,12 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 
 ## Extensions
 
-### AfterDark
+### AfterDark v173 – Offline
 
-- Vérification automatique de la disponibilité des vidéos.
-- Lancement automatique de la vidéo.
-- Support presque natif de Peachify.
-- Indicateur du temps restant lorsqu'un épisode de série n'est pas encore sorti.
-- Affichage du nom et de la description des épisodes.
-- Résolution automatique du domaine actif.
-- Pré vérification du prochain épisode d'une série à 80% de l'épisode actuel en arrière plan.
+- Extension temporairement indisponible, sans requêtes réseau ni WebView.
+- Android TV : [application officielle](https://gostrm.mom/application).
+- Résolution TopSiteStreaming / KeepLink conservée hors des sources compilées.
+- Mise à jour automatique de KeepLinkAfterDark suspendue.
 
 ### Frembed
 
@@ -36,12 +33,12 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 - Affichage du nom et de la description des épisodes.
 - Résolution automatique du domaine actif.
 
-### Xalaflix
+### Purstream v33
 
-- Catalogue natif.
-- Recherche native.
-- Lecture native.
-- Résolution automatique du domaine actif.
+- Catalogue paginé de films et de séries, avec recherche et recherche rapide dans Purstream.
+- Fiches et épisodes issus du catalogue Purstream. Les liens de lecture sont demandés au moment de lancer la vidéo.
+- Le bouton de [purstream.wiki](https://purstream.wiki/) indique le domaine actif. Si le wiki est indisponible, l’extension lit `KeepLinkPurstream.txt`.
+- Le workflow KeepLink actualise le lien et l’icône `icons/KeepLinkPurstream.png`. Une panne du wiki conserve les dernières valeurs valides.
 
 ### Anime-sama
 
@@ -49,8 +46,6 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 - Recherche native.
 - Lecture native.
 - Résolution automatique du domaine actif.
-
-Les extensions sont capables de suivre automatiquement les changements d'URL des services dont elles dépendent.
 
 ## Installation
 
@@ -69,7 +64,7 @@ AfterDark.cs3
 AnimeSama.cs3
 Frembed.cs3
 Flemmix.cs3
-Xalaflix.cs3
+Purstream.cs3
 plugins.json
 repo.json
 ```

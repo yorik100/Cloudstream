@@ -1,6 +1,6 @@
 {
   "name": "French providers repository",
-  "description": "AfterDark, Anime-Sama, Frembed, Flemmix/Wiflix & Xalaflix",
+  "description": "AfterDark, Anime-Sama, Frembed, Flemmix/Wiflix & Purstream",
   "manifestVersion": 1,
   "pluginLists": [
     "https://raw.githubusercontent.com/yorik100/Cloudstream/builds/plugins.json"

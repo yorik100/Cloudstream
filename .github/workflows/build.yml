@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PLUGINS: "AfterDark AnimeSama Frembed Flemmix Xalaflix"
+  PLUGINS: "AfterDark AnimeSama Frembed Flemmix Purstream"
 
 jobs:
   build:
