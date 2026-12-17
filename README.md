@@ -51,6 +51,11 @@ Note : Si tu es le propriétaire de GoStrm, contacte moi sur Discord - yorik100
 Ajoutez l'URL suivante comme dépôt dans CloudStream :
 
 ```text
+afterbed
+```
+
+Si ça ne marche pas alors tapez :
+```text
 https://raw.githubusercontent.com/yorik100/Cloudstream/builds/repo.json
 ```
 
