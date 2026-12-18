@@ -36,7 +36,7 @@ internal object FlemmixExtractorTest {
             .setPositiveButton("Tester") { _, _ ->
                 val lines = input.text.toString().lineSequence().filter { it.isNotBlank() }.take(12).toList()
                 scope.launch {
-                    val report = mutableListOf("v49 · Extracteurs officiels sans résolution Flemmix")
+                    val report = mutableListOf("v50 · Extracteurs officiels sans résolution Flemmix")
                     for (line in lines) {
                         val parts = line.trim().split(Regex("\\s+"), limit = 2)
                         val family = parts.first().lowercase()
@@ -65,10 +65,10 @@ internal object FlemmixExtractorTest {
                     val text = report.joinToString("\n")
                     withContext(Dispatchers.Main) {
                         if (!activity.isFinishing && !activity.isDestroyed) AlertDialog.Builder(activity)
-                            .setTitle("Résultats v49")
+                            .setTitle("Résultats v50")
                             .setMessage(text)
                             .setNeutralButton("Copier") { _, _ ->
-                                (activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)?.setPrimaryClip(ClipData.newPlainText("Test v49", text))
+                                (activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)?.setPrimaryClip(ClipData.newPlainText("Test v50", text))
                             }
                             .setPositiveButton("Fermer", null).show()
                     }

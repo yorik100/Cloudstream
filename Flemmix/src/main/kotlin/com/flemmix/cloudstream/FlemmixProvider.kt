@@ -17,6 +17,7 @@ import com.lagradost.cloudstream3.extractors.LuluStream
 import com.lagradost.cloudstream3.extractors.Vidmoly
 import com.lagradost.cloudstream3.extractors.Uqload
 import com.lagradost.cloudstream3.extractors.Voe
+import com.lagradost.cloudstream3.utils.extractorApis
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
@@ -874,6 +875,83 @@ class FlemmixProvider : MainAPI() {
             "${it.className}.${it.methodName}:${it.lineNumber}"
         }
 
+    /**
+     * v50: use a CloudStream-registered native extractor before our historical
+     * per-host implementations, as Frembed does. Unlike the generic
+     * loadExtractor() dispatch this deliberately excludes unknown extractors,
+     * which may require a WebView. A matching hostname is required because
+     * several built-in extractors use mainUrl when requesting their API.
+     *
+     * No additional tokens, credentials, domain aliases, or access-control
+     * workarounds are generated here.
+     */
+    private suspend fun tryRegisteredNativeExtractor(
+        family: String?,
+        url: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+        onDiagnostic: (String) -> Unit,
+    ): Boolean {
+        if (family !in setOf("vidara", "voe", "mixdrop", "lulu", "vidmoly", "dood", "uqload")) {
+            return false
+        }
+        val host = runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull()
+            ?: return false
+        var checked = 0
+        for (index in extractorApis.lastIndex downTo 0) {
+            val extractor = extractorApis[index]
+            // Deliberately allow only built-in HTTP extractors. In particular,
+            // do not dispatch Wish/Fire or generic WebView-based extractors.
+            val supported = when (family) {
+                "vidara" -> extractor is com.lagradost.cloudstream3.extractors.Vidara
+                "voe" -> extractor is Voe
+                "mixdrop" -> extractor is MixDrop
+                "lulu" -> extractor is LuluStream
+                "vidmoly" -> extractor is Vidmoly
+                "dood" -> extractor is DoodLaExtractor
+                "uqload" -> extractor is Uqload
+                else -> false
+            }
+            if (!supported) continue
+            val registeredHost = runCatching {
+                URI(extractor.mainUrl).host?.lowercase(Locale.ROOT)
+            }.getOrNull()
+            if (registeredHost != host) continue
+            checked++
+            var emitted = false
+            val started = android.os.SystemClock.elapsedRealtime()
+            try {
+                // Frembed invokes registered extractors with a null referer.
+                // Preserve that behavior before trying the old Flemmix path.
+                extractor.getUrl(
+                    url = url,
+                    referer = null,
+                    subtitleCallback = subtitleCallback,
+                    callback = { link ->
+                        emitted = true
+                        callback(link)
+                    },
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                onDiagnostic("registre ${extractor.name} : ${diagnosticError(error)}")
+            } catch (error: LinkageError) {
+                onDiagnostic("registre ${extractor.name} : incompatibilité ${diagnosticError(error)}")
+            }
+            onDiagnostic(
+                "registre ${extractor.name} [${extractor.javaClass.simpleName}] : " +
+                    "${if (emitted) "flux reçu" else "0 flux"} ; " +
+                    "${android.os.SystemClock.elapsedRealtime() - started} ms",
+            )
+            if (emitted) return true
+            // Avoid spending the entire per-host timeout on duplicate aliases.
+            if (checked >= 2) break
+        }
+        if (checked == 0) onDiagnostic("registre : aucun extracteur natif compatible avec $host")
+        return false
+    }
+
     private suspend fun extractServer(
         server: FlemmixServer,
         referer: String,
@@ -919,6 +997,19 @@ class FlemmixProvider : MainAPI() {
         }
         val started = android.os.SystemClock.elapsedRealtime()
         onDiagnostic("famille=$family ; classe=${nativeExtractor?.javaClass?.name ?: "aucune"}")
+        // First try the exact-host registered implementation used by CloudStream.
+        // If it returns no link, keep the v49 native implementation and the
+        // HTML fallback unchanged so existing working sources are preserved.
+        if (tryRegisteredNativeExtractor(
+                family = family,
+                url = server.url,
+                subtitleCallback = subtitleCallback,
+                callback = callback,
+                onDiagnostic = onDiagnostic,
+            )) {
+            onDiagnostic("v50 : flux fourni par le registre CloudStream")
+            return true
+        }
         // The bundled Vidara extractor deserializes a strict DTO requiring
         // title/thumbnail/subtitles in addition to streaming_url. Some API
         // responses omit that metadata: a missing optional field must not
