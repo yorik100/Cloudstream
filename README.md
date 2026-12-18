@@ -16,7 +16,8 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 
 - Android TV : [application officielle](https://gostrm.mom/application).
 
-Note : Si tu es le propriétaire de GoStrm, contacte moi sur Discord - yorik100
+Note 1 : Si tu transformes ton ordinateur en télé Android TV (dualboot/emulateur) alors cette application ne marchera pas (????).
+Note 2 : Si tu es le propriétaire de GoStrm, contacte moi sur Discord - yorik100
 
 ### Frembed
 
