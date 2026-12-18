@@ -28,8 +28,26 @@ internal object FlemmixEmbedParser {
         return null
     }
 
+    /** Privacy-safe footprint of a host HTML response for debugging 200/no-link. */
+    fun fingerprint(html: String): String {
+        val document = Jsoup.parse(html)
+        val scripts = document.select("script").size
+        val frames = document.select("iframe[src]").size
+        val low = html.lowercase()
+        val labels = listOfNotNull(
+            "jwplayer".takeIf { "jwplayer" in low },
+            "playerjs".takeIf { "playerjs" in low },
+            "packed-js".takeIf { "eval(function(p,a,c,k" in low.replace(" ", "") },
+            "captcha".takeIf { "captcha" in low || "cf-chl-" in low },
+            "source".takeIf { "sources" in low || "streaming_url" in low },
+            "pass_md5".takeIf { "/pass_md5/" in low },
+        ).joinToString(",")
+        return "HTML ${html.length} caractères, JS $scripts, iframe $frames" +
+            if (labels.isEmpty()) "" else ", indices $labels"
+    }
+
     /** Extract real HTTP media addresses from native HTML; never return embed URLs. */
-    fun sources(html: String, unpack: (String) -> String?): List<String> {
+    fun sources(html: String, baseUrl: String = "", unpack: (String) -> String?): List<String> {
         val document = Jsoup.parse(html)
         val candidates = mutableListOf<String>()
         document.select("video[src], video source[src], audio[src]").forEach { element ->
@@ -37,10 +55,10 @@ internal object FlemmixEmbedParser {
         }
         val mediaPattern = Regex("""(?i)\.(?:m3u8|mpd|mp4|webm|mkv)(?:[?#]|$)""")
         val valuePattern = Regex(
-            """(?i)(?:['\"]?(?:file|src|source|hls|videoUrl|streamUrl)['\"]?\s*[:=]\s*|\bsources\s*:\s*\[)\s*['\"]((?:https?:)?//[^'\"\s]+)['\"]""",
+            """(?i)(?:['\"]?(?:file|src|source|hls|videoUrl|streamUrl)['\"]?\s*[:=]\s*|\bsources\s*:\s*\[)\s*['\"]((?:(?:https?:)?//|/)[^'\"\s]+)['\"]""",
         )
         val arrayPattern = Regex("""(?i)\bsources\s*:\s*\[([\s\S]*?)]""")
-        val bareUrl = Regex("""(?i)(?:https?:)?//[^\s'\"<>\[\]{}]+""")
+        val bareUrl = Regex("""(?i)(?:(?:https?:)?//|/)[^\s'\"<>\[\]{}]+""")
         document.select("script:not([src])").forEach { element ->
             val original = element.data()
             val script = if (original.contains("eval(function(")) {
@@ -52,19 +70,26 @@ internal object FlemmixEmbedParser {
             arrayPattern.findAll(normalized).forEach { array ->
                 bareUrl.findAll(array.groupValues[1]).forEach { candidates += it.value }
             }
-            Regex("""(?i)\b(?:loadSource|hls\.loadSource)\s*\(\s*['\"]((?:https?:)?//[^'\"]+)['\"]""")
+            Regex("""(?i)\b(?:loadSource|hls\.loadSource)\s*\(\s*['\"]((?:(?:https?:)?//|/)[^'\"]+)['\"]""")
                 .findAll(normalized).forEach { candidates += it.groupValues[1] }
         }
         return candidates.asSequence()
             .map { it.trim().replace("&amp;", "&") }
             .filter { mediaPattern.containsMatchIn(it) }
-            .filter { value ->
-                val absolute = if (value.startsWith("//")) "https:$value" else value
+            .mapNotNull { value ->
                 runCatching {
-                    val uri = URI(absolute)
-                    (uri.scheme == "http" || uri.scheme == "https") &&
-                        uri.host != null && uri.userInfo == null
-                }.getOrDefault(false)
+                    val url = when {
+                        value.startsWith("//") -> "https:$value"
+                        value.startsWith("https://", true) || value.startsWith("http://", true) -> value
+                        baseUrl.isNotBlank() -> URI(baseUrl).resolve(value).toString()
+                        else -> return@runCatching null
+                    }
+                    val uri = URI(url)
+                    url.takeIf {
+                        (uri.scheme == "http" || uri.scheme == "https") &&
+                            uri.host != null && uri.userInfo == null
+                    }
+                }.getOrNull()
             }
             .distinct()
             .take(20)

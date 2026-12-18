@@ -12,7 +12,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.extractors.DoodLaExtractor
-import com.lagradost.cloudstream3.extractors.Vidara
 import com.lagradost.cloudstream3.extractors.MixDrop
 import com.lagradost.cloudstream3.extractors.LuluStream
 import com.lagradost.cloudstream3.extractors.Vidmoly
@@ -886,9 +885,6 @@ class FlemmixProvider : MainAPI() {
             }
         }.getOrNull()
         val nativeExtractor = when (family) {
-            "vidara" -> object : Vidara() {
-                override val mainUrl: String = actualOrigin ?: super.mainUrl
-            }
             "voe" -> object : Voe() {
                 override val mainUrl: String = actualOrigin ?: super.mainUrl
             }
@@ -914,7 +910,60 @@ class FlemmixProvider : MainAPI() {
             // use the HTML/packed-script native parser below instead.
             else -> null
         }
-        var extractorState = if (nativeExtractor == null) "non couvert" else "aucun flux"
+        // The bundled Vidara extractor deserializes a strict DTO requiring
+        // title/thumbnail/subtitles in addition to streaming_url. Some API
+        // responses omit that metadata: a missing optional field must not
+        // discard an otherwise playable HLS address.
+        var extractorState = if (family == "vidara") "API Vidara sans flux" else
+            if (nativeExtractor == null) "non couvert" else "aucun flux"
+        if (family == "vidara" && actualOrigin != null) {
+            try {
+                val id = URI(server.url).path.orEmpty().trimEnd('/').substringAfterLast('/')
+                    .takeIf { it.isNotBlank() && it.length <= 256 }
+                if (id == null) {
+                    extractorState = "Vidara : identifiant absent"
+                } else {
+                    val videoResponse = app.post(
+                        "$actualOrigin/api/stream",
+                        json = mapOf("filecode" to id, "device" to "web"),
+                        referer = server.url,
+                    )
+                    val apiStatus = videoResponse.okhttpResponse.code
+                    val json = runCatching { JSONObject(videoResponse.text) }.getOrNull()
+                    val content = json?.optJSONObject("data") ?: json
+                    val raw = content?.optString("streaming_url").orEmpty().trim()
+                        .ifEmpty { content?.optString("streamingUrl").orEmpty().trim() }
+                    val valid = FlemmixPlayerParser.resolvePlayerUrl(actualOrigin, raw)
+                        ?.takeIf { it.startsWith("https://", ignoreCase = true) }
+                    if (apiStatus in 200..299 && valid != null) {
+                        callback(newExtractorLink(
+                            source = name,
+                            name = "Flemmix/Wiflix · ${server.label}",
+                            url = valid,
+                            type = when {
+                                URI(valid).path.endsWith(".mpd", true) -> ExtractorLinkType.DASH
+                                URI(valid).path.endsWith(".mp4", true) -> ExtractorLinkType.VIDEO
+                                else -> ExtractorLinkType.M3U8
+                            },
+                        ) {
+                            this.referer = "$actualOrigin/"
+                        })
+                        emitted = true
+                    } else {
+                        extractorState = "API Vidara HTTP $apiStatus · streaming_url ${if (raw.isBlank()) "absent" else "invalide"}"
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                extractorState = "API Vidara : ${error.javaClass.simpleName.take(35)}"
+                Log.w(SEARCH_TAG, "Résolution native Vidara impossible", error)
+            }
+            if (emitted) {
+                onDiagnostic("flux natif Vidara")
+                return true
+            }
+        }
         if (nativeExtractor != null) {
             try {
                 nativeExtractor.getUrl(
@@ -943,6 +992,7 @@ class FlemmixProvider : MainAPI() {
         var embedUrl = server.url
         val visited = hashSetOf<String>()
         var httpState = "non testé"
+        var htmlState = ""
         for (attempt in 0..2) {
             if (!visited.add(embedUrl)) break
             val response = try {
@@ -966,7 +1016,8 @@ class FlemmixProvider : MainAPI() {
             val embedOrigin = runCatching {
                 URI(embedUrl).let { "${it.scheme}://${it.rawAuthority}" }
             }.getOrNull() ?: break
-            val media = FlemmixEmbedParser.sources(response.text) { JsUnpacker(it).unpack() }
+            htmlState = FlemmixEmbedParser.fingerprint(response.text)
+            val media = FlemmixEmbedParser.sources(response.text, embedUrl) { JsUnpacker(it).unpack() }
             for (value in media) {
                 val normalized = if (value.startsWith("//")) "https:$value" else value
                 val mediaUrl = FlemmixPlayerParser.resolvePlayerUrl(embedOrigin, normalized) ?: continue
@@ -993,7 +1044,7 @@ class FlemmixProvider : MainAPI() {
             if (redirect == embedUrl) break
             embedUrl = redirect
         }
-        onDiagnostic("$extractorState ; $httpState ; 0 flux")
+        onDiagnostic("$extractorState ; $httpState${if (htmlState.isNotEmpty()) " ; $htmlState" else ""} ; 0 flux")
         return false
     }
 
