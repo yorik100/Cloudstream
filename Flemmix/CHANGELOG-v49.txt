@@ -1,0 +1,1 @@
+v49 : test indépendant des callbacks de six extracteurs officiels, via paramètres. URLs autorisées saisies manuellement, sans résolution Flemmix, sans modification de domaine ni contournement. Aucun changement de la lecture existante. Compilation Android non vérifiée. Le module existant contient du code WebView hors de ce test.
