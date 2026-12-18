@@ -28,7 +28,7 @@ class FlemmixPlugin : Plugin() {
             activity?.runOnUiThread {
                 if (!activity.isFinishing && !activity.isDestroyed) {
                     AlertDialog.Builder(activity)
-                        .setTitle("Flemmix v47 · Compatibilité Kotlin")
+                        .setTitle("Flemmix v49 · Tests indépendants")
                         .setMessage(provider.playbackReport)
                         .setNeutralButton("Copier le diagnostic") { _, _ ->
                             val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -36,6 +36,7 @@ class FlemmixPlugin : Plugin() {
                                 ClipData.newPlainText("Flemmix diagnostic", provider.playbackReport),
                             )
                         }
+                        .setNegativeButton("Tester les extracteurs") { _, _ -> FlemmixExtractorTest.show(activity, discoveryScope) }
                         .setPositiveButton("Fermer", null)
                         .show()
                 }
