@@ -11,12 +11,7 @@ import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.lagradost.cloudstream3.ErrorLoadingException
-import com.lagradost.cloudstream3.extractors.DoodLaExtractor
-import com.lagradost.cloudstream3.extractors.MixDrop
-import com.lagradost.cloudstream3.extractors.LuluStream
-import com.lagradost.cloudstream3.extractors.Vidmoly
-import com.lagradost.cloudstream3.extractors.Uqload
-import com.lagradost.cloudstream3.extractors.Voe
+import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.extractorApis
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
@@ -101,7 +96,7 @@ class FlemmixProvider : MainAPI() {
     private val playerParser = FlemmixPlayerParser { value ->
         runCatching { Base64.decode(value, Base64.DEFAULT).toString(Charsets.UTF_8) }.getOrNull()
     }
-    private val webViewSearchOrigins = ConcurrentHashMap.newKeySet<String>()
+    private val webViewSearchOrigins = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val tmdbApi = "https://api.themoviedb.org/3"
     private val tmdbImages = "https://image.tmdb.org/t/p"
     private val tmdbApiKey = "f3d757824f08ea2cff45eb8f47ca3a1e"
@@ -871,229 +866,118 @@ class FlemmixProvider : MainAPI() {
      */
     // No exception messages or request URLs: they may contain credentials.
     private fun diagnosticError(error: Throwable): String =
-        error.javaClass.name + " ; " + error.stackTrace.take(8).joinToString(" | ") {
-            "${it.className}.${it.methodName}:${it.lineNumber}"
-        }
+        error.javaClass.simpleName.ifBlank { "erreur inconnue" }
 
-    /**
-     * v50: use a CloudStream-registered native extractor before our historical
-     * per-host implementations, as Frembed does. Unlike the generic
-     * loadExtractor() dispatch this deliberately excludes unknown extractors,
-     * which may require a WebView. A matching hostname is required because
-     * several built-in extractors use mainUrl when requesting their API.
-     *
-     * No additional tokens, credentials, domain aliases, or access-control
-     * workarounds are generated here.
-     */
-    private suspend fun tryRegisteredNativeExtractor(
-        family: String?,
-        url: String,
+    /** The settings test and normal playback share this entire post-resolution path. */
+    internal suspend fun extractServer(
+        server: FlemmixServer,
+        referer: String?,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
         onDiagnostic: (String) -> Unit,
     ): Boolean {
-        if (family !in setOf("vidara", "voe", "mixdrop", "lulu", "vidmoly", "dood", "uqload")) {
+        val family = FlemmixHostFamilies.identify(server.label, server.url)
+        val playerUrl = FlemmixHostFamilies.playerUrl(family, server.url)
+        val uri = URI(playerUrl)
+        if (uri.host.isNullOrBlank() || uri.userInfo != null || uri.scheme !in setOf("https", "http")) {
+            onDiagnostic("adresse du lecteur invalide")
             return false
         }
-        val host = runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull()
-            ?: return false
-        var checked = 0
-        for (index in extractorApis.lastIndex downTo 0) {
-            val extractor = extractorApis[index]
-            // Deliberately allow only built-in HTTP extractors. In particular,
-            // do not dispatch Wish/Fire or generic WebView-based extractors.
-            val supported = when (family) {
-                "vidara" -> extractor is com.lagradost.cloudstream3.extractors.Vidara
-                "voe" -> extractor is Voe
-                "mixdrop" -> extractor is MixDrop
-                "lulu" -> extractor is LuluStream
-                "vidmoly" -> extractor is Vidmoly
-                "dood" -> extractor is DoodLaExtractor
-                "uqload" -> extractor is Uqload
-                else -> false
-            }
-            if (!supported) continue
-            val registeredHost = runCatching {
-                URI(extractor.mainUrl).host?.lowercase(Locale.ROOT)
-            }.getOrNull()
-            if (registeredHost != host) continue
-            checked++
-            var emitted = false
-            val started = android.os.SystemClock.elapsedRealtime()
-            try {
-                // Frembed invokes registered extractors with a null referer.
-                // Preserve that behavior before trying the old Flemmix path.
-                extractor.getUrl(
-                    url = url,
-                    referer = null,
-                    subtitleCallback = subtitleCallback,
-                    callback = { link ->
-                        emitted = true
-                        callback(link)
-                    },
-                )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                onDiagnostic("registre ${extractor.name} : ${diagnosticError(error)}")
-            } catch (error: LinkageError) {
-                onDiagnostic("registre ${extractor.name} : incompatibilité ${diagnosticError(error)}")
-            }
-            onDiagnostic(
-                "registre ${extractor.name} [${extractor.javaClass.simpleName}] : " +
-                    "${if (emitted) "flux reçu" else "0 flux"} ; " +
-                    "${android.os.SystemClock.elapsedRealtime() - started} ms",
-            )
-            if (emitted) return true
-            // Avoid spending the entire per-host timeout on duplicate aliases.
-            if (checked >= 2) break
+        val origin = "${uri.scheme}://${uri.rawAuthority}"
+        if (playerUrl != server.url) onDiagnostic("chemin $family normalisé")
+        if (family == "vidmoly") {
+            onDiagnostic("référence du chemin · ${FlemmixHostFamilies.pathTag(uri)}")
         }
-        if (checked == 0) onDiagnostic("registre : aucun extracteur natif compatible avec $host")
-        return false
-    }
-
-    private suspend fun extractServer(
-        server: FlemmixServer,
-        referer: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-        onDiagnostic: (String) -> Unit,
-    ): Boolean {
         var emitted = false
-        val family = FlemmixHostFamilies.identify(server.label, server.url)
-        val actualOrigin = runCatching {
-            URI(server.url).let { uri ->
-                "${uri.scheme}://${uri.host}" +
-                    if (uri.port != -1 && uri.port != 443) ":${uri.port}" else ""
+        val emit: (ExtractorLink) -> Unit = { link ->
+            if (FlemmixNative.accepts(link.url, playerUrl) && FlemmixNative.accepts(link.url, server.url)) {
+                callback(link)
+                emitted = true
+            } else {
+                onDiagnostic("adresse de média rejetée")
             }
-        }.getOrNull()
-        val nativeExtractor = try { when (family) {
-            "voe" -> object : Voe() {
-                override val mainUrl: String = actualOrigin ?: super.mainUrl
-            }
-            "mixdrop" -> MixDrop().apply {
-                if (actualOrigin != null) mainUrl = actualOrigin
-            }
-            "lulu" -> object : LuluStream() {
-                override val mainUrl: String = actualOrigin ?: super.mainUrl
-            }
-            "vidmoly" -> object : Vidmoly() {
-                override val mainUrl: String = actualOrigin ?: super.mainUrl
-            }
-            "dood" -> DoodLaExtractor().apply {
-                if (actualOrigin != null) mainUrl = actualOrigin
-            }
-            "uqload" -> Uqload().apply {
-                if (actualOrigin != null) mainUrl = actualOrigin
-            }
-            // Firestream is final in some CloudStream releases.
-            "fire" -> null
-            // StreamWishExtractor can internally invoke WebViewResolver;
-            // use the HTML/packed-script native parser below instead.
-            else -> null
-        } } catch (error: LinkageError) {
-            onDiagnostic("initialisation native : ${diagnosticError(error)}")
-            null
         }
-        val started = android.os.SystemClock.elapsedRealtime()
-        onDiagnostic("famille=$family ; classe=${nativeExtractor?.javaClass?.name ?: "aucune"}")
-        // First try the exact-host registered implementation used by CloudStream.
-        // If it returns no link, keep the v49 native implementation and the
-        // HTML fallback unchanged so existing working sources are preserved.
-        if (tryRegisteredNativeExtractor(
-                family = family,
-                url = server.url,
-                subtitleCallback = subtitleCallback,
-                callback = callback,
-                onDiagnostic = onDiagnostic,
-            )) {
-            onDiagnostic("v50 : flux fourni par le registre CloudStream")
-            return true
-        }
-        // The bundled Vidara extractor deserializes a strict DTO requiring
-        // title/thumbnail/subtitles in addition to streaming_url. Some API
-        // responses omit that metadata: a missing optional field must not
-        // discard an otherwise playable HLS address.
-        var extractorState = if (family == "vidara") "API Vidara sans flux" else
-            if (nativeExtractor == null) "non couvert" else "aucun flux"
-        if (family == "vidara" && actualOrigin != null) {
-            try {
-                val id = URI(server.url).path.orEmpty().trimEnd('/').substringAfterLast('/')
-                    .takeIf { it.isNotBlank() && it.length <= 256 }
-                if (id == null) {
-                    extractorState = "Vidara : identifiant absent"
-                } else {
-                    val videoResponse = app.post(
-                        "$actualOrigin/api/stream",
+
+        if (family == "vidara") {
+            val id = FlemmixHostFamilies.fileCode(uri)
+            if (id == null) {
+                onDiagnostic("Vidara · identifiant absent ou format inconnu")
+            } else if (uri.scheme == "https") {
+                try {
+                    // Exactly one API call, including on an HTTP error. The standard
+                    // DTO requires title and thumbnail even for error responses.
+                    val response = app.post(
+                        "$origin/api/stream",
                         json = mapOf("filecode" to id, "device" to "web"),
-                        referer = server.url,
+                        referer = playerUrl,
+                        timeout = 4L,
                     )
-                    val apiStatus = videoResponse.okhttpResponse.code
-                    val json = runCatching { JSONObject(videoResponse.text) }.getOrNull()
-                    val content = json?.optJSONObject("data") ?: json
-                    val raw = content?.optString("streaming_url").orEmpty().trim()
-                        .ifEmpty { content?.optString("streamingUrl").orEmpty().trim() }
-                    val valid = FlemmixPlayerParser.resolvePlayerUrl(actualOrigin, raw)
-                        ?.takeIf { it.startsWith("https://", ignoreCase = true) }
-                    if (apiStatus in 200..299 && valid != null) {
-                        callback(newExtractorLink(
+                    val status = response.okhttpResponse.code
+                    val media = response.okhttpResponse.use {
+                        FlemmixVidara.parse(status, if (status in 200..299) response.text else "", origin)
+                    }
+                    onDiagnostic(media.reason)
+                    val url = media.url
+                    if (url != null) {
+                        emit(newExtractorLink(
                             source = name,
-                            name = "Flemmix/Wiflix · ${server.label}",
-                            url = valid,
+                            name = "$name · ${server.label}",
+                            url = url,
                             type = when {
-                                URI(valid).path.endsWith(".mpd", true) -> ExtractorLinkType.DASH
-                                URI(valid).path.endsWith(".mp4", true) -> ExtractorLinkType.VIDEO
+                                URI(url).path.endsWith(".mpd", true) -> ExtractorLinkType.DASH
+                                URI(url).path.endsWith(".mp4", true) -> ExtractorLinkType.VIDEO
                                 else -> ExtractorLinkType.M3U8
                             },
-                        ) {
-                            this.referer = "$actualOrigin/"
-                        })
-                        emitted = true
-                    } else {
-                        extractorState = "API Vidara HTTP $apiStatus · streaming_url ${if (raw.isBlank()) "absent" else "invalide"}"
+                        ) { this.referer = "$origin/" })
+                        if (emitted) {
+                            for ((language, track) in media.tracks) {
+                                subtitleCallback(newSubtitleFile(language, track))
+                            }
+                            return true
+                        }
                     }
+                    if (status in setOf(401, 403, 429)) return false
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    onDiagnostic("Vidara · ${diagnosticError(error)}")
+                }
+            }
+        } else {
+            try {
+                val route = FlemmixNative.select(family, origin, extractorApis.toList())
+                if (route != null) {
+                    val api = route.extractor
+                    val result = withTimeoutOrNull(5_000L) {
+                        api.getUrl(
+                            url = playerUrl,
+                            referer = if (api.requiresReferer) referer else null,
+                            subtitleCallback = subtitleCallback,
+                            callback = emit,
+                        )
+                        true
+                    }
+                    val state = when {
+                        emitted -> "flux reçu"
+                        result == null -> "délai dépassé"
+                        else -> "aucun flux"
+                    }
+                    onDiagnostic("${api.name} · ${route.via} · $state")
+                } else {
+                    onDiagnostic("${family ?: "autre"} · analyse HTML uniquement")
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                extractorState = "API Vidara : ${error.javaClass.simpleName.take(35)}"
-                onDiagnostic("exception API : ${diagnosticError(error)}")
-            }
-            if (emitted) {
-                onDiagnostic("flux natif Vidara")
-                return true
-            }
-        }
-        if (nativeExtractor != null) {
-            try {
-                nativeExtractor.getUrl(
-                    url = server.url,
-                    referer = referer,
-                    subtitleCallback = subtitleCallback,
-                    callback = { link ->
-                        emitted = true
-                        callback(link)
-                    },
-                )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                extractorState = "erreur ${error.javaClass.simpleName.take(35)}"
-                onDiagnostic("exception native : ${diagnosticError(error)}")
+                onDiagnostic("extracteur · ${diagnosticError(error)}")
             } catch (error: LinkageError) {
-                extractorState = "incompatibilité native"
-                onDiagnostic("exception native : ${diagnosticError(error)}")
-            }
-            if (emitted) {
-                onDiagnostic("flux natif")
-                return true
+                onDiagnostic("incompatibilité · ${diagnosticError(error)}")
             }
         }
-
-        onDiagnostic("fin native : $extractorState ; ${android.os.SystemClock.elapsedRealtime() - started} ms")
+        if (emitted) return true
         // Pure HTTP fallback for embedded HTML and packed JWPlayer sources.
         // Never feed the embed URL itself to the player as though it were a video.
-        var embedUrl = server.url
+        var embedUrl = playerUrl
         val visited = hashSetOf<String>()
         var httpState = "non testé"
         var htmlState = ""
@@ -1103,9 +987,9 @@ class FlemmixProvider : MainAPI() {
                 app.get(
                     embedUrl,
                     headers = browserHeaders,
-                    referer = if (attempt == 0) referer else server.url,
+                    referer = if (attempt == 0) referer else playerUrl,
                     cacheTime = 0,
-                    timeout = PAGE_TIMEOUT_SECONDS,
+                    timeout = 4L,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1114,43 +998,63 @@ class FlemmixProvider : MainAPI() {
                 onDiagnostic("exception secours : ${diagnosticError(error)}")
                 break
             }
-            val status = response.okhttpResponse.code
+            val http = response.okhttpResponse
+            val status = http.code
             httpState = "HTTP $status"
-            onDiagnostic("secours #${attempt + 1} : HTTP $status ; type=${response.okhttpResponse.header("Content-Type")?.substringBefore(';') ?: "inconnu"} ; caractères=${response.text.length}")
-            if (status !in 200..299) break
-            embedUrl = response.okhttpResponse.request.url.toString()
-            val embedOrigin = runCatching {
-                URI(embedUrl).let { "${it.scheme}://${it.rawAuthority}" }
-            }.getOrNull() ?: break
-            htmlState = FlemmixEmbedParser.fingerprint(response.text)
-            val media = FlemmixEmbedParser.sources(response.text, embedUrl) { JsUnpacker(it).unpack() }
-            for (value in media) {
-                val normalized = if (value.startsWith("//")) "https:$value" else value
-                val mediaUrl = FlemmixPlayerParser.resolvePlayerUrl(embedOrigin, normalized) ?: continue
-                callback(newExtractorLink(
+            if (status !in 200..299 || status == 204 || status == 205) {
+                http.close()
+                break
+            }
+            embedUrl = http.request.url.toString()
+            val embedOrigin = URI(embedUrl).let { "${it.scheme}://${it.rawAuthority}" }
+            val contentType = http.header("Content-Type")
+            val kind = FlemmixEmbedParser.kind(contentType)
+            val html = if (kind == null) http.use { response.text } else {
+                // A redirect can land directly on an MP4. Never turn its binary body into text.
+                http.close()
+                ""
+            }
+            val observedKind = kind ?: FlemmixEmbedParser.manifestKind(html)
+            val media = if (observedKind != null) {
+                listOf(FlemmixEmbedParser.Media(embedUrl, observedKind))
+            } else {
+                val unavailable = FlemmixEmbedParser.unavailable(html)
+                if (unavailable != null) {
+                    htmlState = unavailable
+                    break
+                }
+                htmlState = FlemmixEmbedParser.fingerprint(html)
+                FlemmixEmbedParser.media(html, embedUrl) { JsUnpacker(it).unpack() }
+            }
+            for (candidate in media) {
+                val link = newExtractorLink(
                     source = name,
-                    name = "Flemmix/Wiflix · ${server.label}",
-                    url = mediaUrl,
-                    type = when {
-                        URI(mediaUrl).path.endsWith(".m3u8", true) -> ExtractorLinkType.M3U8
-                        URI(mediaUrl).path.endsWith(".mpd", true) -> ExtractorLinkType.DASH
+                    name = "$name · ${server.label}",
+                    url = candidate.url,
+                    type = when (candidate.kind) {
+                        "hls" -> ExtractorLinkType.M3U8
+                        "dash" -> ExtractorLinkType.DASH
                         else -> ExtractorLinkType.VIDEO
                     },
                 ) {
-                    this.referer = "$embedOrigin/"
-                    headers = browserHeaders + ("Origin" to embedOrigin)
-                })
-                emitted = true
+                    this.referer = if (observedKind == null) "$embedOrigin/" else referer.orEmpty()
+                    headers = if (observedKind == null) browserHeaders + ("Origin" to embedOrigin) else browserHeaders
+                }
+                if (observedKind != null) {
+                    // A successful media response can legitimately use the original URL.
+                    callback(link)
+                    emitted = true
+                } else emit(link)
             }
             if (emitted) {
-                onDiagnostic("flux HTML ($httpState)")
+                onDiagnostic("HTTP $status · ${if (observedKind == null) "HTML" else "média direct"} · flux reçu")
                 return true
             }
-            val redirect = FlemmixEmbedParser.redirect(response.text, embedUrl) ?: break
+            val redirect = FlemmixEmbedParser.redirect(html, embedUrl) ?: break
             if (redirect == embedUrl) break
             embedUrl = redirect
         }
-        onDiagnostic("$extractorState ; $httpState${if (htmlState.isNotEmpty()) " ; $htmlState" else ""} ; 0 flux")
+        onDiagnostic("$httpState${if (htmlState.isNotEmpty()) " ; $htmlState" else ""} ; 0 flux")
         return false
     }
 
@@ -1307,7 +1211,7 @@ class FlemmixProvider : MainAPI() {
             opaque > 0 -> "Clé/signature non reconnue dans le HTML"
             else -> "Non nécessaire"
         }
-        val summary = "$state\nAdresses directes · $direct" +
+        val summary = "v51 · $state\nAdresses directes · $direct" +
             if (interactive) "\nBoutons fx1_ · $opaque\nPreuve de lecture · $proofState" else ""
         playbackReport = summary
         if (servers.isEmpty()) {
@@ -1316,12 +1220,13 @@ class FlemmixProvider : MainAPI() {
         }
 
         var emitted = false
+        var tested = 0
         var resolved = 0
         var attempted = 0
         var consecutiveEmpty = 0
         var failure: String? = null
         val seenEmbeds = hashSetOf<String>()
-        val seenSources = hashSetOf<String>()
+        val seenSources = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
         val resolvedTokens = hashMapOf<String, PlayerResolveResult>()
         val extractorReports = mutableListOf<String>()
         val callbackOnce: (ExtractorLink) -> Unit = { link ->
@@ -1341,7 +1246,7 @@ class FlemmixProvider : MainAPI() {
                 "\nSources uniques : ${seenSources.size}" +
                 "\nAvancement : $step (${elapsedMs() / 1000}s)" +
                 (if (extractorReports.isNotEmpty())
-                    "\nLecteurs testés :\n${extractorReports.take(11).joinToString("\n")}" else "")
+                    "\nLecteurs testés :\n${extractorReports.takeLast(16).joinToString("\n")}" else "")
         }
         val referer = page.url
         updateReport("démarrage de l'extraction")
@@ -1349,7 +1254,7 @@ class FlemmixProvider : MainAPI() {
             // Host pages and their own APIs can hang. Do not retain CloudStream's
             // loading screen indefinitely for hosts that return no media.
             if (elapsedMs() >= 32_000L) {
-                failure = "Limite de 32 s atteinte après ${extractorReports.size} lecteur(s) testé(s)."
+                failure = "Limite de 32 s atteinte après $tested lecteur(s) testé(s)."
                 break
             }
             val step = "${index + 1}/${servers.size} · ${player.label.take(35)}"
@@ -1362,14 +1267,15 @@ class FlemmixProvider : MainAPI() {
                     failure = "Clé/signature Flemmix non reconnue dans le HTML de la fiche."
                     break
                 }
-                val result = resolvedTokens[token] ?: run {
+                val cached = resolvedTokens[token]
+                val result = cached ?: run {
                     attempted++
                     resolveOpaquePlayer(page, proof, token, attempted == 1)
                         .also { resolvedTokens[token] = it }
                 }
                 when (result) {
                     is PlayerResolveResult.Found -> {
-                        resolved++
+                        if (cached == null) resolved++
                         consecutiveEmpty = 0
                         result.url
                     }
@@ -1394,10 +1300,13 @@ class FlemmixProvider : MainAPI() {
                     }
                 }
             }
-            if (!seenEmbeds.add(url)) {
+            val family = FlemmixHostFamilies.identify(player.label, url)
+            val identity = FlemmixHostFamilies.playerUrl(family, url).substringBefore('#')
+            if (!seenEmbeds.add(identity)) {
                 updateReport("$step · adresse déjà traitée")
                 continue
             }
+            tested++
             val server = FlemmixServer(player.label, url)
             val host = runCatching { URI(server.url).host }.getOrNull().orEmpty()
             val path = URI(server.url).path.orEmpty()
@@ -1420,27 +1329,27 @@ class FlemmixProvider : MainAPI() {
                 )
                 extractorReports += "${server.label.take(35)} [$host] : adresse vidéo directe"
                 updateReport("$step · flux transmis")
-                // A playable source is sufficient; avoid delaying the selection
-                // dialog with ten unrelated host lookups.
-                break
+                continue
             }
 
             updateReport("$step [$host] · extraction HTTP en cours")
             // A full host attempt includes both the native extractor and the
             // small HTML fallback. Timeout is per host, not per request.
             val hostStarted = android.os.SystemClock.elapsedRealtime()
-            val success = try { withTimeoutOrNull(8_000L) {
-                extractServer(
-                    server = server,
-                    referer = referer,
-                    subtitleCallback = subtitleCallback,
-                    callback = callbackOnce,
-                    onDiagnostic = { result ->
-                        extractorReports += "${server.label.take(35)} [$host] : $result"
-                        updateReport("$step · diagnostic en cours")
-                    },
-                )
-            }
+            val remaining = (32_000L - elapsedMs()).coerceIn(1L, 8_000L)
+            val success = try {
+                withTimeoutOrNull(remaining) {
+                    extractServer(
+                        server = server,
+                        referer = referer,
+                        subtitleCallback = subtitleCallback,
+                        callback = callbackOnce,
+                        onDiagnostic = { result ->
+                            extractorReports += "${server.label.take(35)} [$host] : $result"
+                            updateReport("$step · diagnostic en cours")
+                        },
+                    )
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: LinkageError) {
@@ -1452,23 +1361,24 @@ class FlemmixProvider : MainAPI() {
             }
             extractorReports += "[$host] : durée totale ${android.os.SystemClock.elapsedRealtime() - hostStarted} ms"
             if (success == null) {
-                extractorReports += "${server.label.take(35)} [$host] : délai dépassé (8 s)"
+                extractorReports += "${server.label.take(35)} [$host] : délai dépassé"
             }
             updateReport("$step · ${if (success == true) "flux trouvé" else "aucun flux"}")
-            if (emitted) break
         }
 
         playbackReport = summary + "\nLecteurs fx1_ : $resolved résolus / $attempted tentés / $opaque détectés" +
             "\nSources uniques : ${seenSources.size}" +
             (if (extractorReports.isNotEmpty()) "\nLecteurs testés :\n${extractorReports.take(200).joinToString("\n")}" else "") +
             when {
-                emitted -> "\nAu moins un flux transmis à CloudStream."
+                emitted -> "\n${seenSources.size} flux transmis à CloudStream." + failure?.let { "\n$it" }.orEmpty()
                 !failure.isNullOrBlank() -> "\n$failure"
                 direct > 0 || resolved > 0 -> "\nAucun flux fourni par les extracteurs."
                 proof == null && opaque > 0 -> "\nClé/signature Flemmix non reconnue."
                 else -> "\nAucune adresse exploitable renvoyée par Flemmix."
             }
-        if (!emitted && direct == 0 && interactive) throw ErrorLoadingException(playbackReport)
+        if (!emitted && direct == 0 && interactive) throw ErrorLoadingException(
+            failure ?: "Aucun flux vidéo sur $tested lecteur(s). Détails dans les paramètres Flemmix.",
+        )
         return emitted
     }
 

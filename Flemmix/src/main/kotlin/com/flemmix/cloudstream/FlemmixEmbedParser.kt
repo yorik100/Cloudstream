@@ -28,6 +28,29 @@ internal object FlemmixEmbedParser {
         return null
     }
 
+    fun manifestKind(text: String): String? {
+        val prefix = text.take(512).removePrefix("\uFEFF").trimStart()
+        return when {
+            prefix.startsWith("#EXTM3U") && "#EXT-X-" in text -> "hls"
+            (prefix.startsWith("<MPD") || prefix.startsWith("<?xml")) &&
+                "<MPD" in prefix && "<Period" in text -> "dash"
+            else -> null
+        }
+    }
+
+    /** Explicit error pages can also arrive with status 200 and a sample video. */
+    fun unavailable(html: String): String? {
+        val doc = Jsoup.parse(html)
+        val titles = doc.select("title, h1, h2, [role=alert]").map { it.text().lowercase() }
+        val errors = listOf("file not found", "video not found", "file was deleted", "video has been removed",
+            "fichier introuvable", "vidéo introuvable", "vidéo supprimée")
+        return when {
+            titles.any { title -> errors.any { title.contains(it) } } -> "vidéo indisponible"
+            doc.selectFirst("form#challenge-form, form#captcha-form") != null -> "validation interactive"
+            else -> null
+        }
+    }
+
     /** Privacy-safe footprint of a host HTML response for debugging 200/no-link. */
     fun fingerprint(html: String): String {
         val document = Jsoup.parse(html)
@@ -46,53 +69,72 @@ internal object FlemmixEmbedParser {
             if (labels.isEmpty()) "" else ", indices $labels"
     }
 
-    /** Extract real HTTP media addresses from native HTML; never return embed URLs. */
-    fun sources(html: String, baseUrl: String = "", unpack: (String) -> String?): List<String> {
+    // Keep an explicit media type when a CDN supplies a path without a file suffix.
+    data class Media(val url: String, val kind: String)
+
+    fun kind(contentType: String?): String? = when (contentType?.substringBefore(';')?.trim()?.lowercase()) {
+        "application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl" -> "hls"
+        "application/dash+xml" -> "dash"
+        "video/mp4", "video/webm", "video/x-matroska" -> "video"
+        else -> null
+    }
+
+    private val field = Regex(
+        """(?i)(?:^|[^\w$])["']?(file|src|source|hls|videoUrl|streamUrl|streaming_url|contentUrl|wurl)["']?\s*[:=]\s*["']([^"'\s]{1,8192})["']""",
+    )
+    private val array = Regex("""(?i)\b(?:sources|playlist)["']?\s*[:=]\s*\[([^\]]{1,65536})]""")
+    private val item = Regex("""(?:^|,)\s*["']([^"'\s]{1,8192})["']""")
+    private val load = Regex("""(?i)\bloadSource\s*\(\s*["']([^"'\s]{1,8192})["']""")
+
+    fun media(html: String, baseUrl: String, unpack: (String) -> String?): List<Media> {
         val document = Jsoup.parse(html)
-        val candidates = mutableListOf<String>()
-        document.select("video[src], video source[src], audio[src]").forEach { element ->
-            candidates += element.attr("src")
-        }
-        val mediaPattern = Regex("""(?i)\.(?:m3u8|mpd|mp4|webm|mkv)(?:[?#]|$)""")
-        val valuePattern = Regex(
-            """(?i)(?:['\"]?(?:file|src|source|hls|videoUrl|streamUrl)['\"]?\s*[:=]\s*|\bsources\s*:\s*\[)\s*['\"]((?:(?:https?:)?//|/)[^'\"\s]+)['\"]""",
-        )
-        val arrayPattern = Regex("""(?i)\bsources\s*:\s*\[([\s\S]*?)]""")
-        val bareUrl = Regex("""(?i)(?:(?:https?:)?//|/)[^\s'\"<>\[\]{}]+""")
-        document.select("script:not([src])").forEach { element ->
-            val original = element.data()
-            val script = if (original.contains("eval(function(")) {
-                runCatching { unpack(original) }.getOrNull() ?: original
-            } else original
-            val normalized = script.replace("\\/", "/")
-                .replace("\\u0026", "&").replace("\\u002F", "/")
-            valuePattern.findAll(normalized).forEach { candidates += it.groupValues[1] }
-            arrayPattern.findAll(normalized).forEach { array ->
-                bareUrl.findAll(array.groupValues[1]).forEach { candidates += it.value }
+        val results = linkedMapOf<String, Media>()
+        fun add(raw: String, hint: String? = null) {
+            if (results.size >= 20 || raw.isBlank() || raw.length > 8192) return
+            val clean = raw.trim().replace("&amp;", "&")
+            if (clean.startsWith('#') || clean.startsWith('?')) return
+            val uri = runCatching { URI(baseUrl).resolve(clean) }.getOrNull() ?: return
+            val path = uri.path.orEmpty().lowercase()
+            val type = when {
+                path.endsWith(".m3u8") -> "hls"
+                path.endsWith(".mpd") -> "dash"
+                FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(path) -> "video"
+                path.substringAfterLast('/').contains('.') -> return
+                else -> hint ?: return
             }
-            Regex("""(?i)\b(?:loadSource|hls\.loadSource)\s*\(\s*['\"]((?:(?:https?:)?//|/)[^'\"]+)['\"]""")
-                .findAll(normalized).forEach { candidates += it.groupValues[1] }
+            val url = uri.toString()
+            if (!FlemmixNative.accepts(url, baseUrl)) return
+            results[url] = Media(url, type)
         }
-        return candidates.asSequence()
-            .map { it.trim().replace("&amp;", "&") }
-            .filter { mediaPattern.containsMatchIn(it) }
-            .mapNotNull { value ->
-                runCatching {
-                    val url = when {
-                        value.startsWith("//") -> "https:$value"
-                        value.startsWith("https://", true) || value.startsWith("http://", true) -> value
-                        baseUrl.isNotBlank() -> URI(baseUrl).resolve(value).toString()
-                        else -> return@runCatching null
-                    }
-                    val uri = URI(url)
-                    url.takeIf {
-                        (uri.scheme == "http" || uri.scheme == "https") &&
-                            uri.host != null && uri.userInfo == null
-                    }
-                }.getOrNull()
+        for (tag in document.select("video, video source, audio[src]")) {
+            val hint = kind(tag.attr("type"))
+            for (name in listOf("src", "data-src")) add(tag.attr(name), hint)
+        }
+        for (tag in document.select("meta[itemprop=contentUrl], meta[property=og:video:url], meta[property=og:video:secure_url]")) {
+            add(tag.attr("content"))
+        }
+        fun scan(input: String) {
+            val js = input.replace("\\/", "/").replace("\\u002F", "/", true)
+                .replace("\\u0026", "&", true).replace("\\u003D", "=", true)
+            field.findAll(js).forEach {
+                val hint = when (it.groupValues[1].lowercase()) {
+                    "hls" -> "hls"
+                    "wurl" -> "video"
+                    else -> null
+                }
+                add(it.groupValues[2], hint)
             }
-            .distinct()
-            .take(20)
-            .toList()
+            array.findAll(js).forEach { group ->
+                item.findAll(group.groupValues[1]).forEach { add(it.groupValues[1]) }
+            }
+            load.findAll(js).forEach { add(it.groupValues[1], "hls") }
+        }
+        if (html.trimStart().startsWith("{")) scan(html)
+        for (script in document.select("script:not([src])")) {
+            val original = script.data()
+            scan(original)
+            if ("eval(function(" in original) runCatching { unpack(original) }.getOrNull()?.let { scan(it) }
+        }
+        return results.values.toList()
     }
 }
