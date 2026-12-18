@@ -41,8 +41,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import org.jsoup.Jsoup
-import okhttp3.Cookie
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.net.URI
 import java.net.URLEncoder
 import java.text.Normalizer
@@ -126,7 +124,7 @@ class FlemmixProvider : MainAPI() {
     }
 
     internal suspend fun prepareDomain() {
-        ensureDomain()
+        mainUrl = domainResolver.resolve()
     }
 
     override suspend fun getMainPage(
@@ -564,38 +562,25 @@ class FlemmixProvider : MainAPI() {
         val html: String,
         val origin: String,
         val url: String,
-        val session: Session,
-        val headers: Map<String, String>,
     )
 
     private suspend fun fetchDetailWithRefresh(path: String): DetailPage? {
-        val firstOrigin = ensureDomain()
+        val firstOrigin = domainResolver.resolve()
+        mainUrl = firstOrigin
         fetchDetail(firstOrigin, path)?.let { return it }
 
         domainResolver.invalidate(firstOrigin)
-        val refreshedOrigin = ensureDomain()
+        val refreshedOrigin = domainResolver.resolve()
+        mainUrl = refreshedOrigin
         return fetchDetail(refreshedOrigin, path)
     }
 
     private suspend fun fetchDetail(origin: String, path: String): DetailPage? {
-        // Search already acquires the Bot Shield session in WebView. Reuse
-        // its cookie when fetching a detail page so HTTP sees that session.
-        val cookie = FlemmixSearchWebViewV16.cookieHeader(origin)
-        val headers = browserHeaders
-
-        // Keep the page and its player API in the same cookie session.
-        val session = Session(app.baseClient)
-        if (!cookie.isNullOrBlank()) {
-            val cookieUrl = "$origin/".toHttpUrl()
-            val cookies = cookie.split(';').mapNotNull { value ->
-                Cookie.parse(cookieUrl, "${value.trim()}; Path=/")
-            }
-            session.baseClient.cookieJar.saveFromResponse(cookieUrl, cookies)
-        }
+        // A playback lookup does not initialise or read a browser session.
         val response = runCatching {
-            session.get(
+            app.get(
                 url = "$origin$path",
-                headers = headers,
+                headers = browserHeaders,
                 referer = "$origin/",
                 // Never cache a transient challenge instead of movie HTML.
                 cacheTime = 0,
@@ -615,7 +600,7 @@ class FlemmixProvider : MainAPI() {
         val finalUrl = response.okhttpResponse.request.url
         val finalOrigin = "${finalUrl.scheme}://${finalUrl.host}" +
             if (finalUrl.port != 443 && finalUrl.port != 80) ":${finalUrl.port}" else ""
-        return DetailPage(response.text, finalOrigin, finalUrl.toString(), session, headers)
+        return DetailPage(response.text, finalOrigin, finalUrl.toString())
     }
 
     /**
@@ -706,14 +691,10 @@ class FlemmixProvider : MainAPI() {
             year = releaseYear
             val originalPlot = tmdb?.stringOrNull("overview")
                 ?.takeIf(String::isNotBlank) ?: source.plot
-            plot = if (servers.isEmpty()) {
-                listOfNotNull(
-                    originalPlot,
-                    "Fiche disponible, mais aucun lien de lecture exploitable " +
-                        "n'a été trouvé pour le moment.",
-                ).joinToString("\n\n")
-            } else {
-                originalPlot
+            plot = when {
+                servers.isEmpty() -> listOfNotNull("Aucun lecteur disponible.", originalPlot).joinToString("\n\n")
+                servers.all { it.url == null } -> listOfNotNull(INTERACTIVE_ONLY, originalPlot).joinToString("\n\n")
+                else -> originalPlot
             }
             tags = tmdbGenres(tmdb).ifEmpty { source.tags }
             duration = tmdb?.optInt("runtime", 0)?.takeIf { it > 0 } ?: source.durationMinutes
@@ -751,18 +732,22 @@ class FlemmixProvider : MainAPI() {
             val metadata = metadataByEpisode[episodeNumber]
             val airDate = metadata?.stringOrNull("air_date")
             val future = isFutureEpisode(airDate, today)
-            val available = availableServers[episodeNumber].orEmpty().isNotEmpty()
+            val players = availableServers[episodeNumber].orEmpty()
+            val available = players.any { it.url != null }
+            val interactive = !available && players.isNotEmpty()
             val episodeTitle = metadata?.stringOrNull("name")
                 ?.takeIf(String::isNotBlank)
                 ?: "Épisode $episodeNumber"
             val label = when {
                 available -> episodeTitle
+                interactive -> "Validation requise · $episodeTitle"
                 future -> "⏳ À venir · $episodeTitle${airDate?.let { " · $it" }.orEmpty()}"
                 else -> "⛔ Pas disponible · $episodeTitle"
             }
             val overview = metadata?.stringOrNull("overview")?.takeIf(String::isNotBlank)
             val description = when {
                 available -> overview
+                interactive -> listOfNotNull(INTERACTIVE_ONLY, overview).joinToString("\n\n")
                 future -> listOfNotNull(airDate?.let { "Prévu le $it" }, overview)
                     .joinToString("\n\n").ifBlank { "Épisode à venir" }
                 else -> listOfNotNull("Pas disponible sur Flemmix/Wiflix", overview)
@@ -800,57 +785,12 @@ class FlemmixProvider : MainAPI() {
     }
 
     private fun parseMovieServers(html: String, origin: String): List<FlemmixPlayer> =
-        playerParser.movie(html, origin).also { players ->
-            Log.i(SEARCH_TAG, "Lecteurs film v34 : candidats=${players.size}, " +
-                "jetons=${players.count { it.needsResolution }}")
-        }
+        playerParser.movie(html, origin)
 
     private fun parseSeriesServers(
         html: String,
         origin: String,
-    ): Map<Int, List<FlemmixPlayer>> = playerParser.series(html, origin).also { episodes ->
-        Log.i(SEARCH_TAG, "Lecteurs série v34 : épisodes=${episodes.size}, " +
-            "candidats=${episodes.values.sumOf { it.size }}, " +
-            "jetons=${episodes.values.sumOf { players -> players.count { it.needsResolution } }}")
-    }
-
-    private suspend fun resolvePlayer(
-        player: FlemmixPlayer,
-        page: DetailPage,
-        api: FlemmixPlayerApi?,
-    ): FlemmixServer? {
-        return try {
-            resolveFlemmixPlayer(player, api) { endpoint, form ->
-                val response = page.session.post(
-                    url = endpoint,
-                    data = form,
-                    headers = page.headers + mapOf(
-                        "Accept" to "application/json",
-                        "Origin" to page.origin,
-                        "X-Requested-With" to "XMLHttpRequest",
-                    ),
-                    referer = page.url,
-                    cacheTime = 0,
-                    timeout = PAGE_TIMEOUT_SECONDS,
-                )
-                val code = response.okhttpResponse.code
-                Log.i(SEARCH_TAG, "API lecteur '${player.label}' : HTTP=$code")
-                response.text.takeIf { code in 200..299 }
-            }.also { server ->
-                if (server == null) {
-                    Log.w(SEARCH_TAG, "Lecteur '${player.label}' non résolu : " +
-                        if (api == null && player.needsResolution) "paramètres API absents" else "réponse sans URL")
-                } else if (player.needsResolution) {
-                    Log.i(SEARCH_TAG, "Jeton résolu '${player.label}' : host=${URI(server.url).host}")
-                }
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            Log.w(SEARCH_TAG, "Échec API lecteur '${player.label}'", error)
-            null
-        }
-    }
+    ): Map<Int, List<FlemmixPlayer>> = playerParser.series(html, origin)
 
     /**
      * CloudStream's normal URL matcher is tried first. If a rotating hostname
@@ -999,21 +939,18 @@ class FlemmixProvider : MainAPI() {
 
         var emitted = false
         val referer = page.url
-        val api = if (servers.any { it.needsResolution }) {
-            FlemmixPlayerApi.fromHtml(page.html, page.url)
-        } else null
-
-        for (player in servers.distinctBy(FlemmixPlayer::value)) {
-            val server = resolvePlayer(player, page, api) ?: continue
-            if (DIRECT_MEDIA_REGEX.containsMatchIn(server.url)) {
+        for (player in servers) {
+            val server = FlemmixServer(player.label, player.url ?: continue)
+            val path = URI(server.url).path.orEmpty()
+            if (FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(path)) {
                 callback(
                     newExtractorLink(
                         source = name,
                         name = "Flemmix/Wiflix · ${server.label}",
                         url = server.url,
                         type = when {
-                            server.url.contains(".m3u8", true) -> ExtractorLinkType.M3U8
-                            server.url.contains(".mpd", true) -> ExtractorLinkType.DASH
+                            path.endsWith(".m3u8", true) -> ExtractorLinkType.M3U8
+                            path.endsWith(".mpd", true) -> ExtractorLinkType.DASH
                             else -> ExtractorLinkType.VIDEO
                         },
                     ) {
@@ -1038,6 +975,7 @@ class FlemmixProvider : MainAPI() {
             }
         }
 
+        if (!emitted && servers.any { it.url == null }) throw ErrorLoadingException(INTERACTIVE_ONLY)
         return emitted
     }
 
@@ -1222,6 +1160,8 @@ class FlemmixProvider : MainAPI() {
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     private companion object {
+        const val INTERACTIVE_ONLY = "Flemmix demande une validation dans son lecteur. " +
+            "Aucun lien direct utilisable dans CloudStream."
         const val SEARCH_TAG = "FlemmixSearch"
         const val PAGE_TIMEOUT_SECONDS = 15L
         const val CATALOGUE_CACHE_SECONDS = 300
@@ -1286,35 +1226,12 @@ class FlemmixProvider : MainAPI() {
             """<span\b[^>]*itemprop=[\"']genre[\"'][^>]*>(.*?)</span>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
         )
-        val VIDEO_ANCHOR_REGEX = Regex(
-            """<a\b[^>]*\bonclick\s*=\s*[\"'][^\"']*loadVideo\(\s*['\"]([^'\"]+)['\"][^\"']*[\"'][^>]*>(.*?)</a>""",
-            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
-        )
-        // Flexible functional episode markers; no domain or CSS layout check.
-        val EPISODE_MARKER_REGEX = Regex(
-            """(?:ep|episode)[_-]?0*([0-9]+)(?:[_-]?(vf|vs|vostfr))?""",
-            RegexOption.IGNORE_CASE,
-        )
-        val EPISODE_TEXT_REGEX = Regex(
-            """\b(?:épisode|episode)\s*0*([0-9]+)\b""",
-            RegexOption.IGNORE_CASE,
-        )
-        // Group 1 is the opening quote; group 2 is the media/embed URL.
-        val LOAD_VIDEO_CALL_REGEX = Regex(
-            """\bloadVideo\s*\(\s*(['\"])(.*?)\1""",
-            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
-        )
-        val EPISODE_BLOCK_REGEX = Regex(
-            """<div\b[^>]*class=[\"'][^\"']*\bep([0-9]+)(vf|vs)\b[^\"']*[\"'][^>]*>(.*?)</div>""",
-            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
-        )
         val SEASON_IN_TITLE_REGEX = Regex(
             """\s*[-:]?\s*saison\s+([0-9]+)\b""",
             RegexOption.IGNORE_CASE,
         )
         val YEAR_REGEX = Regex("""\b(?:19|20)[0-9]{2}\b""")
         val DURATION_REGEX = Regex("""([0-9]{1,3})\s*(?:min|mn)""", RegexOption.IGNORE_CASE)
-        val DIRECT_MEDIA_REGEX = Regex("""\.(?:m3u8|mpd|mp4|mkv)(?:[?#]|$)""", RegexOption.IGNORE_CASE)
         val TAG_REGEX = Regex("""<[^>]+>""")
         val HEX_ENTITY_REGEX = Regex("""&#x([0-9a-f]+);""", RegexOption.IGNORE_CASE)
         val DECIMAL_ENTITY_REGEX = Regex("""&#([0-9]+);""")

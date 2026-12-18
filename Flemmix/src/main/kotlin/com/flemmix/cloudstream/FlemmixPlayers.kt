@@ -1,7 +1,6 @@
 package com.flemmix.cloudstream
 
 import java.net.URI
-import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 
@@ -11,57 +10,54 @@ internal class FlemmixPlayerParser(
 ) {
     fun movie(html: String, origin: String): List<FlemmixPlayer> {
         val document = Jsoup.parse(html, "$origin/")
-        return document.select("[data-v], [onclick*=loadVideo]")
+        return document.select(PLAYERS)
+            .filter { episodeOf(it) == null }
             .mapNotNull { player(it, origin, null) }
-            .distinctBy(FlemmixPlayer::value)
+            .distinctBy(FlemmixPlayer::url)
     }
 
     fun series(html: String, origin: String): Map<Int, List<FlemmixPlayer>> {
         val document = Jsoup.parse(html, "$origin/")
         val result = linkedMapOf<Int, MutableList<FlemmixPlayer>>()
+        // The global iframe can be left on another episode. Only use sources
+        // inside the closest episode block, including rel-based shortcuts.
+        for (element in document.select(PLAYERS)) {
+            val (number, lang) = episodeOf(element) ?: continue
+            if (number <= 0) continue
+            val candidate = player(element, origin, lang) ?: continue
+            result.getOrPut(number) { arrayListOf() }.add(candidate)
+        }
+        return result.mapValues { (_, rows) -> rows.distinctBy(FlemmixPlayer::url) }
+    }
 
-        fun addBlock(block: Element, episode: Int, language: String) {
-            if (episode <= 0) return
-            val players = block.select("[data-v], [onclick*=loadVideo]")
-                .mapNotNull { player(it, origin, language) }
-            if (players.isNotEmpty()) {
-                result.getOrPut(episode) { arrayListOf() }.addAll(players)
+    private fun episodeOf(element: Element): Pair<Int, String>? {
+        var node: Element? = element
+        while (node != null && node.tagName() != "body") {
+            val item = node
+            val marker = (item.classNames() + item.id() +
+                item.attr("rel").trim().removePrefix("#").removePrefix("."))
+                .asSequence().mapNotNull(EPISODE_MARKER::matchEntire).firstOrNull()
+            if (marker != null) {
+                val number = marker.groupValues[1].toIntOrNull() ?: return null
+                return number to language(marker.groupValues[2])
             }
+            node = item.parent()
         }
-
-        // rel points to the episode block. Its visual parents are irrelevant.
-        for (item in document.select("[rel]")) {
-            val rel = item.attr("rel").trim().removePrefix("#").removePrefix(".")
-            val marker = EPISODE_MARKER.matchEntire(rel) ?: continue
-            val episode = marker.groupValues[1].toIntOrNull() ?: continue
-            val language = language(marker.groupValues[2])
-            for (block in document.getElementsByClass(rel)) addBlock(block, episode, language)
-            document.getElementById(rel)?.let { addBlock(it, episode, language) }
-        }
-
-        // Some pages advertise blocks before (or without) an episode selector.
-        // Merge both paths so one recognized list cannot hide another language.
-        for (block in document.select("[class], [id]")) {
-            val marker = (block.classNames() + block.id()).asSequence()
-                .mapNotNull(EPISODE_MARKER::matchEntire).firstOrNull() ?: continue
-            val episode = marker.groupValues[1].toIntOrNull() ?: continue
-            addBlock(block, episode, language(marker.groupValues[2]))
-        }
-        return result.mapValues { (_, players) -> players.distinctBy(FlemmixPlayer::value) }
+        return null
     }
 
     private fun player(element: Element, origin: String, language: String?): FlemmixPlayer? {
         val rawValues = listOf(
             element.attr("data-v"),
             LOAD_VIDEO.find(element.attr("onclick"))?.groupValues?.get(2).orEmpty(),
-        )
-        val value = rawValues.asSequence().mapNotNull { raw ->
-            val clean = raw.trim().replace("\\/", "/")
-            when {
-                clean.startsWith("fx1_") -> clean.takeIf { it.length > 4 }
-                else -> decodeLegacy(clean)?.let { resolvePlayerUrl(origin, it) }
-            }
-        }.firstOrNull() ?: return null
+        ).map { it.trim().replace("\\/", "/") }
+        val url = rawValues.asSequence()
+            .filterNot { it.startsWith("fx1_") }
+            .mapNotNull { decodeLegacy(it)?.let { path -> resolvePlayerUrl(origin, path) } }
+            .firstOrNull()
+            ?: publishedSource(element, origin)
+        // Keep only an availability marker. Never replay a browser-only token.
+        if (url == null && rawValues.none { it.startsWith("fx1_") && it.length > 4 }) return null
 
         // HTTP HTML still says "Lecteur HD"; the browser decodes data-n later.
         val encodedName = element.attr("data-n").ifBlank {
@@ -73,7 +69,27 @@ internal class FlemmixPlayerParser(
             ?: element.text().trim().takeIf(String::isNotBlank)
             ?: element.attr("title").trim().takeIf(String::isNotBlank)
             ?: "Lecteur"
-        return FlemmixPlayer(listOfNotNull(language, name).joinToString(" · "), value)
+        return FlemmixPlayer(listOfNotNull(language, name).joinToString(" · "), url)
+    }
+
+    private fun publishedSource(element: Element, origin: String): String? {
+        val tag = element.normalName()
+        val media = tag == "video" || tag == "source"
+        val frame = tag == "iframe"
+        val attributes = when {
+            frame || media -> listOf("src", "data-src")
+            else -> listOf("data-src", "href")
+        }
+        for (attr in attributes) {
+            val raw = element.attr(attr).trim()
+            if (raw.isEmpty() || raw == "/" || raw.startsWith("#")) continue
+            val value = resolvePlayerUrl(origin, raw) ?: continue
+            val path = URI(value).path.orEmpty()
+            if (MEDIA_PATH.containsMatchIn(path)) return value
+            if (frame && path.isNotBlank() && path != "/" && !path.endsWith(".js", true) &&
+                !IMAGE_PATH.containsMatchIn(path)) return value
+        }
+        return null
     }
 
     private fun decodeLegacy(value: String): String? {
@@ -94,6 +110,13 @@ internal class FlemmixPlayerParser(
         if (marker.lowercase() in listOf("vs", "vostfr")) "VOSTFR" else "VF"
 
     companion object {
+        // Avoid unrelated advertisements, trailers and page-wide iframes.
+        private const val PLAYERS = "[data-v], [onclick*=loadVideo], " +
+            "iframe#x_player, iframe#x_player_wfx, " +
+            ".video-box video, .video-box video source, .hostsblock video, " +
+            ".hostsblock video source, .hostsblock a, .linkstab a, .video-box a[href]"
+        val MEDIA_PATH = Regex("""[.](?:m3u8|mpd|mp4|mkv|webm)$""", RegexOption.IGNORE_CASE)
+        private val IMAGE_PATH = Regex("""[.](?:gif|png|jpe?g|svg|webp)$""", RegexOption.IGNORE_CASE)
         private val EPISODE_MARKER = Regex(
             """(?:ep|episode)[_-]?0*([0-9]+)(?:[_-]?(vf|vs|vostfr))?""",
             RegexOption.IGNORE_CASE,
@@ -114,81 +137,6 @@ internal class FlemmixPlayerParser(
                 uri.host.isNullOrBlank() || uri.userInfo != null
             ) return null
             uri.toString()
-        }.getOrNull()
-    }
-}
-
-/** Only resolved HTTP URLs reach CloudStream extractors. */
-internal suspend fun resolveFlemmixPlayer(
-    player: FlemmixPlayer,
-    api: FlemmixPlayerApi?,
-    post: suspend (String, Map<String, String>) -> String?,
-): FlemmixServer? {
-    if (!player.needsResolution) return FlemmixServer(player.label, player.value)
-    if (api == null) return null
-    val body = post(api.endpoint, api.form(player.value)) ?: return null
-    val value = runCatching { JSONObject(body).opt("u") as? String }.getOrNull()
-        ?.trim()?.takeIf(String::isNotBlank) ?: return null
-    val url = FlemmixPlayerParser.resolvePlayerUrl(api.endpoint, value) ?: return null
-    return FlemmixServer(player.label, url)
-}
-
-/** Parameters belong to the fetched page; never cache them across page loads. */
-internal data class FlemmixPlayerApi(
-    val endpoint: String,
-    private val key: String,
-    private val salt: String,
-    private val seed: Long,
-    private val multiplier: Long,
-) {
-    fun form(token: String): Map<String, String> {
-        var hash = seed
-        for (char in "$token|$key|$salt") {
-            hash = (hash * multiplier + char.code) and 0x7fffffffL
-        }
-        return linkedMapOf(
-            "v" to token,
-            "k" to key,
-            "b" to "1",
-            "s" to hash.toString(16).padStart(8, '0'),
-            "t" to "1",
-        )
-    }
-
-    companion object {
-        fun fromHtml(html: String, pageUrl: String): FlemmixPlayerApi? = runCatching {
-            val scripts = Jsoup.parse(html).select("script:not([src])").map { it.data() }
-            val playerScript = scripts.firstOrNull {
-                it.contains("fx1_") && it.contains("XMLHttpRequest") && it.contains("playSafe")
-            } ?: return null
-            val route = Regex("""\.open\(\s*['"]POST['"]\s*,\s*['"]([^'"]+)['"]""",
-                RegexOption.IGNORE_CASE).find(playerScript)?.groupValues?.get(1) ?: return null
-            val page = URI(pageUrl)
-            val endpoint = page.resolve(route)
-            // Only call the same-origin endpoint announced by this page.
-            if (endpoint.scheme != page.scheme || endpoint.host != page.host ||
-                endpoint.port != page.port || endpoint.userInfo != null
-            ) return null
-
-            val script = scripts.firstOrNull {
-                it.contains("window._fx_k") && it.contains("charCodeAt") &&
-                    it.contains("XMLHttpRequest.prototype.send")
-            } ?: return null
-
-            fun integer(name: String): Long? = Regex(
-                """\b${Regex.escape(name)}\s*=\s*(\d+)\b""",
-            ).find(script)?.groupValues?.get(1)?.toLongOrNull()
-
-            val values = Regex("""\b_a\s*=\s*\[([\d,\s]+)]""")
-                .find(script)?.groupValues?.get(1)?.split(',')
-                ?.map { it.trim().toIntOrNull() ?: return null } ?: return null
-            val mask = integer("_m")?.toInt() ?: return null
-            val parts = values.map { (it xor mask).toChar() }.joinToString("").split('|')
-            if (parts.size != 2 || parts[0].isBlank()) return null
-            FlemmixPlayerApi(
-                endpoint.toString(), parts[0], parts[1],
-                integer("_in") ?: return null, integer("_mu") ?: return null,
-            )
         }.getOrNull()
     }
 }

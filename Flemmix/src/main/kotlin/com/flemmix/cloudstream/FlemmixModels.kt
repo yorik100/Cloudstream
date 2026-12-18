@@ -56,10 +56,5 @@ internal data class FlemmixServer(
     val url: String,
 )
 
-/** A page advertises either a URL or an opaque token, never necessarily a URL. */
-internal data class FlemmixPlayer(
-    val label: String,
-    val value: String,
-) {
-    val needsResolution: Boolean get() = value.startsWith("fx1_")
-}
+/** A null URL means that only an interactive player was advertised. */
+internal data class FlemmixPlayer(val label: String, val url: String?)
