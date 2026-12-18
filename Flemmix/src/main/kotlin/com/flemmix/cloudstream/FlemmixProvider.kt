@@ -47,6 +47,7 @@ import okhttp3.FormBody
 import okhttp3.Request as OkHttpRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1152,7 +1153,10 @@ class FlemmixProvider : MainAPI() {
         val summary = "$state\nAdresses directes · $direct" +
             if (interactive) "\nBoutons fx1_ · $opaque\nPreuve de lecture · $proofState" else ""
         playbackReport = summary
-        if (servers.isEmpty()) return false
+        if (servers.isEmpty()) {
+            playbackReport = "$summary\nAucun lecteur détecté."
+            return false
+        }
 
         var emitted = false
         var resolved = 0
@@ -1169,8 +1173,30 @@ class FlemmixProvider : MainAPI() {
                 emitted = true
             }
         }
+        // The CloudStream settings dialog may be opened while extraction is running.
+        // Publish progress *before and after* each slow step; a cancelled load must
+        // never leave a misleading header-only report.
+        val startedAtNs = System.nanoTime()
+        fun elapsedMs(): Long = (System.nanoTime() - startedAtNs) / 1_000_000L
+        fun updateReport(step: String) {
+            playbackReport = summary +
+                "\nLecteurs fx1_ : $resolved résolus / $attempted tentés / $opaque détectés" +
+                "\nSources uniques : ${seenSources.size}" +
+                "\nAvancement : $step (${elapsedMs() / 1000}s)" +
+                (if (extractorReports.isNotEmpty())
+                    "\nLecteurs testés :\n${extractorReports.take(11).joinToString("\n")}" else "")
+        }
         val referer = page.url
-        for (player in servers) {
+        updateReport("démarrage de l'extraction")
+        for ((index, player) in servers.withIndex()) {
+            // Host pages and their own APIs can hang. Do not retain CloudStream's
+            // loading screen indefinitely for hosts that return no media.
+            if (elapsedMs() >= 32_000L) {
+                failure = "Limite de 32 s atteinte après ${extractorReports.size} lecteur(s) testé(s)."
+                break
+            }
+            val step = "${index + 1}/${servers.size} · ${player.label.take(35)}"
+            updateReport("$step · résolution")
             val url = if (player.url != null) {
                 player.url
             } else {
@@ -1193,13 +1219,10 @@ class FlemmixProvider : MainAPI() {
                     is PlayerResolveResult.Rejected -> {
                         failure = "Résolution refusée par Flemmix : HTTP ${result.status}." +
                             if (result.status == 429) " Réessayer plus tard." else ""
-                        // One explicit refusal must never trigger N more POSTs.
                         break
                     }
                     is PlayerResolveResult.Unavailable -> {
                         failure = "Dernier lecteur : ${result.reason}."
-                        // Three consecutive successful HTTP responses with no URL
-                        // usually indicate an outdated proof or a page-level refusal.
                         if (result.status == 200 && result.reason == "Aucune adresse dans la réponse") {
                             consecutiveEmpty++
                             if (consecutiveEmpty >= 3) {
@@ -1209,13 +1232,17 @@ class FlemmixProvider : MainAPI() {
                         } else {
                             consecutiveEmpty = 0
                         }
+                        updateReport("$step · ${result.reason}")
                         continue
                     }
                 }
             }
-            // Different buttons or languages may point to exactly the same embed URL.
-            if (!seenEmbeds.add(url)) continue
+            if (!seenEmbeds.add(url)) {
+                updateReport("$step · adresse déjà traitée")
+                continue
+            }
             val server = FlemmixServer(player.label, url)
+            val host = runCatching { URI(server.url).host }.getOrNull().orEmpty()
             val path = URI(server.url).path.orEmpty()
             if (FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(path)) {
                 callbackOnce(
@@ -1234,27 +1261,40 @@ class FlemmixProvider : MainAPI() {
                         headers = browserHeaders
                     },
                 )
-                continue
+                extractorReports += "${server.label.take(35)} [$host] : adresse vidéo directe"
+                updateReport("$step · flux transmis")
+                // A playable source is sufficient; avoid delaying the selection
+                // dialog with ten unrelated host lookups.
+                break
             }
 
-            extractServer(
-                server = server,
-                referer = referer,
-                subtitleCallback = subtitleCallback,
-                callback = callbackOnce,
-                onDiagnostic = { result ->
-                    val host = runCatching { URI(server.url).host }.getOrNull().orEmpty()
-                    extractorReports += "${server.label.take(35)} [$host] : $result"
-                },
-            )
+            updateReport("$step [$host] · extraction HTTP en cours")
+            // A full host attempt includes both the native extractor and the
+            // small HTML fallback. Timeout is per host, not per request.
+            val success = withTimeoutOrNull(8_000L) {
+                extractServer(
+                    server = server,
+                    referer = referer,
+                    subtitleCallback = subtitleCallback,
+                    callback = callbackOnce,
+                    onDiagnostic = { result ->
+                        extractorReports += "${server.label.take(35)} [$host] : $result"
+                    },
+                )
+            }
+            if (success == null) {
+                extractorReports += "${server.label.take(35)} [$host] : délai dépassé (8 s)"
+            }
+            updateReport("$step · ${if (success == true) "flux trouvé" else "aucun flux"}")
+            if (emitted) break
         }
 
         playbackReport = summary + "\nLecteurs fx1_ : $resolved résolus / $attempted tentés / $opaque détectés" +
             "\nSources uniques : ${seenSources.size}" +
             (if (extractorReports.isNotEmpty()) "\nLecteurs testés :\n${extractorReports.take(12).joinToString("\n")}" else "") +
             when {
-                !failure.isNullOrBlank() -> "\n$failure"
                 emitted -> "\nAu moins un flux transmis à CloudStream."
+                !failure.isNullOrBlank() -> "\n$failure"
                 direct > 0 || resolved > 0 -> "\nAucun flux fourni par les extracteurs."
                 proof == null && opaque > 0 -> "\nClé/signature Flemmix non reconnue."
                 else -> "\nAucune adresse exploitable renvoyée par Flemmix."

@@ -2,6 +2,8 @@ package com.flemmix.cloudstream
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
@@ -28,6 +30,12 @@ class FlemmixPlugin : Plugin() {
                     AlertDialog.Builder(activity)
                         .setTitle("Flemmix · Dernière demande de lecture")
                         .setMessage(provider.playbackReport)
+                        .setNeutralButton("Copier le diagnostic") { _, _ ->
+                            val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(
+                                ClipData.newPlainText("Flemmix diagnostic", provider.playbackReport),
+                            )
+                        }
                         .setPositiveButton("Fermer", null)
                         .show()
                 }
