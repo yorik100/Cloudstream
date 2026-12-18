@@ -28,18 +28,46 @@ internal object FlemmixEmbedParser {
         return null
     }
 
-    /** Read only the player's sources array, never ads, captions or poster URLs. */
+    /** Extract real HTTP media addresses from native HTML; never return embed URLs. */
     fun sources(html: String, unpack: (String) -> String?): List<String> {
-        return Jsoup.parse(html).select("script:not([src])").flatMap { element ->
-            val script = element.data()
-            val decoded = if (script.contains("eval(function(")) unpack(script) ?: script else script
-            Regex("""(?:\bsources|['"]sources['"])\s*:\s*\[([\s\S]*?)]""").findAll(decoded).flatMap { match ->
-                Regex("""(['"])((?:https?:)?//[^'"]+)\1""")
-                    .findAll(match.groupValues[1].replace("\\/", "/"))
-                    .map { it.groupValues[2].replace("\\u0026", "&") }
-            }.filter { url ->
-                runCatching { URI(url).host != null }.getOrDefault(false)
-            }.toList()
-        }.distinct()
+        val document = Jsoup.parse(html)
+        val candidates = mutableListOf<String>()
+        document.select("video[src], video source[src], audio[src]").forEach { element ->
+            candidates += element.attr("src")
+        }
+        val mediaPattern = Regex("""(?i)\.(?:m3u8|mpd|mp4|webm|mkv)(?:[?#]|$)""")
+        val valuePattern = Regex(
+            """(?i)(?:['\"]?(?:file|src|source|hls|videoUrl|streamUrl)['\"]?\s*[:=]\s*|\bsources\s*:\s*\[)\s*['\"]((?:https?:)?//[^'\"\s]+)['\"]""",
+        )
+        val arrayPattern = Regex("""(?i)\bsources\s*:\s*\[([\s\S]*?)]""")
+        val bareUrl = Regex("""(?i)(?:https?:)?//[^\s'\"<>\[\]{}]+""")
+        document.select("script:not([src])").forEach { element ->
+            val original = element.data()
+            val script = if (original.contains("eval(function(")) {
+                runCatching { unpack(original) }.getOrNull() ?: original
+            } else original
+            val normalized = script.replace("\\/", "/")
+                .replace("\\u0026", "&").replace("\\u002F", "/")
+            valuePattern.findAll(normalized).forEach { candidates += it.groupValues[1] }
+            arrayPattern.findAll(normalized).forEach { array ->
+                bareUrl.findAll(array.groupValues[1]).forEach { candidates += it.value }
+            }
+            Regex("""(?i)\b(?:loadSource|hls\.loadSource)\s*\(\s*['\"]((?:https?:)?//[^'\"]+)['\"]""")
+                .findAll(normalized).forEach { candidates += it.groupValues[1] }
+        }
+        return candidates.asSequence()
+            .map { it.trim().replace("&amp;", "&") }
+            .filter { mediaPattern.containsMatchIn(it) }
+            .filter { value ->
+                val absolute = if (value.startsWith("//")) "https:$value" else value
+                runCatching {
+                    val uri = URI(absolute)
+                    (uri.scheme == "http" || uri.scheme == "https") &&
+                        uri.host != null && uri.userInfo == null
+                }.getOrDefault(false)
+            }
+            .distinct()
+            .take(20)
+            .toList()
     }
 }
