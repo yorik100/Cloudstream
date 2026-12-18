@@ -918,7 +918,7 @@ class FlemmixProvider : MainAPI() {
             null
         }
         val started = android.os.SystemClock.elapsedRealtime()
-        onDiagnostic("famille=$family ; classe=${nativeExtractor?.javaClass?.superclass?.simpleName ?: "aucune"}")
+        onDiagnostic("famille=$family ; classe=${nativeExtractor?.javaClass?.name ?: "aucune"}")
         // The bundled Vidara extractor deserializes a strict DTO requiring
         // title/thumbnail/subtitles in addition to streaming_url. Some API
         // responses omit that metadata: a missing optional field must not
@@ -1020,6 +1020,7 @@ class FlemmixProvider : MainAPI() {
                 throw cancelled
             } catch (error: Exception) {
                 httpState = "réseau ${error.javaClass.simpleName.take(30)}"
+                onDiagnostic("exception secours : ${diagnosticError(error)}")
                 break
             }
             val status = response.okhttpResponse.code
