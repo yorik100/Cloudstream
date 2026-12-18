@@ -85,10 +85,29 @@ class FlemmixProvider : MainAPI() {
     private val browserHeaders = mapOf(
         "User-Agent" to (
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/149.0 Mobile Safari/537.36"
+                "(KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36"
             ),
-        "Accept" to "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-        "Accept-Language" to "fr-FR,fr;q=0.9,en;q=0.7",
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language" to "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Accept-Encoding" to "gzip, deflate, br",
+        "Sec-Fetch-Dest" to "document",
+        "Sec-Fetch-Mode" to "navigate",
+        "Sec-Fetch-Site" to "none",
+        "Sec-Fetch-User" to "?1",
+        "Upgrade-Insecure-Requests" to "1",
+    )
+
+    private val embedHeaders = mapOf(
+        "User-Agent" to (
+            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36"
+            ),
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language" to "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Sec-Fetch-Dest" to "iframe",
+        "Sec-Fetch-Mode" to "navigate",
+        "Sec-Fetch-Site" to "cross-site",
+        "Upgrade-Insecure-Requests" to "1",
     )
 
     // Aggregate information only. Never retain cookies, page addresses or titles here.
@@ -889,42 +908,72 @@ class FlemmixProvider : MainAPI() {
                     if (uri.port != -1 && uri.port != 443) ":${uri.port}" else ""
             }
         }.getOrNull()
-        val nativeExtractor = try { when (family) {
-            "voe" -> object : Voe() {
-                override val mainUrl: String = actualOrigin ?: super.mainUrl
+
+        // Normalize common embed URL shapes before calling extractors.
+        var workUrl = server.url
+        when (family) {
+            "vidmoly" -> {
+                if ("/w/" in workUrl) {
+                    workUrl = workUrl.replaceFirst("/w/", "/embed-")
+                    if (!workUrl.endsWith(".html", ignoreCase = true)) workUrl += ".html"
+                } else if ("/embed-" !in workUrl && !workUrl.contains(".html")) {
+                    val id = URI(workUrl).path.trim('/').substringAfterLast('/')
+                    if (id.isNotBlank() && id.length <= 64) {
+                        workUrl = "${actualOrigin ?: "https://vidmoly.to"}/embed-$id.html"
+                    }
+                }
             }
-            "mixdrop" -> MixDrop().apply {
-                if (actualOrigin != null) mainUrl = actualOrigin
+            "dood" -> {
+                // Dood family often needs /e/ form
+                if ("/e/" !in workUrl && "/d/" in workUrl) {
+                    workUrl = workUrl.replace("/d/", "/e/")
+                }
             }
-            "lulu" -> object : LuluStream() {
-                override val mainUrl: String = actualOrigin ?: super.mainUrl
+            "mixdrop" -> {
+                if ("/f/" in workUrl && "/e/" !in workUrl) {
+                    workUrl = workUrl.replace("/f/", "/e/")
+                }
             }
-            "vidmoly" -> object : Vidmoly() {
-                override val mainUrl: String = actualOrigin ?: super.mainUrl
+        }
+
+        val nativeExtractor = try {
+            when (family) {
+                "voe" -> object : Voe() {
+                    override val mainUrl: String = actualOrigin ?: super.mainUrl
+                    override val requiresReferer = true
+                }
+                "mixdrop" -> MixDrop().apply {
+                    if (actualOrigin != null) mainUrl = actualOrigin
+                }
+                "lulu" -> object : LuluStream() {
+                    override val mainUrl: String = actualOrigin ?: super.mainUrl
+                    override val requiresReferer = true
+                }
+                "vidmoly" -> object : Vidmoly() {
+                    override val mainUrl: String = actualOrigin ?: super.mainUrl
+                    override val requiresReferer = true
+                }
+                "dood" -> DoodLaExtractor().apply {
+                    if (actualOrigin != null) mainUrl = actualOrigin
+                }
+                "uqload" -> Uqload().apply {
+                    if (actualOrigin != null) mainUrl = actualOrigin
+                }
+                "fire" -> null
+                else -> null
             }
-            "dood" -> DoodLaExtractor().apply {
-                if (actualOrigin != null) mainUrl = actualOrigin
-            }
-            "uqload" -> Uqload().apply {
-                if (actualOrigin != null) mainUrl = actualOrigin
-            }
-            // Firestream is final in some CloudStream releases.
-            "fire" -> null
-            // StreamWishExtractor can internally invoke WebViewResolver;
-            // use the HTML/packed-script native parser below instead.
-            else -> null
-        } } catch (error: LinkageError) {
+        } catch (error: LinkageError) {
             onDiagnostic("initialisation native : ${diagnosticError(error)}")
             null
         }
+
         val started = android.os.SystemClock.elapsedRealtime()
-        onDiagnostic("famille=$family ; classe=${nativeExtractor?.javaClass?.name ?: "aucune"}")
-        // The bundled Vidara extractor deserializes a strict DTO requiring
-        // title/thumbnail/subtitles in addition to streaming_url. Some API
-        // responses omit that metadata: a missing optional field must not
-        // discard an otherwise playable HLS address.
+        onDiagnostic("famille=$family ; classe=${nativeExtractor?.javaClass?.simpleName ?: "aucune"} ; url-norm=${workUrl != server.url}")
+
         var extractorState = if (family == "vidara") "API Vidara sans flux" else
             if (nativeExtractor == null) "non couvert" else "aucun flux"
+
+        // --- Vidara custom API path ---
         if (family == "vidara" && actualOrigin != null) {
             try {
                 val id = URI(server.url).path.orEmpty().trimEnd('/').substringAfterLast('/')
@@ -935,6 +984,7 @@ class FlemmixProvider : MainAPI() {
                     val videoResponse = app.post(
                         "$actualOrigin/api/stream",
                         json = mapOf("filecode" to id, "device" to "web"),
+                        headers = embedHeaders,
                         referer = server.url,
                     )
                     val apiStatus = videoResponse.okhttpResponse.code
@@ -942,6 +992,7 @@ class FlemmixProvider : MainAPI() {
                     val content = json?.optJSONObject("data") ?: json
                     val raw = content?.optString("streaming_url").orEmpty().trim()
                         .ifEmpty { content?.optString("streamingUrl").orEmpty().trim() }
+                        .ifEmpty { content?.optString("file").orEmpty().trim() }
                     val valid = FlemmixPlayerParser.resolvePlayerUrl(actualOrigin, raw)
                         ?.takeIf { it.startsWith("https://", ignoreCase = true) }
                     if (apiStatus in 200..299 && valid != null) {
@@ -956,6 +1007,7 @@ class FlemmixProvider : MainAPI() {
                             },
                         ) {
                             this.referer = "$actualOrigin/"
+                            headers = embedHeaders
                         })
                         emitted = true
                     } else {
@@ -973,25 +1025,38 @@ class FlemmixProvider : MainAPI() {
                 return true
             }
         }
+
+        // --- Native extractors: try multiple referer strategies ---
         if (nativeExtractor != null) {
-            try {
-                nativeExtractor.getUrl(
-                    url = server.url,
-                    referer = referer,
-                    subtitleCallback = subtitleCallback,
-                    callback = { link ->
-                        emitted = true
-                        callback(link)
-                    },
-                )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                extractorState = "erreur ${error.javaClass.simpleName.take(35)}"
-                onDiagnostic("exception native : ${diagnosticError(error)}")
-            } catch (error: LinkageError) {
-                extractorState = "incompatibilité native"
-                onDiagnostic("exception native : ${diagnosticError(error)}")
+            val refererCandidates = listOfNotNull(
+                actualOrigin?.let { "$it/" },
+                workUrl,
+                server.url,
+                referer,
+            ).distinct()
+
+            for (tryReferer in refererCandidates) {
+                if (emitted) break
+                try {
+                    nativeExtractor.getUrl(
+                        url = workUrl,
+                        referer = tryReferer,
+                        subtitleCallback = subtitleCallback,
+                        callback = { link ->
+                            emitted = true
+                            callback(link)
+                        },
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    extractorState = "erreur ${error.javaClass.simpleName.take(35)}"
+                    onDiagnostic("exception native (${tryReferer.take(40)}) : ${diagnosticError(error)}")
+                } catch (error: LinkageError) {
+                    extractorState = "incompatibilité native"
+                    onDiagnostic("exception native : ${diagnosticError(error)}")
+                    break
+                }
             }
             if (emitted) {
                 onDiagnostic("flux natif")
@@ -1000,19 +1065,22 @@ class FlemmixProvider : MainAPI() {
         }
 
         onDiagnostic("fin native : $extractorState ; ${android.os.SystemClock.elapsedRealtime() - started} ms")
-        // Pure HTTP fallback for embedded HTML and packed JWPlayer sources.
-        // Never feed the embed URL itself to the player as though it were a video.
-        var embedUrl = server.url
+
+        // --- Pure HTTP fallback with browser-like embed headers ---
+        var embedUrl = workUrl
         val visited = hashSetOf<String>()
         var httpState = "non testé"
         var htmlState = ""
-        for (attempt in 0..2) {
+        for (attempt in 0..3) {
             if (!visited.add(embedUrl)) break
             val response = try {
                 app.get(
                     embedUrl,
-                    headers = browserHeaders,
-                    referer = if (attempt == 0) referer else server.url,
+                    headers = embedHeaders + mapOf(
+                        "Referer" to if (attempt == 0) referer else (actualOrigin?.let { "$it/" } ?: server.url),
+                        "Origin" to (actualOrigin ?: ""),
+                    ),
+                    referer = if (attempt == 0) referer else (actualOrigin?.let { "$it/" } ?: server.url),
                     cacheTime = 0,
                     timeout = PAGE_TIMEOUT_SECONDS,
                 )
@@ -1025,8 +1093,19 @@ class FlemmixProvider : MainAPI() {
             }
             val status = response.okhttpResponse.code
             httpState = "HTTP $status"
-            onDiagnostic("secours #${attempt + 1} : HTTP $status ; type=${response.okhttpResponse.header("Content-Type")?.substringBefore(';') ?: "inconnu"} ; caractères=${response.text.length}")
-            if (status !in 200..299) break
+            onDiagnostic(
+                "secours #${attempt + 1} : HTTP $status ; type=${
+                    response.okhttpResponse.header("Content-Type")?.substringBefore(';') ?: "inconnu"
+                } ; caractères=${response.text.length}",
+            )
+            if (status !in 200..299) {
+                // Retry with embed self-referer on 403/404
+                if (status in listOf(403, 404) && attempt == 0) {
+                    embedUrl = workUrl
+                    continue
+                }
+                break
+            }
             embedUrl = response.okhttpResponse.request.url.toString()
             val embedOrigin = runCatching {
                 URI(embedUrl).let { "${it.scheme}://${it.rawAuthority}" }
@@ -1047,7 +1126,7 @@ class FlemmixProvider : MainAPI() {
                     },
                 ) {
                     this.referer = "$embedOrigin/"
-                    headers = browserHeaders + ("Origin" to embedOrigin)
+                    headers = embedHeaders + ("Origin" to embedOrigin)
                 })
                 emitted = true
             }

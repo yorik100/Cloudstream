@@ -9,16 +9,21 @@ internal object FlemmixHostFamilies {
         val host = runCatching { URI(url).host?.lowercase() }.getOrNull().orEmpty()
         return when {
             "vidara" in name || host == "vidara.to" || host.endsWith(".vidara.to") -> "vidara"
-            "voe" in name || host == "voe.sx" || host.endsWith(".voe.sx") -> "voe"
-            "mixdrop" in name || "mixdrop" in host || host.startsWith("mxdrop.") -> "mixdrop"
-            "lulu" in name || "lulu" in host -> "lulu"
+            "voe" in name || host == "voe.sx" || host.endsWith(".voe.sx") ||
+                host.contains("allisonargueworker") -> "voe"
+            "mixdrop" in name || "mixdrop" in host || "miixdrop" in host ||
+                host.startsWith("mxdrop.") -> "mixdrop"
+            "lulu" in name || "lulu" in host || host.contains("lplaygo") -> "lulu"
             "vmoly" in name || "vidmoly" in name || "vidmoly" in host -> "vidmoly"
             "ddstream" in name || "dood" in name || host == "playmogo.com" ||
-                host.endsWith(".playmogo.com") || host.startsWith("dood.") -> "dood"
+                host.endsWith(".playmogo.com") || host.startsWith("dood.") ||
+                host.contains("doodstream") -> "dood"
             "uqload" in name || "uqload" in host -> "uqload"
-            name.endsWith("fire") || host.startsWith("firestream.") -> "fire"
+            name.endsWith("fire") || host.startsWith("firestream.") ||
+                host.contains("frstream") -> "fire"
             "swish" in name || "streamwish" in name || "filelions" in name ||
-                "wish" in host -> "wish"
+                "wish" in host || host.contains("morencius") || host.contains("hanerix") -> "wish"
+            "save" in name || host.contains("savefiles") -> "save"
             else -> null
         }
     }
