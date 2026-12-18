@@ -1011,13 +1011,15 @@ class FlemmixProvider : MainAPI() {
     }
 
     /**
-     * libs.js: POST /ajax_player.php with v (fx1 token), k (page key), b
-     * (browser environment flag). No WebView is opened during playback.
+     * The page XHR wrapper augments libs.js v/k/b with an s signature and a
+     * t selection marker. Reconstruct the proof from the same detail page.
+     * No WebView is opened during playback.
      */
     private suspend fun resolveOpaquePlayer(
         page: DetailPage,
-        key: String,
+        proof: FlemmixPlayerProof,
         token: String,
+        firstSelection: Boolean,
     ): PlayerResolveResult {
         if (!token.startsWith("fx1_") || token.length > 8192)
             return PlayerResolveResult.Unavailable("Jeton du lecteur invalide")
@@ -1032,11 +1034,19 @@ class FlemmixProvider : MainAPI() {
         // Request the cookies for the *endpoint*, not for the episode/film URL.
         // Path-scoped cookies for the fiche must not be sent to /ajax_player.php.
         val cookie = FlemmixSearchWebViewV16.cookieHeader(endpoint.toString())
-        val form = FormBody.Builder()
+        val formBuilder = FormBody.Builder()
             .add("v", token)
-            .add("k", key)
-            .add("b", "1") // Matching the configured non-headless Chrome UA, not claiming real Chrome TLS.
-            .build()
+            .add("k", proof.key)
+            .add("b", "1") // Matches the browser's non-headless flag from libs.js.
+        if (proof.signed) {
+            val signature = proof.signature(token)
+                ?: return PlayerResolveResult.Unavailable("Signature de la fiche invalide")
+            formBuilder.add("s", signature)
+            // In the site's XHR wrapper, the first automatically selected token
+            // has t=1. Subsequent prefetches without a trusted UI event get 0.
+            formBuilder.add("t", if (firstSelection) "1" else "0")
+        }
+        val form = formBuilder.build()
         val builder = OkHttpRequest.Builder()
             .url(endpoint)
             .post(form)
@@ -1058,7 +1068,9 @@ class FlemmixProvider : MainAPI() {
                     Log.i(SEARCH_TAG, "Résolution du lecteur : HTTP ${response.code}")
                     saveFlemmixCookies(page.origin, endpoint.toString(), response.headers.values("Set-Cookie"))
                     when {
-                        response.code == 401 || response.code == 403 || response.code == 429 || response.code == 503 ->
+                        response.code == 400 || response.code == 401 || response.code == 403 ||
+                            response.code == 404 || response.code == 405 ||
+                            response.code == 429 || response.code == 503 ->
                             PlayerResolveResult.Rejected(
                                 response.code,
                                 response.header("Retry-After")?.take(80)?.takeIf { it.all { c -> c.isLetterOrDigit() || c in " ,:-" } },
@@ -1119,15 +1131,22 @@ class FlemmixProvider : MainAPI() {
         val opaque = servers.count { it.url == null && it.opaqueToken != null }
         val missing = servers.size - direct
         val interactive = missing > 0
-        val key = FlemmixPlayerKeyParser.extract(page.html)
+        val proof = FlemmixPlayerKeyParser.extractProof(page.html)
+        val proofState = when {
+            proof?.signed == true -> "Clé et signature extraites du HTML"
+            proof != null -> "Clé simple extraite du HTML"
+            opaque > 0 -> "Clé/signature non reconnue dans le HTML"
+            else -> "Non nécessaire"
+        }
         val summary = "$state\nAdresses directes · $direct" +
-            if (interactive) "\nBoutons fx1_ · $opaque" else ""
+            if (interactive) "\nBoutons fx1_ · $opaque\nPreuve de lecture · $proofState" else ""
         playbackReport = summary
         if (servers.isEmpty()) return false
 
         var emitted = false
         var resolved = 0
         var attempted = 0
+        var consecutiveEmpty = 0
         var failure: String? = null
         val seenEmbeds = hashSetOf<String>()
         val seenSources = hashSetOf<String>()
@@ -1144,17 +1163,19 @@ class FlemmixProvider : MainAPI() {
                 player.url
             } else {
                 val token = player.opaqueToken ?: continue
-                if (key.isNullOrBlank()) {
-                    failure = "Paramètre _fx_k absent de la fiche."
+                if (proof == null) {
+                    failure = "Clé/signature Flemmix non reconnue dans le HTML de la fiche."
                     break
                 }
                 val result = resolvedTokens[token] ?: run {
                     attempted++
-                    resolveOpaquePlayer(page, key, token).also { resolvedTokens[token] = it }
+                    resolveOpaquePlayer(page, proof, token, attempted == 1)
+                        .also { resolvedTokens[token] = it }
                 }
                 when (result) {
                     is PlayerResolveResult.Found -> {
                         resolved++
+                        consecutiveEmpty = 0
                         result.url
                     }
                     is PlayerResolveResult.Rejected -> {
@@ -1165,6 +1186,17 @@ class FlemmixProvider : MainAPI() {
                     }
                     is PlayerResolveResult.Unavailable -> {
                         failure = "Dernier lecteur : ${result.reason}."
+                        // Three consecutive successful HTTP responses with no URL
+                        // usually indicate an outdated proof or a page-level refusal.
+                        if (result.status == 200 && result.reason == "Aucune adresse dans la réponse") {
+                            consecutiveEmpty++
+                            if (consecutiveEmpty >= 3) {
+                                failure += " Arrêt après 3 réponses vides."
+                                break
+                            }
+                        } else {
+                            consecutiveEmpty = 0
+                        }
                         continue
                     }
                 }
@@ -1206,7 +1238,7 @@ class FlemmixProvider : MainAPI() {
                 !failure.isNullOrBlank() -> "\n$failure"
                 emitted -> "\nAu moins un flux transmis à CloudStream."
                 direct > 0 || resolved > 0 -> "\nAucun flux fourni par les extracteurs."
-                key.isNullOrBlank() && opaque > 0 -> "\nParamètre _fx_k absent de la fiche."
+                proof == null && opaque > 0 -> "\nClé/signature Flemmix non reconnue."
                 else -> "\nAucune adresse exploitable renvoyée par Flemmix."
             }
         if (!emitted && direct == 0 && interactive) throw ErrorLoadingException(playbackReport)
