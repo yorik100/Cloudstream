@@ -1,0 +1,3 @@
+Flemmix v51 : correctifs de compatibilité et diagnostics d'extraction native.
+Source : Flemmix v50 + patch v51.
+Compilation Android et lecture réelle non vérifiées dans cette archive.
