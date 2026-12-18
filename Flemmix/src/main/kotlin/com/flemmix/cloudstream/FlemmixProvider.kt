@@ -39,6 +39,10 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.Requests
 import com.lagradost.nicehttp.Session
 import okhttp3.CookieJar
+import okhttp3.FormBody
+import okhttp3.Request as OkHttpRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -51,6 +55,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
@@ -630,6 +635,7 @@ class FlemmixProvider : MainAPI() {
                     val sent = !response.request.header("Cookie").isNullOrBlank()
                     val state = "Fiche HTTP ${response.code} · cookie ${if (sent) "présent" else "absent"}"
                     report(state)
+                    saveFlemmixCookies(origin, target.toString(), response.headers.values("Set-Cookie"))
                     if (response.isRedirect) {
                         response.header("Location")?.let { target.resolve(it) } ?: return null
                     } else {
@@ -801,7 +807,7 @@ class FlemmixProvider : MainAPI() {
                 ?: "Épisode $episodeNumber"
             val label = when {
                 available -> episodeTitle
-                interactive -> "Lecteur du site requis · $episodeTitle"
+                interactive -> "Lecteur Flemmix à résoudre · $episodeTitle"
                 future -> "⏳ À venir · $episodeTitle${airDate?.let { " · $it" }.orEmpty()}"
                 else -> "⛔ Pas disponible · $episodeTitle"
             }
@@ -979,6 +985,110 @@ class FlemmixProvider : MainAPI() {
         return emitted
     }
 
+    /** Outcome of one native player resolution. A rejection is not an empty source. */
+    private sealed class PlayerResolveResult {
+        data class Found(val url: String) : PlayerResolveResult()
+        data class Rejected(val status: Int, val retryAfter: String?) : PlayerResolveResult()
+        data class Unavailable(val reason: String, val status: Int? = null) : PlayerResolveResult()
+    }
+
+    /**
+     * Keep cookies from this trusted Flemmix response in Android's existing
+     * CookieManager, which enforces domain/path/secure cookie scoping. We must
+     * never forward these cookies to an external video host.
+     */
+    private fun saveFlemmixCookies(origin: String, url: String, setCookies: List<String>) {
+        if (setCookies.isEmpty()) return
+        val site = origin.toHttpUrlOrNull() ?: return
+        val target = url.toHttpUrlOrNull() ?: return
+        if (!site.isHttps || !target.isHttps || site.host != target.host ||
+            site.port != target.port || target.username.isNotEmpty() || target.password.isNotEmpty()) return
+        runCatching {
+            val manager = CookieManager.getInstance()
+            setCookies.forEach { raw -> manager.setCookie(url, raw) }
+            manager.flush()
+        }.onFailure { Log.w(SEARCH_TAG, "Mise à jour des cookies Flemmix impossible", it) }
+    }
+
+    /**
+     * libs.js: POST /ajax_player.php with v (fx1 token), k (page key), b
+     * (browser environment flag). No WebView is opened during playback.
+     */
+    private suspend fun resolveOpaquePlayer(
+        page: DetailPage,
+        key: String,
+        token: String,
+    ): PlayerResolveResult {
+        if (!token.startsWith("fx1_") || token.length > 8192)
+            return PlayerResolveResult.Unavailable("Jeton du lecteur invalide")
+        val origin = page.origin.toHttpUrlOrNull()
+            ?: return PlayerResolveResult.Unavailable("Origine invalide")
+        val detail = page.url.toHttpUrlOrNull()
+            ?: return PlayerResolveResult.Unavailable("Adresse de la fiche invalide")
+        if (!origin.isHttps || origin.host != detail.host || origin.port != detail.port)
+            return PlayerResolveResult.Unavailable("Fiche hors domaine Flemmix")
+        val endpoint = origin.resolve("/ajax_player.php")
+            ?: return PlayerResolveResult.Unavailable("Point de résolution absent")
+        // Request the cookies for the *endpoint*, not for the episode/film URL.
+        // Path-scoped cookies for the fiche must not be sent to /ajax_player.php.
+        val cookie = FlemmixSearchWebViewV16.cookieHeader(endpoint.toString())
+        val form = FormBody.Builder()
+            .add("v", token)
+            .add("k", key)
+            .add("b", "1") // Matching the configured non-headless Chrome UA, not claiming real Chrome TLS.
+            .build()
+        val builder = OkHttpRequest.Builder()
+            .url(endpoint)
+            .post(form)
+            .header("Accept", "*/*")
+            .header("User-Agent", browserHeaders["User-Agent"].orEmpty())
+            .header("Origin", page.origin)
+            .header("Referer", page.url)
+        if (!cookie.isNullOrBlank()) builder.header("Cookie", cookie)
+        return withContext(Dispatchers.IO) {
+            try {
+                val client = app.baseClient.newBuilder()
+                    .cache(null)
+                    .cookieJar(CookieJar.NO_COOKIES)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .callTimeout(PAGE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                    .build()
+                client.newCall(builder.build()).execute().use { response ->
+                    Log.i(SEARCH_TAG, "Résolution du lecteur : HTTP ${response.code}")
+                    saveFlemmixCookies(page.origin, endpoint.toString(), response.headers.values("Set-Cookie"))
+                    when {
+                        response.code == 401 || response.code == 403 || response.code == 429 || response.code == 503 ->
+                            PlayerResolveResult.Rejected(
+                                response.code,
+                                response.header("Retry-After")?.take(80)?.takeIf { it.all { c -> c.isLetterOrDigit() || c in " ,:-" } },
+                            )
+                        !response.isSuccessful ->
+                            PlayerResolveResult.Unavailable("HTTP ${response.code}", response.code)
+                        else -> {
+                            val body = response.body?.string().orEmpty()
+                            val json = runCatching { JSONObject(body) }.getOrNull()
+                            val rawUrl = json?.optString("u").orEmpty().trim()
+                            val parsed = FlemmixPlayerParser.resolvePlayerUrl(page.origin, rawUrl)
+                            if (parsed?.startsWith("https://", ignoreCase = true) == true) {
+                                PlayerResolveResult.Found(parsed)
+                            } else if (json == null) {
+                                PlayerResolveResult.Unavailable("Réponse non JSON", response.code)
+                            } else {
+                                PlayerResolveResult.Unavailable("Aucune adresse dans la réponse", response.code)
+                            }
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(SEARCH_TAG, "Échec de résolution HTTP du lecteur", error)
+                PlayerResolveResult.Unavailable("Erreur réseau (${error.javaClass.simpleName})")
+            }
+        }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -1006,20 +1116,65 @@ class FlemmixProvider : MainAPI() {
                 .orEmpty()
         }
         val direct = servers.count { it.url != null }
+        val opaque = servers.count { it.url == null && it.opaqueToken != null }
         val missing = servers.size - direct
         val interactive = missing > 0
-        val summary = "$state\nAdresses de lecteurs reconnues · $direct" +
-            if (interactive) "\nBoutons sans adresse directe · $missing" else ""
+        val key = FlemmixPlayerKeyParser.extract(page.html)
+        val summary = "$state\nAdresses directes · $direct" +
+            if (interactive) "\nBoutons fx1_ · $opaque" else ""
         playbackReport = summary
         if (servers.isEmpty()) return false
 
         var emitted = false
+        var resolved = 0
+        var attempted = 0
+        var failure: String? = null
+        val seenEmbeds = hashSetOf<String>()
+        val seenSources = hashSetOf<String>()
+        val resolvedTokens = hashMapOf<String, PlayerResolveResult>()
+        val callbackOnce: (ExtractorLink) -> Unit = { link ->
+            if (seenSources.add(link.url)) {
+                callback(link)
+                emitted = true
+            }
+        }
         val referer = page.url
         for (player in servers) {
-            val server = FlemmixServer(player.label, player.url ?: continue)
+            val url = if (player.url != null) {
+                player.url
+            } else {
+                val token = player.opaqueToken ?: continue
+                if (key.isNullOrBlank()) {
+                    failure = "Paramètre _fx_k absent de la fiche."
+                    break
+                }
+                val result = resolvedTokens[token] ?: run {
+                    attempted++
+                    resolveOpaquePlayer(page, key, token).also { resolvedTokens[token] = it }
+                }
+                when (result) {
+                    is PlayerResolveResult.Found -> {
+                        resolved++
+                        result.url
+                    }
+                    is PlayerResolveResult.Rejected -> {
+                        failure = "Résolution refusée par Flemmix : HTTP ${result.status}." +
+                            if (result.status == 429) " Réessayer plus tard." else ""
+                        // One explicit refusal must never trigger N more POSTs.
+                        break
+                    }
+                    is PlayerResolveResult.Unavailable -> {
+                        failure = "Dernier lecteur : ${result.reason}."
+                        continue
+                    }
+                }
+            }
+            // Different buttons or languages may point to exactly the same embed URL.
+            if (!seenEmbeds.add(url)) continue
+            val server = FlemmixServer(player.label, url)
             val path = URI(server.url).path.orEmpty()
             if (FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(path)) {
-                callback(
+                callbackOnce(
                     newExtractorLink(
                         source = name,
                         name = "Flemmix/Wiflix · ${server.label}",
@@ -1035,28 +1190,26 @@ class FlemmixProvider : MainAPI() {
                         headers = browserHeaders
                     },
                 )
-                emitted = true
                 continue
             }
 
-            if (
-                extractServer(
-                    server = server,
-                    referer = referer,
-                    subtitleCallback = subtitleCallback,
-                    callback = callback,
-                )
-            ) {
-                emitted = true
-            }
+            extractServer(
+                server = server,
+                referer = referer,
+                subtitleCallback = subtitleCallback,
+                callback = callbackOnce,
+            )
         }
 
-        playbackReport = summary + when {
-            emitted -> "\nAu moins un flux transmis à CloudStream."
-            direct > 0 -> "\nAucun flux fourni par les extracteurs."
-            else -> "\nAucune adresse à transmettre aux extracteurs."
-        }
-        if (!emitted && direct == 0 && interactive) throw ErrorLoadingException(INTERACTIVE_ONLY)
+        playbackReport = summary + "\nLecteurs fx1_ : $resolved résolus / $attempted tentés / $opaque détectés" +
+            "\nSources uniques : ${seenSources.size}" + when {
+                !failure.isNullOrBlank() -> "\n$failure"
+                emitted -> "\nAu moins un flux transmis à CloudStream."
+                direct > 0 || resolved > 0 -> "\nAucun flux fourni par les extracteurs."
+                key.isNullOrBlank() && opaque > 0 -> "\nParamètre _fx_k absent de la fiche."
+                else -> "\nAucune adresse exploitable renvoyée par Flemmix."
+            }
+        if (!emitted && direct == 0 && interactive) throw ErrorLoadingException(playbackReport)
         return emitted
     }
 
@@ -1241,8 +1394,8 @@ class FlemmixProvider : MainAPI() {
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     private companion object {
-        const val INTERACTIVE_ONLY = "La fiche contient uniquement des boutons interactifs. " +
-            "Aucun lien direct utilisable dans CloudStream."
+        const val INTERACTIVE_ONLY = "Cette fiche utilise des lecteurs fx1_. " +
+            "CloudStream tentera de les résoudre en HTTP au lancement de la lecture."
         const val SEARCH_TAG = "FlemmixSearch"
         const val PAGE_TIMEOUT_SECONDS = 15L
         const val CATALOGUE_CACHE_SECONDS = 300

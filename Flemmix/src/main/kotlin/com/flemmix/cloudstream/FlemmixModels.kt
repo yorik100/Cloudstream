@@ -56,5 +56,9 @@ internal data class FlemmixServer(
     val url: String,
 )
 
-/** A null URL means that only an interactive player was advertised. */
-internal data class FlemmixPlayer(val label: String, val url: String?)
+/** An unresolved fx1_ button retains its token for same-origin HTTP resolution. */
+internal data class FlemmixPlayer(
+    val label: String,
+    val url: String?,
+    val opaqueToken: String? = null,
+)

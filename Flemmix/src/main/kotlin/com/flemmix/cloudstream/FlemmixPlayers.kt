@@ -62,7 +62,7 @@ internal class FlemmixPlayerParser(
             .mapNotNull { decodeLegacy(it)?.let { path -> resolvePlayerUrl(origin, path) } }
             .firstOrNull()
             ?: publishedSource(element, origin)
-        // Keep only an availability marker. Never replay a browser-only token.
+        // Keep the advertised token for a same-origin HTTP resolution request.
         if (url == null && rawValues.none { it.startsWith("fx1_") && it.length > 4 }) return null
 
         // HTTP HTML still says "Lecteur HD"; the browser decodes data-n later.
@@ -75,7 +75,8 @@ internal class FlemmixPlayerParser(
             ?: element.text().trim().takeIf(String::isNotBlank)
             ?: element.attr("title").trim().takeIf(String::isNotBlank)
             ?: "Lecteur"
-        return FlemmixPlayer(listOfNotNull(language, name).joinToString(" · "), url)
+        val opaqueToken = rawValues.firstOrNull { it.startsWith("fx1_") && it.length > 4 }
+        return FlemmixPlayer(listOfNotNull(language, name).joinToString(" · "), url, opaqueToken)
     }
 
     private fun publishedSource(element: Element, origin: String): String? {
