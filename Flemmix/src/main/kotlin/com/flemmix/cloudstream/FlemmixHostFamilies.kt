@@ -1,0 +1,25 @@
+package com.flemmix.cloudstream
+
+import java.net.URI
+
+/** Pure, testable identification of the specific host selected on Flemmix. */
+internal object FlemmixHostFamilies {
+    fun identify(label: String, url: String): String? {
+        val name = label.lowercase()
+        val host = runCatching { URI(url).host?.lowercase() }.getOrNull().orEmpty()
+        return when {
+            "vidara" in name || host == "vidara.to" || host.endsWith(".vidara.to") -> "vidara"
+            "voe" in name || host == "voe.sx" || host.endsWith(".voe.sx") -> "voe"
+            "mixdrop" in name || "mixdrop" in host || host.startsWith("mxdrop.") -> "mixdrop"
+            "lulu" in name || "lulu" in host -> "lulu"
+            "vmoly" in name || "vidmoly" in name || "vidmoly" in host -> "vidmoly"
+            "ddstream" in name || "dood" in name || host == "playmogo.com" ||
+                host.endsWith(".playmogo.com") || host.startsWith("dood.") -> "dood"
+            "uqload" in name || "uqload" in host -> "uqload"
+            name.endsWith("fire") || host.startsWith("firestream.") -> "fire"
+            "swish" in name || "streamwish" in name || "filelions" in name ||
+                "wish" in host -> "wish"
+            else -> null
+        }
+    }
+}
