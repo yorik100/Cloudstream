@@ -1,6 +1,7 @@
 package com.flemmix.cloudstream
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.ContextWrapper
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
@@ -19,6 +20,19 @@ class FlemmixPlugin : Plugin() {
         FlemmixRuntimeV16.init(context)
         val provider = FlemmixProvider()
         registerMainAPI(provider)
+        openSettings = { screen ->
+            val activity = FlemmixRuntimeV16.currentActivity(screen)
+                ?: FlemmixRuntimeV16.currentActivity()
+            activity?.runOnUiThread {
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    AlertDialog.Builder(activity)
+                        .setTitle("Flemmix · Dernière demande de lecture")
+                        .setMessage(provider.playbackReport)
+                        .setPositiveButton("Fermer", null)
+                        .show()
+                }
+            }
+        }
 
         discoveryScope.launch {
             runCatching { provider.prepareDomain() }
@@ -33,8 +47,8 @@ object FlemmixRuntimeV16 {
         contextRef = WeakReference(context)
     }
 
-    fun currentActivity(): Activity? {
-        var current: Context? = contextRef?.get()
+    fun currentActivity(context: Context? = contextRef?.get()): Activity? {
+        var current: Context? = context
         val visited = HashSet<Context>()
         while (current != null && visited.add(current)) {
             when (current) {

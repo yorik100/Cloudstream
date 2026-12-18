@@ -1,6 +1,6 @@
 import com.lagradost.cloudstream3.gradle.tasks.GenerateManifestTask
 
-version = 37
+version = 39
 
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
@@ -18,7 +18,7 @@ dependencies {
 }
 
 cloudstream {
-    description = "Flemmix/Wiflix · lecture native des liens directs"
+    description = "Flemmix/Wiflix · session de recherche réutilisée sur les fiches et diagnostic de lecture"
     authors = listOf("yorik100")
     status = 3
     tvTypes = listOf("Movie", "TvSeries")

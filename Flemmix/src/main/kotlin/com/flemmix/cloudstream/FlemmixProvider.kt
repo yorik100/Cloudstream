@@ -36,7 +36,10 @@ import com.lagradost.cloudstream3.utils.JsUnpacker
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.nicehttp.Requests
 import com.lagradost.nicehttp.Session
+import okhttp3.CookieJar
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -79,6 +82,11 @@ class FlemmixProvider : MainAPI() {
         "Accept" to "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         "Accept-Language" to "fr-FR,fr;q=0.9,en;q=0.7",
     )
+
+    // Aggregate information only. Never retain cookies, page addresses or titles here.
+    @Volatile
+    internal var playbackReport = "Aucune demande de lecture depuis le démarrage."
+        private set
 
     private val domainResolver = FlemmixDomainResolver(browserHeaders)
     private val playerParser = FlemmixPlayerParser { value ->
@@ -564,43 +572,96 @@ class FlemmixProvider : MainAPI() {
         val url: String,
     )
 
-    private suspend fun fetchDetailWithRefresh(path: String): DetailPage? {
-        val firstOrigin = domainResolver.resolve()
-        mainUrl = firstOrigin
-        fetchDetail(firstOrigin, path)?.let { return it }
+    private suspend fun fetchDetailWithRefresh(
+        path: String,
+        report: (String) -> Unit = {},
+    ): DetailPage? {
+        // Playback data can be supplied by another component. Accept only detail paths.
+        if (!DETAIL_PATH_REGEX.matches(path)) {
+            report("Chemin de fiche invalide.")
+            return null
+        }
+        val origin = domainResolver.resolve()
+        mainUrl = origin
+        fetchDetail(origin, path, report)?.let { return it }
 
-        domainResolver.invalidate(firstOrigin)
-        val refreshedOrigin = domainResolver.resolve()
-        mainUrl = refreshedOrigin
-        return fetchDetail(refreshedOrigin, path)
+        domainResolver.invalidate(origin)
+        val refreshed = domainResolver.resolve()
+        mainUrl = refreshed
+        if (refreshed == origin) return null
+        return fetchDetail(refreshed, path, report)
     }
 
-    private suspend fun fetchDetail(origin: String, path: String): DetailPage? {
-        // A playback lookup does not initialise or read a browser session.
-        val response = runCatching {
-            app.get(
-                url = "$origin$path",
-                headers = browserHeaders,
-                referer = "$origin/",
-                // Never cache a transient challenge instead of movie HTML.
-                cacheTime = 0,
-                timeout = PAGE_TIMEOUT_SECONDS,
-            )
-        }.getOrNull() ?: return null
-
-        if (response.okhttpResponse.code !in 200..299) return null
-        if (response.text.contains(BOT_SHIELD_TEXT, ignoreCase = true)) {
-            Log.w(SEARCH_TAG, "Bot Shield encore présent sur la fiche : $origin$path")
-            return null
+    private suspend fun fetchDetail(
+        origin: String,
+        path: String,
+        report: (String) -> Unit,
+    ): DetailPage? {
+        // Consult the existing search cookie store only. Do not warm up or open a WebView.
+        val site = origin.toHttpUrlOrNull() ?: return null
+        val client = Requests(
+            baseClient = app.baseClient.newBuilder().cache(null)
+                .cookieJar(CookieJar.NO_COOKIES).build(),
+            defaultHeaders = emptyMap(),
+        )
+        var target = site.resolve(path) ?: return null
+        val visited = hashSetOf<String>()
+        for (hop in 0..3) {
+            if (!target.isHttps || target.host != site.host || target.port != site.port ||
+                target.username.isNotEmpty() || target.password.isNotEmpty() ||
+                !DETAIL_PATH_REGEX.matches(target.encodedPath) || !visited.add(target.toString())
+            ) {
+                report("Redirection hors fiche ou en boucle.")
+                return null
+            }
+            // Re-evaluate the exact path on each redirect. The header is local to this GET.
+            val cookie = FlemmixSearchWebViewV16.cookieHeader(target.toString())
+            val headers = if (cookie == null) browserHeaders else browserHeaders + ("Cookie" to cookie)
+            val next = try {
+                val result = client.get(
+                    url = target.toString(),
+                    headers = headers,
+                    referer = "$origin/",
+                    allowRedirects = false,
+                    cacheTime = 0,
+                    timeout = PAGE_TIMEOUT_SECONDS,
+                )
+                result.okhttpResponse.use { response ->
+                    val sent = !response.request.header("Cookie").isNullOrBlank()
+                    val state = "Fiche HTTP ${response.code} · cookie ${if (sent) "présent" else "absent"}"
+                    report(state)
+                    if (response.isRedirect) {
+                        response.header("Location")?.let { target.resolve(it) } ?: return null
+                    } else {
+                        // A refusal is not evidence that the site moved. Don't retry it.
+                        if (response.code == 401 || response.code == 403 || response.code == 429) {
+                            throw ErrorLoadingException("Flemmix refuse la fiche (HTTP ${response.code}).")
+                        }
+                        if (!response.isSuccessful) return null
+                        val html = result.text
+                        if (html.contains(BOT_SHIELD_TEXT, ignoreCase = true)) {
+                            report("$state\nPage de vérification reçue.")
+                            throw ErrorLoadingException("Flemmix demande une vérification sur la fiche.")
+                        }
+                        if (extractDetailTitle(html) == null) {
+                            report("$state\nFiche non reconnue.")
+                            return null
+                        }
+                        return DetailPage(html, origin, target.toString())
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: ErrorLoadingException) {
+                throw error
+            } catch (error: Exception) {
+                report("Erreur de connexion ou de lecture de la fiche.")
+                return null
+            }
+            target = next
         }
-        if (extractDetailTitle(response.text) == null) {
-            Log.w(SEARCH_TAG, "Fiche sans titre exploitable : $origin$path")
-            return null
-        }
-        val finalUrl = response.okhttpResponse.request.url
-        val finalOrigin = "${finalUrl.scheme}://${finalUrl.host}" +
-            if (finalUrl.port != 443 && finalUrl.port != 80) ":${finalUrl.port}" else ""
-        return DetailPage(response.text, finalOrigin, finalUrl.toString())
+        report("Trop de redirections sur la fiche.")
+        return null
     }
 
     /**
@@ -740,7 +801,7 @@ class FlemmixProvider : MainAPI() {
                 ?: "Épisode $episodeNumber"
             val label = when {
                 available -> episodeTitle
-                interactive -> "Validation requise · $episodeTitle"
+                interactive -> "Lecteur du site requis · $episodeTitle"
                 future -> "⏳ À venir · $episodeTitle${airDate?.let { " · $it" }.orEmpty()}"
                 else -> "⛔ Pas disponible · $episodeTitle"
             }
@@ -924,18 +985,33 @@ class FlemmixProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val request = FlemmixPlaybackRequest.decode(data) ?: return false
-        val page = fetchDetailWithRefresh(request.path) ?: return false
+        playbackReport = "Demande de lecture invalide."
+        val request = runCatching { FlemmixPlaybackRequest.decode(data) }.getOrNull() ?: return false
+        val item = request.episode?.let { "Épisode $it" } ?: "Film"
+        var state = ""
+        playbackReport = "$item · domaine en cours de résolution"
+        val page = try {
+            fetchDetailWithRefresh(request.path) {
+                state = "$item · $it"
+                playbackReport = state
+            }
+        } catch (error: ErrorLoadingException) {
+            if (state.isEmpty()) playbackReport = "$item · domaine introuvable."
+            throw error
+        } ?: return false
         val servers = if (request.type == "movie") {
             parseMovieServers(page.html, page.origin)
         } else {
             request.episode?.let { parseSeriesServers(page.html, page.origin)[it] }
                 .orEmpty()
         }
-        if (servers.isEmpty()) {
-            Log.w(SEARCH_TAG, "Aucun lecteur exploitable pour ${request.path}")
-            return false
-        }
+        val direct = servers.count { it.url != null }
+        val missing = servers.size - direct
+        val interactive = missing > 0
+        val summary = "$state\nAdresses de lecteurs reconnues · $direct" +
+            if (interactive) "\nBoutons sans adresse directe · $missing" else ""
+        playbackReport = summary
+        if (servers.isEmpty()) return false
 
         var emitted = false
         val referer = page.url
@@ -975,7 +1051,12 @@ class FlemmixProvider : MainAPI() {
             }
         }
 
-        if (!emitted && servers.any { it.url == null }) throw ErrorLoadingException(INTERACTIVE_ONLY)
+        playbackReport = summary + when {
+            emitted -> "\nAu moins un flux transmis à CloudStream."
+            direct > 0 -> "\nAucun flux fourni par les extracteurs."
+            else -> "\nAucune adresse à transmettre aux extracteurs."
+        }
+        if (!emitted && direct == 0 && interactive) throw ErrorLoadingException(INTERACTIVE_ONLY)
         return emitted
     }
 
@@ -1160,7 +1241,7 @@ class FlemmixProvider : MainAPI() {
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     private companion object {
-        const val INTERACTIVE_ONLY = "Flemmix demande une validation dans son lecteur. " +
+        const val INTERACTIVE_ONLY = "La fiche contient uniquement des boutons interactifs. " +
             "Aucun lien direct utilisable dans CloudStream."
         const val SEARCH_TAG = "FlemmixSearch"
         const val PAGE_TIMEOUT_SECONDS = 15L
@@ -1254,8 +1335,8 @@ object FlemmixSearchWebViewV16 {
     // Permet au chemin HTTP classique de réutiliser le cookie Bot Shield
     // déjà obtenu par le WebView (warm-up ou recherche précédente), pour
     // éviter de rouvrir un WebView à chaque recherche.
-    fun cookieHeader(origin: String): String? = runCatching {
-        CookieManager.getInstance().getCookie(origin)?.takeIf(String::isNotBlank)
+    fun cookieHeader(url: String): String? = runCatching {
+        CookieManager.getInstance().getCookie(url)?.takeIf(String::isNotBlank)
     }.getOrNull()
 
     @SuppressLint("SetJavaScriptEnabled")

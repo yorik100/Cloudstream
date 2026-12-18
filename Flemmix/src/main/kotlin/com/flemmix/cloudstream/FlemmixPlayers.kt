@@ -13,7 +13,7 @@ internal class FlemmixPlayerParser(
         return document.select(PLAYERS)
             .filter { episodeOf(it) == null }
             .mapNotNull { player(it, origin, null) }
-            .distinctBy(FlemmixPlayer::url)
+            .uniqueLinks()
     }
 
     fun series(html: String, origin: String): Map<Int, List<FlemmixPlayer>> {
@@ -27,7 +27,13 @@ internal class FlemmixPlayerParser(
             val candidate = player(element, origin, lang) ?: continue
             result.getOrPut(number) { arrayListOf() }.add(candidate)
         }
-        return result.mapValues { (_, rows) -> rows.distinctBy(FlemmixPlayer::url) }
+        return result.mapValues { (_, rows) -> rows.uniqueLinks() }
+    }
+
+    // Two buttons with no published address are still two different choices.
+    private fun List<FlemmixPlayer>.uniqueLinks(): List<FlemmixPlayer> {
+        val seen = hashSetOf<String>()
+        return filter { it.url == null || seen.add(it.url) }
     }
 
     private fun episodeOf(element: Element): Pair<Int, String>? {
@@ -76,7 +82,10 @@ internal class FlemmixPlayerParser(
         val tag = element.normalName()
         val media = tag == "video" || tag == "source"
         val frame = tag == "iframe"
+        val hostButton = element.hasAttr("data-v") &&
+            element.closest(".hostsblock, .linkstab") != null
         val attributes = when {
+            hostButton -> listOf("data-embed", "data-src", "href")
             frame || media -> listOf("src", "data-src")
             else -> listOf("data-src", "href")
         }
@@ -86,6 +95,9 @@ internal class FlemmixPlayerParser(
             val value = resolvePlayerUrl(origin, raw) ?: continue
             val path = URI(value).path.orEmpty()
             if (MEDIA_PATH.containsMatchIn(path)) return value
+            // Only explicit embed routes in a player block, never arbitrary navigation links.
+            if (hostButton && EMBED_PATH.containsMatchIn(path) &&
+                !IMAGE_PATH.containsMatchIn(path) && !path.endsWith(".js", true)) return value
             if (frame && path.isNotBlank() && path != "/" && !path.endsWith(".js", true) &&
                 !IMAGE_PATH.containsMatchIn(path)) return value
         }
@@ -114,8 +126,11 @@ internal class FlemmixPlayerParser(
         private const val PLAYERS = "[data-v], [onclick*=loadVideo], " +
             "iframe#x_player, iframe#x_player_wfx, " +
             ".video-box video, .video-box video source, .hostsblock video, " +
-            ".hostsblock video source, .hostsblock a, .linkstab a, .video-box a[href]"
+            ".hostsblock video source, .hostsblock a, .linkstab a, .video-box a[href], " +
+            ".linkstab video, .linkstab video source, .hostsblock iframe[data-player], " +
+            ".linkstab iframe[data-player]"
         val MEDIA_PATH = Regex("""[.](?:m3u8|mpd|mp4|mkv|webm)$""", RegexOption.IGNORE_CASE)
+        private val EMBED_PATH = Regex("""^/(?:embed[-/]|e/|embedplayer/)[^/]+""", RegexOption.IGNORE_CASE)
         private val IMAGE_PATH = Regex("""[.](?:gif|png|jpe?g|svg|webp)$""", RegexOption.IGNORE_CASE)
         private val EPISODE_MARKER = Regex(
             """(?:ep|episode)[_-]?0*([0-9]+)(?:[_-]?(vf|vs|vostfr))?""",
