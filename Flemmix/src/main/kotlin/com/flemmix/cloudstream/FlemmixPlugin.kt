@@ -28,7 +28,7 @@ class FlemmixPlugin : Plugin() {
             activity?.runOnUiThread {
                 if (!activity.isFinishing && !activity.isDestroyed) {
                     AlertDialog.Builder(activity)
-                        .setTitle("Flemmix · Dernière demande de lecture")
+                        .setTitle("Flemmix v46 · Diagnostic Kotlin")
                         .setMessage(provider.playbackReport)
                         .setNeutralButton("Copier le diagnostic") { _, _ ->
                             val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager

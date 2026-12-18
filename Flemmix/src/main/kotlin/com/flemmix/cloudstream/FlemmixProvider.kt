@@ -15,7 +15,6 @@ import com.lagradost.cloudstream3.extractors.DoodLaExtractor
 import com.lagradost.cloudstream3.extractors.MixDrop
 import com.lagradost.cloudstream3.extractors.LuluStream
 import com.lagradost.cloudstream3.extractors.Vidmoly
-import com.lagradost.cloudstream3.extractors.Firestream
 import com.lagradost.cloudstream3.extractors.Uqload
 import com.lagradost.cloudstream3.extractors.Voe
 import com.lagradost.cloudstream3.HomePageResponse
@@ -869,6 +868,12 @@ class FlemmixProvider : MainAPI() {
      * fallbacks, which are forbidden for this provider's playback.
      * Report aggregate statuses but never include full URLs or file IDs.
      */
+    // No exception messages or request URLs: they may contain credentials.
+    private fun diagnosticError(error: Throwable): String =
+        error.javaClass.name + " ; " + error.stackTrace.take(8).joinToString(" | ") {
+            "${it.className}.${it.methodName}:${it.lineNumber}"
+        }
+
     private suspend fun extractServer(
         server: FlemmixServer,
         referer: String,
@@ -884,7 +889,7 @@ class FlemmixProvider : MainAPI() {
                     if (uri.port != -1 && uri.port != 443) ":${uri.port}" else ""
             }
         }.getOrNull()
-        val nativeExtractor = when (family) {
+        val nativeExtractor = try { when (family) {
             "voe" -> object : Voe() {
                 override val mainUrl: String = actualOrigin ?: super.mainUrl
             }
@@ -903,13 +908,17 @@ class FlemmixProvider : MainAPI() {
             "uqload" -> Uqload().apply {
                 if (actualOrigin != null) mainUrl = actualOrigin
             }
-            "fire" -> object : Firestream() {
-                override val mainUrl: String = actualOrigin ?: super.mainUrl
-            }
+            // Firestream is final in some CloudStream releases.
+            "fire" -> null
             // StreamWishExtractor can internally invoke WebViewResolver;
             // use the HTML/packed-script native parser below instead.
             else -> null
+        } } catch (error: LinkageError) {
+            onDiagnostic("initialisation native : ${diagnosticError(error)}")
+            null
         }
+        val started = android.os.SystemClock.elapsedRealtime()
+        onDiagnostic("famille=$family ; classe=${nativeExtractor?.javaClass?.superclass?.simpleName ?: "aucune"}")
         // The bundled Vidara extractor deserializes a strict DTO requiring
         // title/thumbnail/subtitles in addition to streaming_url. Some API
         // responses omit that metadata: a missing optional field must not
@@ -957,7 +966,7 @@ class FlemmixProvider : MainAPI() {
                 throw cancelled
             } catch (error: Exception) {
                 extractorState = "API Vidara : ${error.javaClass.simpleName.take(35)}"
-                Log.w(SEARCH_TAG, "Résolution native Vidara impossible", error)
+                onDiagnostic("exception API : ${diagnosticError(error)}")
             }
             if (emitted) {
                 onDiagnostic("flux natif Vidara")
@@ -979,7 +988,10 @@ class FlemmixProvider : MainAPI() {
                 throw cancelled
             } catch (error: Exception) {
                 extractorState = "erreur ${error.javaClass.simpleName.take(35)}"
-                Log.w(SEARCH_TAG, "Lecteur natif impossible : ${server.label}", error)
+                onDiagnostic("exception native : ${diagnosticError(error)}")
+            } catch (error: LinkageError) {
+                extractorState = "incompatibilité native"
+                onDiagnostic("exception native : ${diagnosticError(error)}")
             }
             if (emitted) {
                 onDiagnostic("flux natif")
@@ -987,6 +999,7 @@ class FlemmixProvider : MainAPI() {
             }
         }
 
+        onDiagnostic("fin native : $extractorState ; ${android.os.SystemClock.elapsedRealtime() - started} ms")
         // Pure HTTP fallback for embedded HTML and packed JWPlayer sources.
         // Never feed the embed URL itself to the player as though it were a video.
         var embedUrl = server.url
@@ -1011,6 +1024,7 @@ class FlemmixProvider : MainAPI() {
             }
             val status = response.okhttpResponse.code
             httpState = "HTTP $status"
+            onDiagnostic("secours #${attempt + 1} : HTTP $status ; type=${response.okhttpResponse.header("Content-Type")?.substringBefore(';') ?: "inconnu"} ; caractères=${response.text.length}")
             if (status !in 200..299) break
             embedUrl = response.okhttpResponse.request.url.toString()
             val embedOrigin = runCatching {
@@ -1322,7 +1336,8 @@ class FlemmixProvider : MainAPI() {
             updateReport("$step [$host] · extraction HTTP en cours")
             // A full host attempt includes both the native extractor and the
             // small HTML fallback. Timeout is per host, not per request.
-            val success = withTimeoutOrNull(8_000L) {
+            val hostStarted = android.os.SystemClock.elapsedRealtime()
+            val success = try { withTimeoutOrNull(8_000L) {
                 extractServer(
                     server = server,
                     referer = referer,
@@ -1330,9 +1345,20 @@ class FlemmixProvider : MainAPI() {
                     callback = callbackOnce,
                     onDiagnostic = { result ->
                         extractorReports += "${server.label.take(35)} [$host] : $result"
+                        updateReport("$step · diagnostic en cours")
                     },
                 )
             }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: LinkageError) {
+                extractorReports += "[$host] : ${diagnosticError(error)}"
+                false
+            } catch (error: Exception) {
+                extractorReports += "[$host] : ${diagnosticError(error)}"
+                false
+            }
+            extractorReports += "[$host] : durée totale ${android.os.SystemClock.elapsedRealtime() - hostStarted} ms"
             if (success == null) {
                 extractorReports += "${server.label.take(35)} [$host] : délai dépassé (8 s)"
             }
@@ -1342,7 +1368,7 @@ class FlemmixProvider : MainAPI() {
 
         playbackReport = summary + "\nLecteurs fx1_ : $resolved résolus / $attempted tentés / $opaque détectés" +
             "\nSources uniques : ${seenSources.size}" +
-            (if (extractorReports.isNotEmpty()) "\nLecteurs testés :\n${extractorReports.take(12).joinToString("\n")}" else "") +
+            (if (extractorReports.isNotEmpty()) "\nLecteurs testés :\n${extractorReports.take(200).joinToString("\n")}" else "") +
             when {
                 emitted -> "\nAu moins un flux transmis à CloudStream."
                 !failure.isNullOrBlank() -> "\n$failure"

@@ -1,6 +1,6 @@
 import com.lagradost.cloudstream3.gradle.tasks.GenerateManifestTask
 
-version = 45
+version = 46
 
 val publishedIconBase =
     "https://raw.githubusercontent.com/" +
