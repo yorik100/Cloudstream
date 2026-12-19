@@ -66,6 +66,7 @@ internal object FlemmixMediaWebView {
             val main = Handler(Looper.getMainLooper())
             val done = AtomicBoolean(false)
             var view: WebView? = null
+            var visiblePanel: ViewGroup? = null
             var poll: Runnable? = null
             lateinit var deadline: Runnable
             val safeReferer = referer?.takeIf { originOf(it) != null } ?: embedUrl
@@ -82,11 +83,12 @@ internal object FlemmixMediaWebView {
                 main.post {
                     runCatching {
                         view?.let { w ->
-                            (w.parent as? ViewGroup)?.removeView(w)
+                            FlemmixWebViewPanel.remove(w, visiblePanel)
                             w.stopLoading()
                             w.destroy()
                         }
                     }
+                    visiblePanel = null
                     view = null
                 }
                 if (continuation.isActive) continuation.resume(result)
@@ -135,9 +137,10 @@ internal object FlemmixMediaWebView {
                     return@post
                 }
                 try {
+                    val visible = FlemmixWebViewSettings.isVisible() && activity != null
                     val w = WebView(context).apply {
-                        setBackgroundColor(Color.TRANSPARENT)
-                        alpha = 0.01f
+                        setBackgroundColor(if (visible) Color.WHITE else Color.TRANSPARENT)
+                        alpha = if (visible) 1f else 0.01f
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.mediaPlaybackRequiresUserGesture = false
@@ -171,7 +174,12 @@ internal object FlemmixMediaWebView {
                         }
                     }
                     view = w
-                    if (activity != null) activity.addContentView(w, ViewGroup.LayoutParams(1, 1))
+                    if (visible && activity != null) {
+                        visiblePanel = FlemmixWebViewPanel.attach(activity, w, "Flemmix · lecteur vidéo")
+                    }
+                    if (w.parent == null && activity != null) {
+                        activity.addContentView(w, ViewGroup.LayoutParams(1, 1))
+                    }
                     val agent = w.settings.userAgentString
                     lateinit var check: Runnable
                     check = Runnable {

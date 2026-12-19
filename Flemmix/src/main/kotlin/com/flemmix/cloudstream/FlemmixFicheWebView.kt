@@ -194,6 +194,7 @@ internal object FlemmixFicheWebView {
         val pendingMedias = linkedMapOf<String, Pair<String, Map<String, String>>>()
         var firstEmbed: String? = null
         var view: WebView? = null
+        var visiblePanel: ViewGroup? = null
         var deadline: Runnable? = null
         var attempted = 0
         var resolved = 0
@@ -209,12 +210,13 @@ internal object FlemmixFicheWebView {
             main.post {
                 runCatching {
                     view?.let { w ->
-                        (w.parent as? ViewGroup)?.removeView(w)
+                        FlemmixWebViewPanel.remove(w, visiblePanel)
                         w.stopLoading()
                         w.onPause()
                         w.destroy()
                     }
                 }
+                visiblePanel = null
                 view = null
                 if (continuation.isActive) continuation.resume(result)
             }
@@ -427,9 +429,12 @@ internal object FlemmixFicheWebView {
                 return@post
             }
             try {
-                val w = InputIsolatedWebView(context).apply {
-                    setBackgroundColor(Color.TRANSPARENT)
-                    alpha = 0.01f
+                val visible = FlemmixWebViewSettings.isVisible() && activity != null
+                // Only the hidden mode suppresses real input events. A visible
+                // panel is a normal, touch-enabled WebView for diagnosis.
+                val w = (if (visible) WebView(context) else InputIsolatedWebView(context)).apply {
+                    setBackgroundColor(if (visible) Color.WHITE else Color.TRANSPARENT)
+                    alpha = if (visible) 1f else 0.01f
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
@@ -460,7 +465,10 @@ internal object FlemmixFicheWebView {
                 // Frembed VIP uses a full-screen viewport attached behind the native UI.
                 // A 1x1 WebView may never load lazy iframe media.
                 val parent = activity?.findViewById<FrameLayout>(android.R.id.content)
-                if (parent != null) {
+                if (visible && activity != null) {
+                    visiblePanel = FlemmixWebViewPanel.attach(activity, w, "Flemmix · fiche et lecteurs")
+                }
+                if (w.parent == null && parent != null) {
                     parent.addView(w, 0, FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,

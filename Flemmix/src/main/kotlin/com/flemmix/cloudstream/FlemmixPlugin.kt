@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.widget.CheckBox
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 import java.lang.ref.WeakReference
@@ -20,16 +21,28 @@ class FlemmixPlugin : Plugin() {
 
     override fun load(context: Context) {
         FlemmixRuntimeV16.init(context)
+        FlemmixWebViewSettings.init(context)
         val provider = FlemmixProvider()
         registerMainAPI(provider)
         openSettings = { screen ->
             val activity = FlemmixRuntimeV16.currentActivity(screen)
                 ?: FlemmixRuntimeV16.currentActivity()
+            activity?.let { FlemmixRuntimeV16.init(it) }
             activity?.runOnUiThread {
                 if (!activity.isFinishing && !activity.isDestroyed) {
+                    val showWebView = CheckBox(activity).apply {
+                        text = "Afficher la WebView de récupération (fiche et lecteurs)"
+                        isChecked = FlemmixWebViewSettings.isVisible()
+                        val padding = (16 * resources.displayMetrics.density).toInt()
+                        setPadding(padding, padding / 2, padding, padding / 2)
+                        setOnCheckedChangeListener { _, checked ->
+                            FlemmixWebViewSettings.setVisible(activity, checked)
+                        }
+                    }
                     AlertDialog.Builder(activity)
-                        .setTitle("Flemmix v55 · Films et épisodes")
+                        .setTitle("Flemmix v56 · WebView visible")
                         .setMessage(provider.playbackReport)
+                        .setView(showWebView)
                         .setNeutralButton("Copier le diagnostic") { _, _ ->
                             val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             clipboard?.setPrimaryClip(

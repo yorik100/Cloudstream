@@ -1,0 +1,32 @@
+Flemmix v55 (source) - comportement inspiré de Frembed VIP
+
+- Le collecteur WebView de fiche est appelé pour les films ET pour chaque épisode demandé.
+  Correction du bug v54 où il n'était appelé que lorsque type == movie.
+- Les boutons d'épisodes du site (.clicbtn[rel=epNvf / epNvs]) sont sélectionnés
+  explicitement avec un clic DOM ordinaire; vérification de leur état affiché.
+- Les groupes VF et VOSTFR sont parcourus pour l'épisode choisi par CloudStream,
+  sans mélanger les lecteurs de l'épisode par défaut.
+- Le navigateur temporaire est attaché en plein écran derrière l'interface
+  CloudStream, comme dans Frembed VIP, plutôt que dans une surface 1x1 pixel.
+- Les URL media .m3u8/.mpd/.mp4/.webm requises par ce même navigateur sont
+  observées, rattachées au lecteur en cours puis confiées au lecteur natif.
+- Les URL d'embed sont toujours utilisées comme secours par l'observateur WebView
+  existant lorsqu'aucun média n'est chargé directement dans la fiche.
+- Aucun événement isTrusted fabriqué, aucun contournement de challenge.
+
+Limites : compilation Android et lecture en direct non vérifiées ici.
+Les clics DOM peuvent être refusés par le site. Aucun flux garanti.
+- La liste d'épisodes de CloudStream peut aussi s'appuyer sur les boutons
+  .clicbtn[rel] même si les liens fx1_ ne figurent pas dans le HTML brut.
+- Au changement d'épisode, l'iframe du dernier épisode affiché par le site
+  n'est jamais considérée comme preuve pour l'épisode choisi.
+- Lorsqu'un bouton d'épisode ouvre automatiquement son lecteur 1, ce premier
+  lecteur est conservé avant les clics ordinaires sur les suivants.
+- Le navigateur temporaire refuse les touches et événements clavier de l'utilisateur.
+
+Contrôles hors ligne effectués :
+- Test Kotlin du collecteur WebView avec interfaces Android simulées : OK.
+- Fiche film enregistrée : 11 boutons trouvés.
+- Diagnostic Futurama : 10 épisodes, 3 boutons VF et 3 VOSTFR par épisode.
+- Sélecteur JS testé hors ligne pour les épisodes 1, 3 et 10 : OK.
+La compilation Android complète et la lecture réelle n'ont PAS été validées.
