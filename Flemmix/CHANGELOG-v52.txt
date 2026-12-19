@@ -1,0 +1,13 @@
+Flemmix v52 - WebView de détection uniquement
+
+- Utilise une WebView temporaire après échec des extracteurs natifs et de l’analyse HTTP.
+- Observe les requêtes HTTPS m3u8/mp4/mpd/webm et les balises video/source sans clic sur les lecteurs.
+- Ne reproduit ni geste de confiance, ni captcha, ni challenge, ni cookies interdomaines.
+- Réinjecte une URL média trouvée dans le callback CloudStream, sans WebView de lecture.
+- 2,5 s maximum d’observation par lecteur, dans la limite globale portée à 45 s.
+- Un WebView sans flux n’est pas considéré comme une résolution réussie.
+- Diagnostic limité au statut, sans exposer de lien ni d’identifiant vidéo.
+
+Attention : une page qui nécessite un clic avant de charger un média ne sera pas résolue
+par ce mécanisme sans interaction. Une URL d’intégration incorrecte n’est pas réparée
+par la WebView. Compilation Android et lecture réelle non vérifiées.

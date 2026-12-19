@@ -1,0 +1,10 @@
+Flemmix v53 - Sources automatiques depuis la fiche
+
+- La fiche est chargée passivement dans WebView (films) pour recueillir son iframe déjà sélectionnée automatiquement, sans cliquer.
+- Tous les boutons fx1_ de la fiche/épisode sont traités automatiquement : le site ne publie PAS les 11 flux dans le HTML, seulement des identifiants.
+- Les adresses de lecteurs obtenues sont observées par WebView en mode détection uniquement, sans lancer les extracteurs HTTP natifs qui échouaient.
+- Toute URL m3u8/mp4/mpd/webm observée est confiée au lecteur natif CloudStream.
+- Pas de clic simulé, pas de contournement de CAPTCHA, pas de WebView de lecture, pas de navigateur externe.
+- Un lecteur qui n'envoie pas de requête vidéo avant interaction ne peut pas être extrait passivement.
+- La compilation Android complète et la lecture réelle ne sont pas validées.
+- La préférence WebView « mediaPlaybackRequiresUserGesture=false » autorise l'autoplay prévu par le site sans simuler de clic. Un lecteur qui attend malgré cela un geste explicite restera inaccessible passivement.
