@@ -28,7 +28,7 @@ class FlemmixPlugin : Plugin() {
             activity?.runOnUiThread {
                 if (!activity.isFinishing && !activity.isDestroyed) {
                     AlertDialog.Builder(activity)
-                        .setTitle("Flemmix v51 · Extracteurs natifs")
+                        .setTitle("Flemmix v53 · Sources automatiques")
                         .setMessage(provider.playbackReport)
                         .setNeutralButton("Copier le diagnostic") { _, _ ->
                             val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager

@@ -68,7 +68,7 @@ class FlemmixProvider : MainAPI() {
     override var lang = "fr"
 
     override val hasMainPage = true
-    override val usesWebView = false
+    override val usesWebView = true
     override val hasDownloadSupport = true
     override val hasChromecastSupport = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
@@ -859,9 +859,9 @@ class FlemmixProvider : MainAPI() {
     ): Map<Int, List<FlemmixPlayer>> = playerParser.series(html, origin)
 
     /**
-     * Native-only extraction of Flemmix's resolved video hosts.  Do not call
-     * the global extractor matcher: some registered extractors use WebView
-     * fallbacks, which are forbidden for this provider's playback.
+     * Extract media links from resolved hosts. A temporary WebView may observe
+     * a media request only if the native extractors and HTML parsing fail.
+     * Actual playback still uses CloudStream's native player.
      * Report aggregate statuses but never include full URLs or file IDs.
      */
     // No exception messages or request URLs: they may contain credentials.
@@ -981,6 +981,7 @@ class FlemmixProvider : MainAPI() {
         val visited = hashSetOf<String>()
         var httpState = "non testé"
         var htmlState = ""
+        var accessRestricted = false
         for (attempt in 0..2) {
             if (!visited.add(embedUrl)) break
             val response = try {
@@ -1002,6 +1003,7 @@ class FlemmixProvider : MainAPI() {
             val status = http.code
             httpState = "HTTP $status"
             if (status !in 200..299 || status == 204 || status == 205) {
+                if (status in setOf(401, 403, 429, 503)) accessRestricted = true
                 http.close()
                 break
             }
@@ -1021,6 +1023,7 @@ class FlemmixProvider : MainAPI() {
                 val unavailable = FlemmixEmbedParser.unavailable(html)
                 if (unavailable != null) {
                     htmlState = unavailable
+                    if (unavailable == "validation interactive") accessRestricted = true
                     break
                 }
                 htmlState = FlemmixEmbedParser.fingerprint(html)
@@ -1055,6 +1058,43 @@ class FlemmixProvider : MainAPI() {
             embedUrl = redirect
         }
         onDiagnostic("$httpState${if (htmlState.isNotEmpty()) " ; $htmlState" else ""} ; 0 flux")
+
+        // WebView is used solely as a temporary media-URL observer. The final
+        // stream is always passed to CloudStream's native player. Never try to
+        // solve interactive challenges or fake user clicks.
+        if (family != null && family != "save" && !accessRestricted &&
+            FlemmixHostFamilies.isKnownHost(playerUrl)) {
+            val observed = try {
+                FlemmixMediaWebView.sniff(playerUrl, referer)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                FlemmixMediaWebView.Result(null, "erreur WebView")
+            }
+            onDiagnostic("WebView · ${observed.status}")
+            val media = observed.media
+            if (media != null && FlemmixNative.accepts(media.url, playerUrl)) {
+                val kind = FlemmixMediaWebView.mediaType(media.url)
+                val link = newExtractorLink(
+                    source = name,
+                    name = "$name · ${server.label} · WebView",
+                    url = media.url,
+                    type = when (kind) {
+                        "hls" -> ExtractorLinkType.M3U8
+                        "dash" -> ExtractorLinkType.DASH
+                        else -> ExtractorLinkType.VIDEO
+                    },
+                ) {
+                    this.referer = media.referer
+                    headers = buildMap {
+                        media.userAgent?.let { put("User-Agent", it) }
+                        media.origin?.let { put("Origin", it) }
+                    }
+                }
+                emit(link)
+                if (emitted) return true
+            }
+        }
         return false
     }
 
@@ -1211,7 +1251,7 @@ class FlemmixProvider : MainAPI() {
             opaque > 0 -> "Clé/signature non reconnue dans le HTML"
             else -> "Non nécessaire"
         }
-        val summary = "v51 · $state\nAdresses directes · $direct" +
+        val summary = "v53 · $state\nAdresses directes · $direct" +
             if (interactive) "\nBoutons fx1_ · $opaque\nPreuve de lecture · $proofState" else ""
         playbackReport = summary
         if (servers.isEmpty()) {
@@ -1249,17 +1289,52 @@ class FlemmixProvider : MainAPI() {
                     "\nLecteurs testés :\n${extractorReports.takeLast(16).joinToString("\n")}" else "")
         }
         val referer = page.url
-        updateReport("démarrage de l'extraction")
+        // The film page may choose its first iframe on its own. Read that exact
+        // iframe from the real page, without clicks or playing the video. This
+        // is the only embed the fiche can reveal without resolving data-v tokens.
+        // Series auto-selection might point to a DIFFERENT episode, so never
+        // adopt a page-global iframe for a series episode.
+        updateReport("lecture passive de la fiche")
+        val firstIframe = if (request.type == "movie") {
+            try {
+                withTimeoutOrNull(3_800L) { FlemmixFicheWebView.observe(page.url, 3_200L) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                null
+            }
+        } else null
+        if (request.type == "movie") {
+            extractorReports += "Fiche WebView : ${firstIframe?.status ?: "indisponible"}"
+        }
+        updateReport("récupération automatique de tous les lecteurs")
         for ((index, player) in servers.withIndex()) {
             // Host pages and their own APIs can hang. Do not retain CloudStream's
             // loading screen indefinitely for hosts that return no media.
-            if (elapsedMs() >= 32_000L) {
-                failure = "Limite de 32 s atteinte après $tested lecteur(s) testé(s)."
+            if (elapsedMs() >= 45_000L) {
+                failure = "Limite de 45 s atteinte après $tested lecteur(s) testé(s)."
                 break
             }
             val step = "${index + 1}/${servers.size} · ${player.label.take(35)}"
             updateReport("$step · résolution")
-            val url = if (player.url != null) {
+            // The first player can be already active in the actual page.
+            // Match both its declared family and the iframe's family to avoid
+            // treating a trailer, an ad, or the wrong player as the requested video.
+            val pageIframe = firstIframe?.embedUrl?.takeIf { embed ->
+                index == 0 &&
+                    FlemmixHostFamilies.isKnownHost(embed) &&
+                    FlemmixHostFamilies.identify(player.label, "") != null &&
+                    FlemmixHostFamilies.identify(player.label, "") ==
+                        FlemmixHostFamilies.identify("", embed)
+            }
+            val url = if (pageIframe != null) {
+                if (player.opaqueToken != null) {
+                    attempted++
+                    resolved++
+                }
+                extractorReports += "${player.label.take(35)} : iframe active de la fiche (sans clic)"
+                pageIframe
+            } else if (player.url != null) {
                 player.url
             } else {
                 val token = player.opaqueToken ?: continue
@@ -1332,38 +1407,61 @@ class FlemmixProvider : MainAPI() {
                 continue
             }
 
-            updateReport("$step [$host] · extraction HTTP en cours")
-            // A full host attempt includes both the native extractor and the
-            // small HTML fallback. Timeout is per host, not per request.
+            // Do not call the failing native extractors or the HTML HTTP
+            // fallback again. Every discovered embed is observed automatically
+            // in a short-lived WebView. No player button is clicked.
+            if (!FlemmixHostFamilies.isKnownHost(server.url)) {
+                extractorReports += "${server.label.take(35)} [$host] : domaine hors liste WebView"
+                updateReport("$step · hébergeur ignoré")
+                continue
+            }
+            updateReport("$step [$host] · observation WebView en cours")
             val hostStarted = android.os.SystemClock.elapsedRealtime()
-            val remaining = (32_000L - elapsedMs()).coerceIn(1L, 8_000L)
-            val success = try {
-                withTimeoutOrNull(remaining) {
-                    extractServer(
-                        server = server,
-                        referer = referer,
-                        subtitleCallback = subtitleCallback,
-                        callback = callbackOnce,
-                        onDiagnostic = { result ->
-                            extractorReports += "${server.label.take(35)} [$host] : $result"
-                            updateReport("$step · diagnostic en cours")
-                        },
+            val remaining = (45_000L - elapsedMs()).coerceIn(1L, 3_000L)
+            val observed = try {
+                withTimeoutOrNull(remaining + 250L) {
+                    FlemmixMediaWebView.sniff(
+                        server.url,
+                        referer,
+                        timeoutMs = remaining,
                     )
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (error: LinkageError) {
-                extractorReports += "[$host] : ${diagnosticError(error)}"
-                false
             } catch (error: Exception) {
-                extractorReports += "[$host] : ${diagnosticError(error)}"
-                false
+                extractorReports += "${server.label.take(35)} [$host] : WebView indisponible (${error.javaClass.simpleName})"
+                null
             }
-            extractorReports += "[$host] : durée totale ${android.os.SystemClock.elapsedRealtime() - hostStarted} ms"
-            if (success == null) {
-                extractorReports += "${server.label.take(35)} [$host] : délai dépassé"
+            val sourcesBefore = seenSources.size
+            val media = observed?.media
+            if (media != null && FlemmixNative.accepts(media.url, server.url)) {
+                val kind = FlemmixMediaWebView.mediaType(media.url)
+                if (kind != null) {
+                    callbackOnce(
+                        newExtractorLink(
+                            source = name,
+                            name = "$name · ${server.label} · WebView",
+                            url = media.url,
+                            type = when (kind) {
+                                "hls" -> ExtractorLinkType.M3U8
+                                "dash" -> ExtractorLinkType.DASH
+                                else -> ExtractorLinkType.VIDEO
+                            },
+                        ) {
+                            this.referer = media.referer
+                            headers = buildMap {
+                                media.userAgent?.let { put("User-Agent", it) }
+                                media.origin?.let { put("Origin", it) }
+                            }
+                        },
+                    )
+                }
             }
-            updateReport("$step · ${if (success == true) "flux trouvé" else "aucun flux"}")
+            val received = seenSources.size > sourcesBefore
+            extractorReports += "${server.label.take(35)} [$host] : WebView ${observed?.status ?: "expiration"}" +
+                " ; ${if (received) "média transmis" else "aucun média exploitable"}" +
+                " ; ${android.os.SystemClock.elapsedRealtime() - hostStarted} ms"
+            updateReport("$step · ${if (received) "source ajoutée" else "aucune source"}")
         }
 
         playbackReport = summary + "\nLecteurs fx1_ : $resolved résolus / $attempted tentés / $opaque détectés" +
@@ -1372,7 +1470,7 @@ class FlemmixProvider : MainAPI() {
             when {
                 emitted -> "\n${seenSources.size} flux transmis à CloudStream." + failure?.let { "\n$it" }.orEmpty()
                 !failure.isNullOrBlank() -> "\n$failure"
-                direct > 0 || resolved > 0 -> "\nAucun flux fourni par les extracteurs."
+                direct > 0 || resolved > 0 -> "\nAucun média récupéré automatiquement par WebView."
                 proof == null && opaque > 0 -> "\nClé/signature Flemmix non reconnue."
                 else -> "\nAucune adresse exploitable renvoyée par Flemmix."
             }

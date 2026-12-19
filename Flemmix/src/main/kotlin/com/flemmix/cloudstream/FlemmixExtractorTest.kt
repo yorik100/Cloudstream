@@ -19,13 +19,13 @@ internal object FlemmixExtractorTest {
         AlertDialog.Builder(activity)
             .setTitle("Tester un lecteur")
             .setMessage("Colle une adresse HTTPS de lecteur par ligne. Le nom est facultatif. " +
-                "Le test utilise les extracteurs de lecture sans charger la fiche et sans enregistrer les liens.")
+                "Le test utilise le chemin d’extraction natif et la WebView temporaire, sans charger la fiche ni enregistrer les URL.")
             .setView(input)
             .setNegativeButton("Annuler", null)
             .setPositiveButton("Tester") { _, _ ->
                 val lines = input.text.toString().lineSequence().filter { it.isNotBlank() }.take(12).toList()
                 scope.launch {
-                    val report = mutableListOf("v51 · Test du lecteur hors fiche")
+                    val report = mutableListOf("v52 · Test du lecteur hors fiche")
                     for (line in lines) {
                         val parts = line.trim().split(Regex("\\s+"), limit = 2)
                         val family = if (parts.size == 2) parts.first().lowercase() else ""
@@ -56,10 +56,10 @@ internal object FlemmixExtractorTest {
                     val text = report.joinToString("\n")
                     withContext(Dispatchers.Main) {
                         if (!activity.isFinishing && !activity.isDestroyed) AlertDialog.Builder(activity)
-                            .setTitle("Résultats v51")
+                            .setTitle("Résultats v52")
                             .setMessage(text)
                             .setNeutralButton("Copier") { _, _ ->
-                                (activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)?.setPrimaryClip(ClipData.newPlainText("Test v51", text))
+                                (activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)?.setPrimaryClip(ClipData.newPlainText("Test v52", text))
                             }
                             .setPositiveButton("Fermer", null).show()
                     }

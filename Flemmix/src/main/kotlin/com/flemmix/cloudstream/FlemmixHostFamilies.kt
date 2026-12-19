@@ -19,6 +19,14 @@ internal object FlemmixHostFamilies {
         "savefiles.com" to "save",
     )
 
+    /** Only open declared embed-host families in the temporary WebView. */
+    fun isKnownHost(url: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        if (uri.scheme != "https" || uri.userInfo != null) return false
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+        return aliases.keys.any { host == it || host.endsWith("." + it) }
+    }
+
     fun identify(label: String, url: String): String? {
         val host = runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
         aliases.entries.firstOrNull { host == it.key || host.endsWith("." + it.key) }
