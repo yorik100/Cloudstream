@@ -1441,7 +1441,7 @@ class FlemmixProvider : MainAPI() {
             }
             updateReport("$step [$host] · observation WebView en cours")
             val hostStarted = android.os.SystemClock.elapsedRealtime()
-            val remaining = (65_000L - elapsedMs()).coerceIn(1L, 2_500L)
+            val remaining = (65_000L - elapsedMs()).coerceIn(1L, 3_500L)
             val observed = try {
                 withTimeoutOrNull(remaining + 250L) {
                     FlemmixMediaWebView.sniff(

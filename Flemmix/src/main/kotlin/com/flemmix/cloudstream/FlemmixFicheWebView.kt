@@ -194,6 +194,7 @@ internal object FlemmixFicheWebView {
         val pendingMedias = linkedMapOf<String, Pair<String, Map<String, String>>>()
         var firstEmbed: String? = null
         var view: WebView? = null
+        var scrollKeeper: FlemmixKeepPlayerVisible? = null
         var visiblePanel: ViewGroup? = null
         var deadline: Runnable? = null
         var attempted = 0
@@ -205,6 +206,8 @@ internal object FlemmixFicheWebView {
         fun finish(status: String) {
             if (!done.compareAndSet(false, true)) return
             deadline?.let(main::removeCallbacks)
+            scrollKeeper?.stop()
+            scrollKeeper = null
             activeToken.set(null)
             val result = Result(firstEmbed, embeds.toMap(), medias.toMap(), attempted, resolved, status)
             main.post {
@@ -222,8 +225,24 @@ internal object FlemmixFicheWebView {
             }
         }
 
+        // Never capture an iframe URL while its player is below/above the
+        // WebView viewport. The site can defer the real iframe until scrolled.
         fun readIframe(w: WebView, callback: (String) -> Unit) {
-            w.evaluateJavascript(currentIframeScript()) { callback(decodeJsString(it)) }
+            val keeper = scrollKeeper
+            if (keeper == null) {
+                callback("")
+                return
+            }
+            keeper.beforeCapture(1_100L) { inView ->
+                if (done.get()) return@beforeCapture
+                if (!inView) {
+                    callback("")
+                } else {
+                    w.evaluateJavascript(currentIframeScript()) { value ->
+                        if (!done.get()) callback(decodeJsString(value))
+                    }
+                }
+            }
         }
 
         fun storeMedia(token: String, raw: String, headers: Map<String, String>): Boolean {
@@ -313,38 +332,47 @@ internal object FlemmixFicheWebView {
                         val target = group.targets[index]
                         attempted++
                         activeToken.set(target.token)
-                        w.evaluateJavascript(clickScript(target, episode)) { returned ->
-                            if (done.get()) return@evaluateJavascript
-                            if (decodeJsString(returned) != "clicked") {
+                        // First scroll the player into view, then perform the
+                        // ordinary DOM click. No isTrusted impersonation.
+                        scrollKeeper?.beforeCapture(1_100L) { inView ->
+                            if (done.get()) return@beforeCapture
+                            if (!inView) {
                                 main.post { clickAt(index + 1, previous) }
-                                return@evaluateJavascript
+                                return@beforeCapture
                             }
-                            val start = android.os.SystemClock.elapsedRealtime()
-                            fun poll() {
-                                if (done.get()) return
-                                readIframe(w) { current ->
-                                    if (done.get()) return@readIframe
-                                    val known = current.isNotBlank() && FlemmixHostFamilies.isKnownHost(current)
-                                    val changed = current != previous
-                                    // The movie first player is already active. For a series,
-                                    // never reuse an iframe from the site's default episode.
-                                    val firstAlreadyActive = episode == null && groupIndex == 0 && index == 0 && known
-                                    val accepted = known && (changed || firstAlreadyActive)
-                                    if (accepted && !embeds.containsKey(target.token)) {
-                                        saveEmbed(target.token, current)
-                                        if (firstAlreadyActive) firstEmbed = current
-                                    }
-                                    if (accepted) {
-                                        // Give the embedded browser time to request its manifest.
-                                        main.postDelayed({ clickAt(index + 1, current) }, MEDIA_SETTLE_MS)
-                                    } else if (android.os.SystemClock.elapsedRealtime() - start >= CLICK_WAIT_MS) {
-                                        main.postDelayed({ clickAt(index + 1, current.ifBlank { previous }) }, 80L)
-                                    } else {
-                                        main.postDelayed({ poll() }, POLL_MS)
+                            w.evaluateJavascript(clickScript(target, episode)) { returned ->
+                                if (done.get()) return@evaluateJavascript
+                                if (decodeJsString(returned) != "clicked") {
+                                    main.post { clickAt(index + 1, previous) }
+                                    return@evaluateJavascript
+                                }
+                                val start = android.os.SystemClock.elapsedRealtime()
+                                fun poll() {
+                                    if (done.get()) return
+                                    readIframe(w) { current ->
+                                        if (done.get()) return@readIframe
+                                        val known = current.isNotBlank() && FlemmixHostFamilies.isKnownHost(current)
+                                        val changed = current != previous
+                                        // The movie first player is already active. For a series,
+                                        // never reuse an iframe from the site's default episode.
+                                        val firstAlreadyActive = episode == null && groupIndex == 0 && index == 0 && known
+                                        val accepted = known && (changed || firstAlreadyActive)
+                                        if (accepted && !embeds.containsKey(target.token)) {
+                                            saveEmbed(target.token, current)
+                                            if (firstAlreadyActive) firstEmbed = current
+                                        }
+                                        if (accepted) {
+                                            // Give the embedded browser time to request its manifest.
+                                            main.postDelayed({ clickAt(index + 1, current) }, MEDIA_SETTLE_MS)
+                                        } else if (android.os.SystemClock.elapsedRealtime() - start >= CLICK_WAIT_MS) {
+                                            main.postDelayed({ clickAt(index + 1, current.ifBlank { previous }) }, 80L)
+                                        } else {
+                                            main.postDelayed({ poll() }, POLL_MS)
+                                        }
                                     }
                                 }
+                                main.postDelayed({ poll() }, 100L)
                             }
-                            main.postDelayed({ poll() }, 100L)
                         }
                     }
                     if (knownIframe != null) {
@@ -483,20 +511,49 @@ internal object FlemmixFicheWebView {
                 deadline = timeout
                 main.postDelayed(timeout, timeoutMs)
                 w.loadUrl(pageUrl)
+                scrollKeeper = FlemmixKeepPlayerVisible(
+                    w, FlemmixKeepPlayerVisible.Mode.FICHE, main
+                ).also { it.start() }
 
                 val start = android.os.SystemClock.elapsedRealtime()
                 fun waitForPage() {
                     if (done.get()) return
-                    w.evaluateJavascript(targetsScript(episode)) { returned ->
-                        if (done.get()) return@evaluateJavascript
-                        val groups = parseGroups(decodeJsString(returned))
-                        if (groups.isNotEmpty()) {
-                            collectGroups(w, groups)
-                        } else if (android.os.SystemClock.elapsedRealtime() - start >= READY_WAIT_MS) {
-                            finish("aucun lecteur pour ${episode?.let { "épisode $it" } ?: "le film"} dans le DOM")
-                        } else {
-                            readyChecks++
-                            main.postDelayed({ waitForPage() }, if (readyChecks < 6) 180L else 350L)
+                    // This happens BEFORE even scanning the DOM for reader
+                    // buttons/tokens: move the actual player into the viewport
+                    // first so lazy reader URLs can populate.
+                    scrollKeeper?.beforeCapture(1_400L) { aligned ->
+                        if (done.get()) return@beforeCapture
+                        if (!aligned) {
+                            if (android.os.SystemClock.elapsedRealtime() - start >= READY_WAIT_MS) {
+                                finish("lecteur non visible avant lecture des boutons")
+                            } else {
+                                main.postDelayed({ waitForPage() }, 200L)
+                            }
+                            return@beforeCapture
+                        }
+                        w.evaluateJavascript(targetsScript(episode)) { returned ->
+                            if (done.get()) return@evaluateJavascript
+                            val groups = parseGroups(decodeJsString(returned))
+                            if (groups.isNotEmpty()) {
+                                // First scroll the actual embedded player into
+                                // view (so lazy iframes can load), THEN resolve
+                                // the first and subsequent player URLs.
+                                scrollKeeper?.beforeCapture(2_800L) { inView ->
+                                    if (done.get()) return@beforeCapture
+                                    if (inView) {
+                                        collectGroups(w, groups)
+                                    } else if (android.os.SystemClock.elapsedRealtime() - start >= READY_WAIT_MS) {
+                                        finish("lecteur non visible après défilement de la fiche")
+                                    } else {
+                                        main.postDelayed({ waitForPage() }, 200L)
+                                    }
+                                }
+                            } else if (android.os.SystemClock.elapsedRealtime() - start >= READY_WAIT_MS) {
+                                finish("aucun lecteur pour ${episode?.let { "épisode $it" } ?: "le film"} dans le DOM")
+                            } else {
+                                readyChecks++
+                                main.postDelayed({ waitForPage() }, if (readyChecks < 6) 180L else 350L)
+                            }
                         }
                     }
                 }

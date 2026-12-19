@@ -61,13 +61,14 @@ internal object FlemmixMediaWebView {
      * genuine limitation and is reported as no media, not a successful link.
      */
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun sniff(embedUrl: String, referer: String?, timeoutMs: Long = 2_500L): Result =
+    suspend fun sniff(embedUrl: String, referer: String?, timeoutMs: Long = 3_500L): Result =
         suspendCancellableCoroutine { continuation ->
             val main = Handler(Looper.getMainLooper())
             val done = AtomicBoolean(false)
             var view: WebView? = null
             var visiblePanel: ViewGroup? = null
             var poll: Runnable? = null
+            var scrollKeeper: FlemmixKeepPlayerVisible? = null
             lateinit var deadline: Runnable
             val safeReferer = referer?.takeIf { originOf(it) != null } ?: embedUrl
             val expected = runCatching { URI(embedUrl) }.getOrNull()
@@ -80,6 +81,8 @@ internal object FlemmixMediaWebView {
                 if (!done.compareAndSet(false, true)) return
                 main.removeCallbacks(deadline)
                 poll?.let(main::removeCallbacks)
+                scrollKeeper?.stop()
+                scrollKeeper = null
                 main.post {
                     runCatching {
                         view?.let { w ->
@@ -206,8 +209,16 @@ internal object FlemmixMediaWebView {
                         if (!done.get()) main.postDelayed(check, 350L)
                     }
                     poll = check
-                    main.postDelayed(check, 450L)
                     w.loadUrl(embedUrl, mapOf("Referer" to safeReferer))
+                    scrollKeeper = FlemmixKeepPlayerVisible(
+                        w, FlemmixKeepPlayerVisible.Mode.EMBED, main
+                    ).also { it.start() }
+                    // Inspect video tags only after bringing the video area
+                    // into view. Network interception stays passive while it
+                    // loads, and the keeper continues through any auto-scroll.
+                    scrollKeeper?.beforeCapture(1_250L) { _ ->
+                        if (!done.get()) main.post(check)
+                    }
                     main.postDelayed(deadline, timeoutMs)
                 } catch (_: Throwable) {
                     finish(Result(null, "WebView non initialisable"))

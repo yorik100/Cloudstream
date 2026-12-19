@@ -1,0 +1,18 @@
+Flemmix v57 : WebView silencieuse active, sans fenêtre visible.
+
+- La WebView de fiche masquée conserve alpha=1, un fond opaque et une taille réelle.
+- Les WebView des lecteurs distants sont attachées derrière le contenu CloudStream
+  avec MATCH_PARENT x MATCH_PARENT (auparavant 1 x 1 pixel).
+- Le bouton Masquer replace le WebView derrière CloudStream en conservant
+  alpha=1 et View.VISIBLE.
+- Suppression du layout simulé 1280x720 sur les WebView déjà attachées.
+- En mode masqué, aucun toucher, défilement, survol, clavier ou focus ne
+  parvient aux WebView. Le JavaScript de la fiche continue normalement.
+- Un WebView initialement visible devient également non interactif après
+  un appui sur « Masquer ».
+- Le mode Afficher WebView reste disponible dans les paramètres.
+- Aucune nouvelle WebView de lecture : les médias sont transmis au lecteur natif.
+
+Validation : vérification de compilation Kotlin avec interfaces Android simulées,
+contrôles structurels. La compilation Android complète et la lecture réelle
+restent à valider sur l'appareil.
