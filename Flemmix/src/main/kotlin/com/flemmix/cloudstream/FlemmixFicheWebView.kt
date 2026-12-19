@@ -433,8 +433,9 @@ internal object FlemmixFicheWebView {
                 // Only the hidden mode suppresses real input events. A visible
                 // panel is a normal, touch-enabled WebView for diagnosis.
                 val w = (if (visible) WebView(context) else InputIsolatedWebView(context)).apply {
-                    setBackgroundColor(if (visible) Color.WHITE else Color.TRANSPARENT)
-                    alpha = if (visible) 1f else 0.01f
+                    // Hidden mode is behind the native UI, NOT an invisible WebView.
+                    setBackgroundColor(Color.WHITE)
+                    alpha = 1f
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
@@ -462,20 +463,20 @@ internal object FlemmixFicheWebView {
                     }
                 }
                 view = w
-                // Frembed VIP uses a full-screen viewport attached behind the native UI.
-                // A 1x1 WebView may never load lazy iframe media.
-                val parent = activity?.findViewById<FrameLayout>(android.R.id.content)
-                if (visible && activity != null) {
-                    visiblePanel = FlemmixWebViewPanel.attach(activity, w, "Flemmix · fiche et lecteurs")
-                }
-                if (w.parent == null && parent != null) {
-                    parent.addView(w, 0, FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    ))
-                } else {
-                    // Desktop remote WebView implementations do not have a parent.
-                    w.layout(0, 0, 1280, 720)
+                // An attached, full-size, opaque WebView is essential for
+                // lazy-loaded iframe requests. In quiet mode it is inserted
+                // BELOW CloudStream's content, not made transparent/offscreen.
+                val attached = if (activity != null && visible) {
+                    visiblePanel = FlemmixWebViewPanel.attach(
+                        activity, w, "Flemmix · fiche et lecteurs"
+                    )
+                    w.parent != null
+                } else if (activity != null) {
+                    FlemmixWebViewPanel.attachBehind(activity, w)
+                } else false
+                if (!attached) {
+                    finish("impossible d'attacher la WebView de fiche à la fenêtre Android")
+                    return@post
                 }
 
                 val timeout = Runnable { finish("expiration : ${resolved}/${attempted} iframe(s), ${medias.size} média(s)") }

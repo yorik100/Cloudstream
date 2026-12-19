@@ -139,8 +139,9 @@ internal object FlemmixMediaWebView {
                 try {
                     val visible = FlemmixWebViewSettings.isVisible() && activity != null
                     val w = WebView(context).apply {
-                        setBackgroundColor(if (visible) Color.WHITE else Color.TRANSPARENT)
-                        alpha = if (visible) 1f else 0.01f
+                        // Quiet mode must keep a normally rendered WebView.
+                        setBackgroundColor(Color.WHITE)
+                        alpha = 1f
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.mediaPlaybackRequiresUserGesture = false
@@ -174,11 +175,15 @@ internal object FlemmixMediaWebView {
                         }
                     }
                     view = w
-                    if (visible && activity != null) {
+                    val attached = if (activity != null && visible) {
                         visiblePanel = FlemmixWebViewPanel.attach(activity, w, "Flemmix · lecteur vidéo")
-                    }
-                    if (w.parent == null && activity != null) {
-                        activity.addContentView(w, ViewGroup.LayoutParams(1, 1))
+                        w.parent != null
+                    } else if (activity != null) {
+                        FlemmixWebViewPanel.attachBehind(activity, w)
+                    } else false
+                    if (!attached) {
+                        finish(Result(null, "impossible d'attacher le lecteur à la fenêtre Android"))
+                        return@post
                     }
                     val agent = w.settings.userAgentString
                     lateinit var check: Runnable

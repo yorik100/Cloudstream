@@ -40,7 +40,7 @@ class FlemmixPlugin : Plugin() {
                         }
                     }
                     AlertDialog.Builder(activity)
-                        .setTitle("Flemmix v56 · WebView visible")
+                        .setTitle("Flemmix v57 · WebView masquée active")
                         .setMessage(provider.playbackReport)
                         .setView(showWebView)
                         .setNeutralButton("Copier le diagnostic") { _, _ ->
