@@ -14,7 +14,7 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 
 ### AfterDark – Offline
 
-- Android TV : [application officielle](https://gostrm.mom/application).
+- Android / Android TV : [application officielle](https://gostrm.mom/application).
 
 Note 1 : Si tu transformes ton ordinateur en télé Android TV (dualboot/emulateur) alors cette application ne marchera pas (????).
 
