@@ -1289,15 +1289,13 @@ class FlemmixProvider : MainAPI() {
                     "\nLecteurs testés :\n${extractorReports.takeLast(16).joinToString("\n")}" else "")
         }
         val referer = page.url
-        // The film page may choose its first iframe on its own. Read that exact
-        // iframe from the real page, without clicks or playing the video. This
-        // is the only embed the fiche can reveal without resolving data-v tokens.
-        // Series auto-selection might point to a DIFFERENT episode, so never
-        // adopt a page-global iframe for a series episode.
-        updateReport("lecture passive de la fiche")
-        val firstIframe = if (request.type == "movie") {
+        // Load the movie fiche once and activate every fx1_ button with a normal
+        // DOM element.click(). No trusted-event impersonation is attempted. If the
+        // site rejects a synthetic click, that token simply remains unresolved.
+        updateReport("clic automatique des lecteurs de la fiche")
+        val ficheClicks = if (request.type == "movie") {
             try {
-                withTimeoutOrNull(3_800L) { FlemmixFicheWebView.observe(page.url, 3_200L) }
+                withTimeoutOrNull(21_000L) { FlemmixFicheWebView.collect(page.url, 20_000L) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -1305,8 +1303,9 @@ class FlemmixProvider : MainAPI() {
             }
         } else null
         if (request.type == "movie") {
-            extractorReports += "Fiche WebView : ${firstIframe?.status ?: "indisponible"}"
+            extractorReports += "Fiche WebView : ${ficheClicks?.status ?: "indisponible"}"
         }
+        val clickedEmbeds = ficheClicks?.embedsByToken.orEmpty()
         updateReport("récupération automatique de tous les lecteurs")
         for ((index, player) in servers.withIndex()) {
             // Host pages and their own APIs can hang. Do not retain CloudStream's
@@ -1320,60 +1319,38 @@ class FlemmixProvider : MainAPI() {
             // The first player can be already active in the actual page.
             // Match both its declared family and the iframe's family to avoid
             // treating a trailer, an ad, or the wrong player as the requested video.
-            val pageIframe = firstIframe?.embedUrl?.takeIf { embed ->
-                index == 0 &&
+            val token = player.opaqueToken
+            val clickedUrl = token?.let(clickedEmbeds::get)
+            val pageIframe = ficheClicks?.firstEmbedUrl?.takeIf { embed ->
+                index == 0 && clickedUrl == null &&
                     FlemmixHostFamilies.isKnownHost(embed) &&
                     FlemmixHostFamilies.identify(player.label, "") != null &&
                     FlemmixHostFamilies.identify(player.label, "") ==
                         FlemmixHostFamilies.identify("", embed)
             }
-            val url = if (pageIframe != null) {
-                if (player.opaqueToken != null) {
+            val url = when {
+                clickedUrl != null -> {
                     attempted++
                     resolved++
+                    extractorReports += "${player.label.take(35)} : iframe obtenue après clic DOM"
+                    clickedUrl
                 }
-                extractorReports += "${player.label.take(35)} : iframe active de la fiche (sans clic)"
-                pageIframe
-            } else if (player.url != null) {
-                player.url
-            } else {
-                val token = player.opaqueToken ?: continue
-                if (proof == null) {
-                    failure = "Clé/signature Flemmix non reconnue dans le HTML de la fiche."
-                    break
+                pageIframe != null -> {
+                    if (token != null) {
+                        attempted++
+                        resolved++
+                    }
+                    extractorReports += "${player.label.take(35)} : iframe active initialement"
+                    pageIframe
                 }
-                val cached = resolvedTokens[token]
-                val result = cached ?: run {
+                player.url != null -> player.url
+                token != null -> {
                     attempted++
-                    resolveOpaquePlayer(page, proof, token, attempted == 1)
-                        .also { resolvedTokens[token] = it }
+                    extractorReports += "${player.label.take(35)} : clic DOM sans nouvelle iframe"
+                    updateReport("$step · clic sans résultat")
+                    continue
                 }
-                when (result) {
-                    is PlayerResolveResult.Found -> {
-                        if (cached == null) resolved++
-                        consecutiveEmpty = 0
-                        result.url
-                    }
-                    is PlayerResolveResult.Rejected -> {
-                        failure = "Résolution refusée par Flemmix : HTTP ${result.status}." +
-                            if (result.status == 429) " Réessayer plus tard." else ""
-                        break
-                    }
-                    is PlayerResolveResult.Unavailable -> {
-                        failure = "Dernier lecteur : ${result.reason}."
-                        if (result.status == 200 && result.reason == "Aucune adresse dans la réponse") {
-                            consecutiveEmpty++
-                            if (consecutiveEmpty >= 3) {
-                                failure += " Arrêt après 3 réponses vides."
-                                break
-                            }
-                        } else {
-                            consecutiveEmpty = 0
-                        }
-                        updateReport("$step · ${result.reason}")
-                        continue
-                    }
-                }
+                else -> continue
             }
             val family = FlemmixHostFamilies.identify(player.label, url)
             val identity = FlemmixHostFamilies.playerUrl(family, url).substringBefore('#')
