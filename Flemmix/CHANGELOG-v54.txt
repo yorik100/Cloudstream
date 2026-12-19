@@ -1,0 +1,8 @@
+Flemmix v54
+
+- La fiche film est chargée une seule fois dans WebView.
+- Chaque bouton data-v=fx1_ est activé avec un element.click() DOM ordinaire.
+- Aucun événement isTrusted n’est fabriqué et aucune coordonnée tactile n’est injectée.
+- Après chaque clic, l’extension attend le changement de #x_player_wfx / #x_player et associe l’iframe au token.
+- Les requêtes ajax_player historiques ne sont plus utilisées pour les boutons qui n’ont pas produit d’iframe via clic DOM.
+- Les embeds obtenus sont ensuite observés pour extraire les URL média destinées au lecteur natif CloudStream.
