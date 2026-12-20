@@ -5,8 +5,10 @@ import android.content.Context
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.ViewGroup
 import android.view.MotionEvent
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -68,12 +70,161 @@ internal object FlemmixFicheWebView {
         })()
     """.trimIndent()
 
-    /** Keep the WebView behind CloudStream and never intercept a real user tap. */
-    private class InputIsolatedWebView(context: Context) : WebView(context) {
-        override fun dispatchTouchEvent(event: MotionEvent): Boolean = false
-        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean = false
-        override fun dispatchHoverEvent(event: MotionEvent): Boolean = false
-        override fun dispatchKeyEvent(event: KeyEvent): Boolean = false
+    /**
+     * Same separation as Frembed VIP: real screen touches are ignored in quiet
+     * mode, while our single explicit neutral Android tap can reach WebView.
+     * Do not turn normal touch dispatch on when hidden behind CloudStream.
+     */
+    private class InputIsolatedWebView(context: Context) : WebView(context), FlemmixAutomationTouchTarget {
+        override var acceptsUserInput: Boolean = false
+
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+            if (acceptsUserInput) super.dispatchTouchEvent(event) else false
+
+        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+            if (acceptsUserInput) super.dispatchGenericMotionEvent(event) else false
+        override fun dispatchHoverEvent(event: MotionEvent): Boolean =
+            if (acceptsUserInput) super.dispatchHoverEvent(event) else false
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+            if (acceptsUserInput) super.dispatchKeyEvent(event) else false
+        override fun onCheckIsTextEditor(): Boolean =
+            acceptsUserInput && super.onCheckIsTextEditor()
+
+        override fun dispatchAutomationTouchEvent(event: MotionEvent): Boolean =
+            super.dispatchTouchEvent(event)
+    }
+
+    /**
+     * A native WebView touch on an inert overlay, not JavaScript element.click().
+     * The overlay intercepts the hit and bubbles normally to document, so no
+     * site button, link or iframe is touched. No trusted flag is set or forged.
+     * Failure is reported rather than silently starting the zoom anyway.
+     */
+    private fun nativeNeutralTap(view: WebView, handler: Handler, done: (Boolean) -> Unit) {
+        val receiver = view as? FlemmixAutomationTouchTarget ?: run { done(false); return }
+        val started = SystemClock.elapsedRealtime()
+        var finished = false
+        val overlayId = "__flemmix_neutral_native_tap_v61"
+        val prepare = """
+            (function(){
+              if(!document.body || document.readyState==='loading' ||
+                 window.innerWidth<80 || window.innerHeight<80) return 'waiting';
+              var old=document.getElementById('$overlayId');
+              if(old) old.remove();
+              var x=window.innerWidth*0.5, y=Math.max(36,window.innerHeight*0.13);
+              var el=document.createElement('div');
+              el.id='$overlayId';
+              el.setAttribute('aria-hidden','true');
+              el.style.cssText='position:fixed!important;left:'+(x-30)+'px!important;top:'+
+                (y-30)+'px!important;width:60px!important;height:60px!important;'+
+                'z-index:2147483647!important;pointer-events:auto!important;'+
+                'background:transparent!important;touch-action:manipulation!important;';
+              window.__flemmixNativeTapObservedV61={down:false,click:false};
+              el.addEventListener('pointerdown',function(){window.__flemmixNativeTapObservedV61.down=true;});
+              el.addEventListener('touchstart',function(){window.__flemmixNativeTapObservedV61.down=true;});
+              el.addEventListener('click',function(){window.__flemmixNativeTapObservedV61.click=true;});
+              document.body.appendChild(el);
+              return JSON.stringify({x:x,y:y,w:window.innerWidth,h:window.innerHeight});
+            })()
+        """.trimIndent()
+        val check = """
+            (function(){
+              var el=document.getElementById('$overlayId');
+              if(!el)return 'missing';
+              var r=el.getBoundingClientRect();
+              return document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===el?'ready':'covered';
+            })()
+        """.trimIndent()
+        val cleanup = """
+            (function(){
+              var observed=window.__flemmixNativeTapObservedV61||{};
+              var el=document.getElementById('$overlayId');
+              if(el)el.remove();
+              return observed.down===true && observed.click===true ? 'tapped' : 'no-event';
+            })()
+        """.trimIndent()
+        val deadline = Runnable {
+            if (!finished) {
+                runCatching { view.evaluateJavascript(
+                    "document.getElementById('$overlayId')?.remove()", null
+                ) }
+                finished = true
+                done(false)
+            }
+        }
+        handler.postDelayed(deadline, 5_000L)
+        fun finish(result: Boolean) {
+            if (finished) return
+            finished = true
+            handler.removeCallbacks(deadline)
+            done(result)
+        }
+        fun cleanAndFinish(result: Boolean) {
+            try {
+                view.evaluateJavascript(cleanup) { raw ->
+                    finish(result && decodeJsString(raw)=="tapped")
+                }
+            } catch (_: RuntimeException) { finish(false) }
+        }
+        lateinit var attempt: Runnable
+        attempt = Runnable {
+            if (finished || view.parent == null) { finish(false); return@Runnable }
+            if (view.width <= 40 || view.height <= 40) {
+                if (SystemClock.elapsedRealtime()-started < 3_000L)
+                    handler.postDelayed(attempt, 120L)
+                else finish(false)
+                return@Runnable
+            }
+            try {
+                view.evaluateJavascript(prepare) { raw ->
+                    if (finished) return@evaluateJavascript
+                    val text = decodeJsString(raw)
+                    if (text == "waiting") {
+                        if (SystemClock.elapsedRealtime()-started < 3_000L)
+                            handler.postDelayed(attempt, 130L)
+                        else finish(false)
+                        return@evaluateJavascript
+                    }
+                    val box = runCatching { JSONObject(text) }.getOrNull()
+                    if (box == null) { finish(false); return@evaluateJavascript }
+                    handler.postDelayed({
+                        if (finished || view.parent == null) { cleanAndFinish(false); return@postDelayed }
+                        try {
+                            view.evaluateJavascript(check) { checked ->
+                                if (finished) return@evaluateJavascript
+                                if (decodeJsString(checked) != "ready") {
+                                    cleanAndFinish(false)
+                                    return@evaluateJavascript
+                                }
+                                val width = box.optDouble("w",0.0)
+                                val height = box.optDouble("h",0.0)
+                                if (width <= 0.0 || height <= 0.0) { cleanAndFinish(false); return@evaluateJavascript }
+                                val x = (box.optDouble("x")/width*view.width).toFloat()
+                                val y = (box.optDouble("y")/height*view.height).toFloat()
+                                if (x < 0 || y < 0 || x >= view.width || y >= view.height) {
+                                    cleanAndFinish(false); return@evaluateJavascript
+                                }
+                                val now = SystemClock.uptimeMillis()
+                                val down = MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,x,y,0)
+                                down.source = InputDevice.SOURCE_TOUCHSCREEN
+                                try { receiver.dispatchAutomationTouchEvent(down) }
+                                catch (_: RuntimeException) { down.recycle(); cleanAndFinish(false); return@evaluateJavascript }
+                                down.recycle()
+                                handler.postDelayed({
+                                    val up = MotionEvent.obtain(now,now+90L,MotionEvent.ACTION_UP,x,y,0)
+                                    up.source = InputDevice.SOURCE_TOUCHSCREEN
+                                    try { receiver.dispatchAutomationTouchEvent(up) }
+                                    catch (_: RuntimeException) { up.recycle(); cleanAndFinish(false); return@postDelayed }
+                                    up.recycle()
+                                    handler.postDelayed({ cleanAndFinish(true) }, 350L)
+                                },90L)
+                            }
+                        } catch (_: RuntimeException) { cleanAndFinish(false) }
+                    },90L)
+                }
+            } catch (_: RuntimeException) { finish(false) }
+        }
+        handler.post(attempt)
     }
 
     private fun decodeJsString(value: String?): String =
@@ -460,7 +611,9 @@ internal object FlemmixFicheWebView {
                 val visible = FlemmixWebViewSettings.isVisible() && activity != null
                 // Only the hidden mode suppresses real input events. A visible
                 // panel is a normal, touch-enabled WebView for diagnosis.
-                val w = (if (visible) WebView(context) else InputIsolatedWebView(context)).apply {
+                // Always isolate real user touches in quiet mode, including
+                // after the optional visible debug panel is closed.
+                val w = InputIsolatedWebView(context).apply {
                     // Hidden mode is behind the native UI, NOT an invisible WebView.
                     setBackgroundColor(Color.WHITE)
                     alpha = 1f
@@ -511,17 +664,36 @@ internal object FlemmixFicheWebView {
                 deadline = timeout
                 main.postDelayed(timeout, timeoutMs)
                 w.loadUrl(pageUrl)
+                // The keeper must NOT zoom or scroll before the native tap.
                 scrollKeeper = FlemmixKeepPlayerVisible(
                     w, FlemmixKeepPlayerVisible.Mode.FICHE, main
-                ).also { it.start() }
+                )
 
+                var tapStarted = false
+                var tapSucceeded = false
                 val start = android.os.SystemClock.elapsedRealtime()
                 fun waitForPage() {
                     if (done.get()) return
+                    if (!tapSucceeded) {
+                        if (!tapStarted) {
+                            tapStarted = true
+                            nativeNeutralTap(w, main) { success ->
+                                if (done.get()) return@nativeNeutralTap
+                                if (!success) {
+                                    finish("clic Android neutre non reçu avant dézoom")
+                                } else {
+                                    tapSucceeded = true
+                                    scrollKeeper?.start()
+                                    main.postDelayed({ waitForPage() }, 100L)
+                                }
+                            }
+                        }
+                        return
+                    }
                     // This happens BEFORE even scanning the DOM for reader
                     // buttons/tokens: move the actual player into the viewport
                     // first so lazy reader URLs can populate.
-                    scrollKeeper?.beforeCapture(1_400L) { aligned ->
+                    scrollKeeper?.beforeCapture(2_400L) { aligned ->
                         if (done.get()) return@beforeCapture
                         if (!aligned) {
                             if (android.os.SystemClock.elapsedRealtime() - start >= READY_WAIT_MS) {

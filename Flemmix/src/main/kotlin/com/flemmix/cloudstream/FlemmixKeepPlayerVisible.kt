@@ -8,16 +8,13 @@ import android.webkit.WebView
  * Keeps a lazy-loaded video/player inside the WebView's viewport while media
  * extraction is running. Unlike a single scroll on page load, the position is
  * checked repeatedly: sites often move the document after ads or embeds load.
- * v60 first sends ONE ordinary DOM click to an inert element in the Flemmix
- * fiche, before applying any page zoom. Subsequent ticks fit the page into the
- * viewport; continuous scrolling remains the fallback for very long pages.
- * The click is synthetic (isTrusted=false), targets no site control and does
- * not simulate user input. Embedded player pages are NOT clicked.
+ * The fiche collector sends one native Android tap to a temporary neutral
+ * overlay BEFORE this controller starts, just as Frembed VIP routes its
+ * automation MotionEvents. It never uses DOM element.click() for this step.
  *
  * Page zoom is CSS-only, recalculated on the Android timer; the attached WebView
  * keeps its normal Android dimensions and remains opaque while hidden.
- * The controller never sends Android input events, calls play(), changes page
- * focus, or pretends to be a trusted user gesture.
+ * This scroll/zoom controller never sends Android input or media-play commands.
  * The WebView must remain attached and View.VISIBLE, including in quiet mode.
  */
 internal class FlemmixKeepPlayerVisible(
@@ -34,37 +31,18 @@ internal class FlemmixKeepPlayerVisible(
         private const val MIN_SCALE = 0.14 // keep embeds large enough to initialize
 
         private val FICHE_SCRIPT = keepVisibleScript(
-            "#x_player_wfx, #x_player, iframe[src], video", true
+            "#x_player_wfx, #x_player, iframe[src], video"
         )
         private val EMBED_SCRIPT = keepVisibleScript(
-            "video, .jwplayer, .video-js, #player, #video, iframe[src], [id*=player]", false
+            "video, .jwplayer, .video-js, #player, #video, iframe[src], [id*=player]"
         )
 
-        private fun keepVisibleScript(selector: String, neutralClick: Boolean): String = """
+        private fun keepVisibleScript(selector: String): String = """
             (function() {
               try {
                 var body = document.body;
                 var root = document.documentElement;
                 if (!body || !root) return 'waiting';
-                // Flemmix fiche only: perform one harmless DOM click BEFORE
-                // changing zoom or reading the iframe. A dedicated inert span
-                // avoids pressing a button/link/iframe even on a crowded page.
-                // The event bubbles normally; isTrusted stays false.
-                if ($neutralClick &&
-                    (!window.__flemmixNeutralClickV60 ||
-                     window.__flemmixNeutralClickV60.body !== body)) {
-                  if (document.readyState === 'loading') return 'waiting';
-                  window.__flemmixNeutralClickV60 = {body:body};
-                  var neutral = document.createElement('span');
-                  neutral.setAttribute('aria-hidden', 'true');
-                  neutral.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1';
-                  body.appendChild(neutral);
-                  try { neutral.click(); }
-                  finally { neutral.remove(); }
-                  // Require another evaluation so the click is strictly before
-                  // all zoom and before the collector scans any player buttons.
-                  return 'neutral-click';
-                }
                 var height = window.innerHeight || root.clientHeight;
                 if (body && height > 100 && document.readyState !== 'loading') {
                   // Page overview: fit the document, not the Android WebView.
@@ -183,8 +161,8 @@ internal class FlemmixKeepPlayerVisible(
      * has actually entered the WebView viewport. Two consecutive in-viewport
      * measurements let the layout and lazy-loaded iframe settle after scrolling.
      *
-     * Before the first fiche zoom, a single non-trusted click is dispatched on
-     * an inert DOM element; there are no clicks on site controls, focus or play().
+     * The fiche's native neutral tap has completed before this object starts,
+     * so zoom and scrolling cannot run earlier than the tap.
      * A false result means no player became visible before the deadline.
      */
     fun beforeCapture(maxWaitMs: Long = 1_100L, onReady: (Boolean) -> Unit) {

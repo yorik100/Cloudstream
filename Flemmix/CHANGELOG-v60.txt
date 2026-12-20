@@ -1,0 +1,18 @@
+Flemmix v60 - Clic DOM neutre avant le dézoom
+
+- Sur la WebView de fiche Flemmix uniquement, déclenche une fois par document un
+  clic DOM ordinaire sur un élément inert ajouté temporairement au body.
+- Aucun bouton, lien, player, iframe ou contrôle de la page n’est visé.
+- L’événement reste synthétique (isTrusted=false), sans émulation tactile, sans
+  tentative de tromper une vérification d’interaction réelle.
+- Le clic précède strictement tout changement de zoom, la détection des boutons
+  fx1_ et la capture des iframes.
+- Si le DOM de la fiche est remplacé, un nouveau clic neutre est effectué une
+  fois sur le nouveau body, toujours avant le prochain zoom.
+- Les WebView d’hébergeurs ne reçoivent pas ce clic.
+- Le mode masqué reste non interactif pour l’utilisateur, le dézoom et le scroll
+  continu de la v59 sont conservés, la lecture reste native CloudStream.
+
+Limites : un clic synthétique ne devient pas un clic utilisateur de confiance.
+Un gestionnaire global de la page peut toujours réagir à un clic dans le body.
+Compilation Android complète et comportement réel non testés.

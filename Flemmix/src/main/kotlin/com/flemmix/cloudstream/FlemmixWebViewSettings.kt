@@ -6,11 +6,21 @@ import android.graphics.Color
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.MotionEvent
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+
+/**
+ * A WebView that rejects user input in the background but can receive ONE
+ * explicit native touch from the source-collector, as in Frembed VIP.
+ */
+internal interface FlemmixAutomationTouchTarget {
+    var acceptsUserInput: Boolean
+    fun dispatchAutomationTouchEvent(event: MotionEvent): Boolean
+}
 
 /** User-controlled, persisted visibility of the temporary source-finding WebViews. */
 internal object FlemmixWebViewSettings {
@@ -48,12 +58,15 @@ internal object FlemmixWebViewPanel {
         webView.clearFocus()
         webView.isFocusable = false
         webView.isFocusableInTouchMode = false
-        webView.isClickable = false
+        val nativeTapTarget = webView as? FlemmixAutomationTouchTarget
+        nativeTapTarget?.acceptsUserInput = false
+        // The isolated WebView refuses all user-dispatched touches itself.
+        // Keep its native dispatch path enabled ONLY for its explicit tap API.
+        webView.isClickable = nativeTapTarget != null
         webView.isLongClickable = false
         webView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        // The listener consumes any event reaching this background view,
-        // even if CloudStream has a transparent area above it.
-        webView.setOnTouchListener { _, _ -> true }
+        if (nativeTapTarget != null) webView.setOnTouchListener(null)
+        else webView.setOnTouchListener { _, _ -> true }
         webView.setOnGenericMotionListener { _, _ -> true }
         webView.setOnHoverListener { _, _ -> true }
         webView.setOnKeyListener { _, _, _ -> true }
@@ -135,6 +148,7 @@ internal object FlemmixWebViewPanel {
         webView.isFocusableInTouchMode = true
         webView.isClickable = true
         webView.isLongClickable = true
+        (webView as? FlemmixAutomationTouchTarget)?.acceptsUserInput = true
         webView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         panel.addView(webView, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
