@@ -41,6 +41,7 @@ import okhttp3.FormBody
 import okhttp3.Request as OkHttpRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.coroutineScope
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -1260,7 +1261,7 @@ class FlemmixProvider : MainAPI() {
             opaque > 0 -> "Clé/signature non reconnue dans le HTML"
             else -> "Non nécessaire"
         }
-        var summary = "v63 · $state\nAdresses directes · $direct" +
+        var summary = "v64 · $state\nAdresses directes · $direct" +
             if (interactive) "\nBoutons fx1_ · $opaque\nPreuve de lecture · $proofState" else ""
         playbackReport = summary
         // For a series, try the attached WebView even if HTTP did not
@@ -1384,7 +1385,7 @@ class FlemmixProvider : MainAPI() {
                                 url = link.url,
                                 type = link.type,
                             ) {
-                                referer = link.referer
+                                this.referer = link.referer
                                 quality = link.quality
                                 headers = link.headers
                             }
@@ -1444,22 +1445,27 @@ class FlemmixProvider : MainAPI() {
                                 player, bilingualDetected.get(),
                                 tokenLanguages[token]?.let { mapOf(token to it) }.orEmpty(),
                             )
-                            callbackOnce(newExtractorLink(
-                                source = label.source,
-                                name = "${label.name} · WebView fiche",
-                                url = media.url,
-                                type = when (kind) {
-                                    "hls" -> ExtractorLinkType.M3U8
-                                    "dash" -> ExtractorLinkType.DASH
-                                    else -> ExtractorLinkType.VIDEO
-                                },
-                            ) {
-                                referer = media.referer
-                                headers = buildMap {
-                                    media.userAgent?.let { put("User-Agent", it) }
-                                    media.origin?.let { put("Origin", it) }
-                                }
-                            })
+                            // onMedia is a regular WebView callback. The CloudStream
+                            // link builder is suspend, so schedule it as a child of
+                            // loadLinks on Main without blocking further discovery.
+                            launch(Dispatchers.Main.immediate) {
+                                callbackOnce(newExtractorLink(
+                                    source = label.source,
+                                    name = "${label.name} · WebView fiche",
+                                    url = media.url,
+                                    type = when (kind) {
+                                        "hls" -> ExtractorLinkType.M3U8
+                                        "dash" -> ExtractorLinkType.DASH
+                                        else -> ExtractorLinkType.VIDEO
+                                    },
+                                ) {
+                                    this.referer = media.referer
+                                    headers = buildMap {
+                                        media.userAgent?.let { put("User-Agent", it) }
+                                        media.origin?.let { put("Origin", it) }
+                                    }
+                                })
+                            }
                         }
                     },
                 )
@@ -1488,7 +1494,7 @@ class FlemmixProvider : MainAPI() {
             opaque = servers.size
             direct = 0
             interactive = true
-            summary = "v63 · $state\nAdresses directes · 0\nLecteurs de l’épisode détectés dans WebView · $opaque"
+            summary = "v64 · $state\nAdresses directes · 0\nLecteurs de l’épisode détectés dans WebView · $opaque"
         }
         if (servers.isEmpty()) {
             playbackReport = "$summary\nFiche WebView : ${ficheClicks?.status ?: "indisponible"}" +
