@@ -631,8 +631,13 @@ class AnimeSamaProvider : MainAPI() {
         rank: Int, source: AnimeSamaPlayer.Source,
         subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Boolean,
     ): Boolean {
-        // Stable logical name: backup and native candidates belong to the same reader.
-        val label = "Lecteur $rank"
+        // Keep published reader numbers, but give each real alternative a
+        // different selectable label rather than collapsing them by rank.
+        val label = when {
+            source.backup -> "Lecteur $rank · Secours"
+            source.variant > 1 -> "Lecteur $rank · Secours ${source.variant - 1}"
+            else -> "Lecteur $rank"
+        }
         val type = when (source.type) {
             AnimeSamaPlayer.Type.EMBED ->
                 return emitSource(source.url, label, source.referer, subtitleCallback, callback)
@@ -743,9 +748,10 @@ class AnimeSamaProvider : MainAPI() {
         if (page.players.getOrNull(playback.episodeIndex)?.any { it.signed } == true) {
             for (attempt in 0..1) {
                 val player = AnimeSamaPlayer(app, origin, playback.page, page)
-                when (player.play(playback.episodeIndex, session.acceptedRanks(), onePerReader = true) { rank, source ->
-                    if (session.hasRank(rank)) true
-                    else emitSigned(rank, source, safeSubtitle, forReader(rank))
+                // All validated alternatives from a signed reader are selectable.
+                // The session deduplicates URLs, not published reader numbers.
+                when (player.play(playback.episodeIndex, onePerReader = false) { rank, source ->
+                    emitSigned(rank, source, safeSubtitle, forReader(rank))
                 }.also { state -> Log.i(TAG, "Résolution lecteurs signés : $state " +
                     "rangsAcceptés=${session.acceptedRanks().sorted()}") }) {
                     AnimeSamaPlayer.Result.PLAYED, AnimeSamaPlayer.Result.UNAVAILABLE -> break

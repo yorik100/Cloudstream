@@ -229,6 +229,36 @@ class AnimeSamaPlayerTest {
         assertEquals(listOf(1, 2), received.filterNot { it.backup }.map { it.variant })
     }
 
+    @Test fun threeVerifiedAlternativesFromOneSignedReaderStaySelectable() = runBlocking {
+        val manifest = page.copy(players = listOf(listOf(
+            AnimeSamaParser.Player(1, null, null, null, false, signed = true)
+        )))
+        val player = reader(manifest) {
+            when (url.encodedPath) {
+                sign -> reply("""{"ok":true,"url":"/player/watch"}""")
+                "/player/watch" -> reply(resolveOnly)
+                "/api/player/resolve" -> reply("""{"success":true,
+                    "play_url":"/player/primary", "media_type":"mp4",
+                    "play_candidates":[
+                        {"play_url":"/player/primary","media_type":"mp4"},
+                        {"play_url":"/player/backup1","media_type":"mp4"},
+                        {"play_url":"/player/backup2","media_type":"mp4"}] }""")
+                "/player/primary", "/player/backup1", "/player/backup2" -> reply("0000ftypisom")
+                else -> throw AssertionError("Unexpected route ${url.encodedPath}")
+            }
+        }
+        val results = mutableListOf<AnimeSamaPlayer.Source>()
+        val result = player.play(0, onePerReader = false) { rank, source ->
+            assertEquals(1, rank)
+            results += source
+            true
+        }
+        assertEquals(AnimeSamaPlayer.Result.PLAYED, result)
+        assertEquals(listOf("/player/primary", "/player/backup1", "/player/backup2"),
+            results.map { java.net.URI(it.url).path })
+        assertEquals(listOf(1, 2, 3), results.map { it.variant })
+    }
+
     @Test fun cyclicFallbackAndDeadMainDoNotProduceLinks() = runBlocking {
         val player = reader {
             when (url.encodedPath) {
