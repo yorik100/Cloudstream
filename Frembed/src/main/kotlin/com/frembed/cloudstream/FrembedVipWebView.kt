@@ -445,6 +445,7 @@ internal object FrembedVipWebView {
         withTimeoutOrNull(TIMEOUT_MS) {
             sessionMutex.withLock {
                 withContext(Dispatchers.Main) {
+                    FrembedVipDiagnostics.begin(isCs3dRuntime, request.type)
                     val pages = playbackPages(mainUrl, request)
                     val firstPage = pages.firstOrNull() ?: return@withContext null
                     // loadLinks can start while CloudStream is still creating its
@@ -483,6 +484,13 @@ internal object FrembedVipWebView {
                         var unlockCompleted = false
                         var unlockClickAttempts = 0
                         var lastUnlockClickAt = 0L
+                        var lastUnlockScanState = ""
+                        var lastMainScanState = ""
+                        val attemptStartMs = SystemClock.uptimeMillis()
+                        var diagnosticCaptured = false
+                        var diagnosticWatchdog: Runnable? = null
+                        FrembedVipDiagnostics.stage("PAGE_PRINCIPALE", "tentative ouverte")
+                        FrembedVipDiagnostics.event("URL_PAGE", "host=${Uri.parse(pageUrl).host}")
 
                         fun destroyChild(child: WebView?) {
                             if (child == null) return
@@ -500,6 +508,8 @@ internal object FrembedVipWebView {
                             poll?.let(handler::removeCallbacks)
                             unlockPoll?.let(handler::removeCallbacks)
                             unlockPoll = null
+                            diagnosticWatchdog?.let(handler::removeCallbacks)
+                            diagnosticWatchdog = null
                             hideButton?.let { button ->
                                 runCatching { (button.parent as? ViewGroup)?.removeView(button) }
                             }
@@ -521,6 +531,8 @@ internal object FrembedVipWebView {
 
                         fun finish(media: Media?, retryPage: String? = null) {
                             if (!ended.compareAndSet(false, true)) return
+                            if (media == null) FrembedVipDiagnostics.event("TENTATIVE_SANS_MEDIA", "fin de tentative")
+                            else FrembedVipDiagnostics.stage("MEDIA_TROUVE")
                             handler.post {
                                 disposeBrowser()
                                 if (continuation.isActive) continuation.resume(AttemptResult(media, retryPage))
@@ -649,6 +661,9 @@ internal object FrembedVipWebView {
                             var loggedPlaying = false
                             var loggedUnreadableDom = false
                             fun stalled(reason: String) {
+                                FrembedVipDiagnostics.failure(reason + " phase=$vipPhase attente=$awaitingPhase popup=${unlockBrowser != null}")
+                                FrembedVipDiagnostics.capture("PRINCIPALE_BLOCAGE", browser)
+                                FrembedVipDiagnostics.capture("SECONDAIRE_BLOCAGE", unlockBrowser)
                                 val retryPage = alternate?.let { if (vipActivated.get()) pageUrl else it }
                                 Log.w(TAG, "VIP bloqué ($reason), tmdb=${request.tmdbId}, relance=${retryPage != null}")
                                 finish(null, retryPage)
@@ -763,6 +778,7 @@ internal object FrembedVipWebView {
                                     // including on devices with native per-WebView muting.
                                     view?.evaluateJavascript(muteMediaScript, null)
                                     Log.i(TAG, "Page VIP chargée host=${runCatching { Uri.parse(url).host }.getOrNull()}")
+                                    FrembedVipDiagnostics.event("PAGE_CHARGEE", "host=${runCatching { Uri.parse(url).host }.getOrNull()}")
                                     // Do not wait for the next periodic tick after navigation.
                                     // The first page may finish before the poller is installed.
                                     handler.post {
@@ -824,6 +840,8 @@ internal object FrembedVipWebView {
                             fun finishUnlockFlow(popup: WebView) {
                                 if (unlockCompleted || unlockBrowser !== popup) return
                                 unlockCompleted = true
+                                FrembedVipDiagnostics.stage("FERMER_CET_ONGLET", "bouton détecté dans la page secondaire")
+                                FrembedVipDiagnostics.capture("SECONDAIRE_AVANT_FERMETURE", popup)
                                 unlockPoll?.let(handler::removeCallbacks)
                                 unlockPoll = null
                                 Log.i(TAG, "VIP pubs terminées, fermeture de l'onglet secondaire")
@@ -855,28 +873,22 @@ internal object FrembedVipWebView {
                                         val allowClick = unlockClickAttempts < 8 && now - lastUnlockClickAt >= 1_500L
                                         val script = """
                                             (() => {
-                                              const norm=s=>String(s||'').normalize('NFD')
-                                                .replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/\s+/g,' ');
-                                              const controls=[...document.querySelectorAll('button,[role="button"],a')];
-                                              const visible=e=>{const r=e.getBoundingClientRect();const s=getComputedStyle(e);
-                                                return r.width>4&&r.height>4&&s.display!=='none'&&s.visibility!=='hidden'&&!e.disabled;};
-                                              const close=controls.find(e=>visible(e)&&norm(e.textContent).includes('fermer cet onglet'));
-                                              if(close){
-                                                return JSON.stringify({state:'done',label:norm(close.textContent)});
+                                              ${FrembedVipUnlockControls.selectorJs}
+                                              const match = frembedVipFindUnlock();
+                                              const summary = {
+                                                state:match.state,
+                                                reason:match.reason,
+                                                candidateCount:match.candidateCount || 0,
+                                                progressFound:!!match.progressFound,
+                                                label:String(match.element?.textContent || '').replace(/\s+/g,' ').slice(0,100)
+                                              };
+                                              if(match.state === 'done') return JSON.stringify(summary);
+                                              if(match.state !== 'ready') return JSON.stringify(summary);
+                                              if(${allowClick}) {
+                                                try {match.element.click();summary.state='clicked';}
+                                                catch(_) {summary.state='click_error';}
                                               }
-                                              const unlock=controls.find(e=>{
-                                                const t=norm(e.textContent);
-                                                return visible(e)&&(t.includes('voir la pub et debloquer')||
-                                                  t.includes('activer mon pass vip')||
-                                                  t.includes('voir une publicite'));
-                                              });
-                                              if(!unlock) return JSON.stringify({state:'waiting'});
-                                              const text=norm(unlock.textContent);
-                                              if(${allowClick}){
-                                                try{unlock.click();return JSON.stringify({state:'clicked',label:text});}
-                                                catch(_){return JSON.stringify({state:'click_error',label:text});}
-                                              }
-                                              return JSON.stringify({state:'ready',label:text});
+                                              return JSON.stringify(summary);
                                             })()
                                         """.trimIndent()
                                         popup.evaluateJavascript(script) { raw ->
@@ -885,11 +897,21 @@ internal object FrembedVipWebView {
                                                 val decoded = JSONTokener(raw).nextValue() as? String ?: raw
                                                 JSONTokener(decoded).nextValue() as? JSONObject
                                             }.getOrNull()
-                                            when (result?.optString("state")) {
+                                            val popupState = result?.optString("state") ?: "unreadable"
+                                            val scanSignature = "$popupState:${result?.optString("reason")}:${result?.optString("candidateCount")}:${result?.optString("progressFound")}"
+                                            if (scanSignature != lastUnlockScanState) {
+                                                lastUnlockScanState = scanSignature
+                                                FrembedVipDiagnostics.event("SCAN_SECONDAIRE", "etat=$popupState cause=${result?.optString("reason")} candidats=${result?.optInt("candidateCount")} progression=${result?.optBoolean("progressFound")} bouton=${result?.optString("label")?.take(85)}")
+                                                if (FrembedVipDiagnostics.elapsedMs() >= 10_000L) {
+                                                    FrembedVipDiagnostics.capture("SECONDAIRE_DERNIER_ETAT", popup)
+                                                }
+                                            }
+                                            when (popupState) {
                                                 "done" -> finishUnlockFlow(popup)
                                                 "clicked" -> {
                                                     unlockClickAttempts++
                                                     lastUnlockClickAt = SystemClock.uptimeMillis()
+                                                    FrembedVipDiagnostics.stage("DEVERROUILLAGE", "clic=$unlockClickAttempts")
                                                     Log.i(TAG, "VIP déverrouillage clic n°$unlockClickAttempts sur un bouton reconnu")
                                                 }
                                             }
@@ -908,15 +930,26 @@ internal object FrembedVipWebView {
                                     source: WebView?, isDialog: Boolean,
                                     isUserGesture: Boolean, resultMsg: Message?,
                                 ): Boolean {
-                                    val message = resultMsg ?: return false
-                                    val transport = message.obj as? WebView.WebViewTransport ?: return false
+                                    val message = resultMsg ?: run {
+                                        FrembedVipDiagnostics.failure("onCreateWindow appelé sans Message")
+                                        return false
+                                    }
+                                    val transport = message.obj as? WebView.WebViewTransport ?: run {
+                                        FrembedVipDiagnostics.failure("onCreateWindow sans WebViewTransport")
+                                        return false
+                                    }
                                     if (ended.get()) return false
-                                    if (unlockBrowser != null) return false
+                                    if (unlockBrowser != null) {
+                                        FrembedVipDiagnostics.event("POPUP_IGNOREE", "fenêtre secondaire déjà active")
+                                        return false
+                                    }
                                     val popup = InputIsolatedWebView(browserContext)
                                     unlockBrowser = popup
+                                    FrembedVipDiagnostics.stage("FENETRE_SECONDAIRE_CREEE", "CS3D=$desktopBrowser")
                                     unlockCompleted = false
                                     unlockClickAttempts = 0
                                     lastUnlockClickAt = 0L
+                                    lastUnlockScanState = ""
                                     configureChildWindow(popup)
                                     val mainSiteHost = Uri.parse(pageUrl).host.orEmpty()
                                     popup.webViewClient = object : WebViewClient() {
@@ -932,6 +965,7 @@ internal object FrembedVipWebView {
                                             }
                                             if (childRequest.isForMainFrame &&
                                                 !uri.host.orEmpty().equals(mainSiteHost, ignoreCase = true)) {
+                                                FrembedVipDiagnostics.event("NAVIGATION_BLOQUEE", "source=secondaire host=${uri.host} attendu=$mainSiteHost")
                                                 Log.i(TAG, "Navigation onglet VIP hors site bloquée host=${uri.host} attendu=$mainSiteHost")
                                                 return true
                                             }
@@ -941,7 +975,11 @@ internal object FrembedVipWebView {
                                         override fun onPageFinished(view: WebView?, url: String?) {
                                             super.onPageFinished(view, url)
                                             view?.evaluateJavascript(muteMediaScript, null)
+                                            FrembedVipDiagnostics.event("SECONDAIRE_CHARGEE", "host=${runCatching { Uri.parse(url).host }.getOrNull()}")
                                             Log.i(TAG, "Onglet VIP secondaire chargé host=${runCatching { Uri.parse(url).host }.getOrNull()}")
+                                            if (view != null && FrembedVipDiagnostics.elapsedMs() >= 10_000L) {
+                                                FrembedVipDiagnostics.capture("SECONDAIRE_CHARGEE_APRES_10S", view)
+                                            }
                                             if (view != null) startUnlockScanner(view)
                                         }
                                     }
@@ -949,6 +987,7 @@ internal object FrembedVipWebView {
                                         override fun onCreateWindow(
                                             view: WebView?, isDialog: Boolean, isUserGesture: Boolean, childMsg: Message?,
                                         ): Boolean {
+                                            FrembedVipDiagnostics.event("POPUP_REFUSEE", "window.open depuis la page secondaire")
                                             Log.i(TAG, "Nouvelle fenêtre refusée depuis l'onglet de déverrouillage VIP")
                                             return false
                                         }
@@ -960,6 +999,7 @@ internal object FrembedVipWebView {
                                     attachHiddenWindow(popup)
                                     transport.setWebView(popup)
                                     message.sendToTarget()
+                                    FrembedVipDiagnostics.event("POPUP_ACCEPTEE", "message WebViewTransport traité")
                                     Log.i(TAG, "Nouvel onglet VIP ouvert sans fermer la WebView du film")
                                     startUnlockScanner(popup)
                                     return true
@@ -1012,6 +1052,7 @@ internal object FrembedVipWebView {
                                 window.__frembedVipScan = function(phase, awaiting, previouslyVerified, previousLinkId, previousNextSignature, allowVipClick, nativeFallback) {
                                   const normalize = s => String(s || '').normalize('NFD')
                                     .replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/\s+/g,' ');
+                                  ${FrembedVipUnlockControls.selectorJs}
                                   const label = e => {
                                     // Plain text controls don't need a rendered-text/layout read.
                                     const text = e.childElementCount ? e.innerText : e.textContent;
@@ -1283,12 +1324,23 @@ internal object FrembedVipWebView {
                                   const findVip=()=>findControl(x=>/^(lecteur vip|vip)$/.test(x.t)) ||
                                     findControl(x=>x.t==='lancer le lecteur vip' ||
                                       normalize(x.e.getAttribute('aria-label'))==='lancer le lecteur vip');
-                                  const isPubLabel = t => t.includes('voir la pub et debloquer') ||
-                                    t.includes('activer mon pass vip') ||
-                                    t.includes('voir une publicite');
-                                  const findInter=()=>findControl(x=>isPubLabel(x.t)) ||
-                                    findControl(x=>x.t==='clique pour le lien' && controlId(x.e)!==previousLinkId) ||
-                                    findControl(x=>x.t==='clique pour le lien');
+                                  const findInter=()=>{
+                                    // Prefer a uniquely identified CTA linked to the progress
+                                    // card, irrespective of button text or step counter.
+                                    const matched=frembedVipFindUnlock();
+                                    if(matched.state==='ready') {
+                                      const control=candidates.find(x=>x.e===matched.element);
+                                      if(control) return control;
+                                    }
+                                    if(matched.reason && matched.reason.startsWith('ambiguous-progress-card')) return null;
+                                    // Older main player overlays have no labelled progress bar.
+                                    // Keep a semantic fallback, without enumerating whole CTA phrases.
+                                    return findControl(x=>x.t!=='' &&
+                                      /(?:\bpub\b|publicit|debloqu|pass vip)/.test(x.t) &&
+                                      !/^(?:lancer|lecteur)\s+(?:le\s+)?(?:lecteur\s+)?vip$/.test(x.t)) ||
+                                      findControl(x=>x.t==='clique pour le lien' && controlId(x.e)!==previousLinkId) ||
+                                      findControl(x=>x.t==='clique pour le lien');
+                                  };
                                   // Two different "Clique pour le lien" controls are a DOM
                                   // transition, not proof merely because we already clicked.
                                   const findFinal=()=>findControl(x=>/^(lancer la video|regarder la video)$/.test(x.t)) ||
@@ -1422,12 +1474,21 @@ internal object FrembedVipWebView {
                                             JSONObject(JSONTokener(result).nextValue() as String)
                                         }.getOrNull()
                                         if (json == null) {
+                                            FrembedVipDiagnostics.event("SCAN_MAIN_ILLISIBLE", "reponse vide ou non JSON")
                                             if (!loggedUnreadableDom) {
                                                 loggedUnreadableDom = true
                                                 Log.w(TAG, "Réponse DOM illisible, nouvelle lecture en attente")
                                             }
                                             scheduleNext(now - startedAt, acted = false)
                                             return@readControls
+                                        }
+                                        val mainScanState = "phase=$vipPhase attente=$awaitingPhase step=${json.optInt("step", -1)} found=${json.optBoolean("found")} reason=${json.optString("reason")} next=${json.optBoolean("nextConfirmed")} popup=${unlockBrowser != null}"
+                                        if (mainScanState != lastMainScanState) {
+                                            lastMainScanState = mainScanState
+                                            FrembedVipDiagnostics.event("SCAN_PRINCIPALE", mainScanState)
+                                            if (FrembedVipDiagnostics.elapsedMs() >= 10_000L) {
+                                                FrembedVipDiagnostics.capture("PRINCIPALE_DERNIER_ETAT", browser)
+                                            }
                                         }
                                         if (request.type == "tv") {
                                             when (json.optString("iframeState")) {
@@ -1515,6 +1576,7 @@ internal object FrembedVipWebView {
                                             phaseAttemptCount = 0
                                             pendingNextSignature = ""
                                             acted = true
+                                            FrembedVipDiagnostics.stage("ETAPE_CONFIRMEE_$done", "nouvelle_phase=$vipPhase")
                                             Log.i(TAG, "VIP étape $done confirmée par le DOM -> étape $vipPhase")
                                         } else if (player?.optBoolean("playing") != true &&
                                             json.optBoolean("found") && episodeLocked &&
@@ -1562,6 +1624,7 @@ internal object FrembedVipWebView {
                                                 phaseAttemptCount++
                                                 vipActivated.set(true)
                                                 if (step == 1) previousLinkControlId = controlId
+                                                FrembedVipDiagnostics.stage("CLIC_ETAPE_$step", "phase=$vipPhase prochaine=$awaitingPhase")
                                                 Log.i(TAG, "VIP clic étape=$step méthode=" +
                                                     (if (domClicked) "DOM" else "touch secours") +
                                                     " tentative=$phaseAttemptCount, confirmation attendue")
@@ -1587,6 +1650,18 @@ internal object FrembedVipWebView {
                                 }
                             }
                             poll = polling
+                            // Diagnostic à 10 secondes : capture des DEUX documents,
+                            // même lorsqu'une popup attend sans être chargée.
+                            diagnosticWatchdog = Runnable {
+                                if (!ended.get() && !diagnosticCaptured) {
+                                    diagnosticCaptured = true
+                                    FrembedVipDiagnostics.event("SEUIL_10S", "phase=$vipPhase attente=$awaitingPhase popup=${unlockBrowser != null} popupFinie=$unlockCompleted tentativesPopup=$unlockClickAttempts")
+                                    FrembedVipDiagnostics.capture("PRINCIPALE_APRES_10S", browser)
+                                    FrembedVipDiagnostics.capture("SECONDAIRE_APRES_10S", unlockBrowser)
+                                }
+                            }
+                            handler.postDelayed(diagnosticWatchdog!!,
+                                (10_000L - FrembedVipDiagnostics.elapsedMs()).coerceAtLeast(0L))
                             view.loadUrl(pageUrl)
                             handler.postDelayed(polling, MIN_POLL_MS)
                         } catch (error: Exception) {

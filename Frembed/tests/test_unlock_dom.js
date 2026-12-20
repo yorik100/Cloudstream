@@ -1,66 +1,59 @@
-// Run with: node tests/test_unlock_dom.js
-// Evaluates the actual inline JavaScript injected in the VIP unlock WebView.
+// Run from Frembed/: node tests/test_unlock_dom.js
+// Fast standalone regression test of the JS selector embedded in Kotlin.
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
-const kotlin = fs.readFileSync('src/main/kotlin/com/frembed/cloudstream/FrembedVipWebView.kt', 'utf8');
-const script = kotlin.match(/val script = """\s*([\s\S]*?)\s*"""\.trimIndent\(\)/);
-assert.ok(script, 'The unlock scanner script must exist');
-const js = script[1];
-for(const fragment of [
-  "t.includes('voir la pub et debloquer')",
-  "t.includes('activer mon pass vip')",
-  "t.includes('voir une publicite')"
-]) {
-  assert.ok(kotlin.includes(fragment), `${fragment} required`);
-  assert.ok(js.includes(fragment), `${fragment} required in secondary WebView`);
+const vm = require('node:vm');
+const root = 'src/main/kotlin/com/frembed/cloudstream/';
+const selectorSource = fs.readFileSync(root+'FrembedVipUnlockControls.kt', 'utf8');
+const webSource = fs.readFileSync(root+'FrembedVipWebView.kt', 'utf8');
+const js = selectorSource.match(/val selectorJs: String = """([\s\S]*?)"""\.trimIndent\(\)/)?.[1];
+assert.ok(js, 'Shared selector must be present');
+assert.ok(webSource.match(/\$\{FrembedVipUnlockControls\.selectorJs\}/g)?.length === 2,
+  'Main and secondary WebViews must share the same generic detector');
+assert.ok(!js.includes('voir la pub et debloquer') && !js.includes('activer mon pass vip') &&
+  !js.includes('voir une publicite') && !js.includes('debloquer'),
+  'No per-theme button label is allowed in the generic selector');
+assert.ok(!js.includes('0/3') && !js.includes('1/3') && !js.includes('2/3'),
+  'No specific progress count is allowed');
+
+function element(text='', {disabled=false, label=null, tag='BUTTON', parent=null}={}) {
+  const attrs = new Map(label===null ? [] : [['aria-label',label]]);
+  return {
+    textContent:text, disabled, tagName:tag, parentElement:parent,
+    getAttribute: name=>attrs.get(name)||null,
+    hasAttribute: name=>attrs.has(name),
+    getBoundingClientRect:()=>({width:200,height:45}),
+
+  };
 }
-assert.ok(!js.includes('progress:'), 'No numeric progress should be parsed');
-assert.ok(!kotlin.includes('voir la publicite'), 'Only the three agreed labels should match');
-assert.ok(!js.includes('.match(/'), 'No progress regex');
-const mainLabels = kotlin.match(/const isPubLabel\s*=\s*t\s*=>\s*([\s\S]*?);/);
-assert.ok(mainLabels, 'Main WebView label detection must exist');
-for (const fragment of [
-  "t.includes('voir la pub et debloquer')",
-  "t.includes('activer mon pass vip')",
-  "t.includes('voir une publicite')"
-]) assert.ok(mainLabels[1].includes(fragment));
-function execute(labels, allowClick = true) {
-  const controls = labels.map(({text, disabled = false, size = 10}) => ({
-    textContent: text,
-    disabled,
-    clicked: false,
-    getBoundingClientRect() { return {width: size, height: size}; },
-    click() { this.clicked = true; }
-  }));
-  global.document = {querySelectorAll() { return controls; }};
-  global.getComputedStyle = () => ({display: 'block', visibility: 'visible'});
-  const value = eval(js.replace('${allowClick}', String(allowClick)));
-  return {result: JSON.parse(value), controls};
+function test(label, {done=false,ambiguous=false,disabled=false,bar=true}={}) {
+  const card = { textContent: 'Ton pass VIP gratuit ' + label,
+    parentElement:null, getAttribute:()=>null,
+    getBoundingClientRect:()=>({width:340,height:300}),
+    contains(e){for(let p=e;p;p=p.parentElement)if(p===this)return true;return false;}}
+  const progress = element('', {tag:'DIV',label:'7 sur 19',parent:card});
+  const target = element(label,{parent:card,disabled});
+  const other = ambiguous ? element('Autre action',{parent:card}) : null;
+  const close = done ? element('Fermer cet onglet',{parent:card}) : null;
+  const controls=[target,...(other?[other]:[]),...(close?[close]:[])];
+  const document = {querySelectorAll(selector){
+    if(selector.includes('[aria-label]'))return bar?[progress]:[];
+    if(selector==='div')return [];
+    if(selector.includes('dialog'))return [];
+    return controls;
+  }};
+  const context={document,getComputedStyle:()=>({display:'block',visibility:'visible',opacity:'1'})};
+  const r=vm.runInNewContext(js+'\nfrembedVipFindUnlock()',context);
+  if(done){assert.equal(r.state,'done');assert.equal(r.element,close);}
+  else if(ambiguous || disabled){assert.equal(r.state,'waiting');}
+  else if(bar){assert.equal(r.state,'ready');assert.equal(r.element,target);}
+  else{assert.equal(r.state,'waiting');}
 }
-const variants = [
-  'Voir la pub et débloquer',
-  'Voir la pub et débloquer · 54/90',
-  'Le bouton Voir la pub et débloquer maintenant',
-  'Activer mon pass VIP',
-  'Activer mon pass VIP · 17/21',
-  'ACTIVER MON PASS VIP SANS COMPTEUR',
-  'Voir une publicité',
-  'Voir une publicité · prêt pour le film',
-  'CLIQUEZ POUR VOIR UNE PUBLICITÉ ici'
-];
-for(const v of variants) {
-  const {result,controls} = execute([{text: v}]);
-  assert.equal(result.state, 'clicked', `${v} must be clicked`);
-  assert.equal(controls[0].clicked, true);
-  assert.equal('progress' in result, false, `${v} must not contain parsed progress`);
-}
-assert.equal(execute([{text:'Voir une publicité · test'}], false).result.state, 'ready');
-for (const invalid of ['Regarder une pub', 'Voir la publicité', 'Autre bouton', 'Débloquer · 17/21']) {
-  assert.equal(execute([{text:invalid}]).result.state, 'waiting', `${invalid} must be ignored`);
-}
-assert.equal(execute([{text:'Activer mon pass VIP',disabled:true}]).result.state, 'waiting');
-assert.equal(execute([{text:'Activer mon pass VIP',size:1}]).result.state, 'waiting');
-const finish=execute([{text:'Activer mon pass VIP'}, {text:'Fermer cet onglet'}]);
-assert.equal(finish.result.state, 'done');
-assert.ok(finish.controls.every(c=>!c.clicked), 'Do not click when completion is shown');
-console.log(`PASS: ${variants.length} flexible labels, no hardcoded progress, main/secondary consistency, negatives, finish gate`);
+for(const v of ['Voir la pub et débloquer · 0/3','Activer mon pass VIP · 2/3',
+  'Voir une publicité · prêt','Débloquer · 0/3','Start your experience',
+  'Texte complètement nouveau'])test(v);
+test('Prêt',{done:true});
+test('Débloquer',{ambiguous:true});
+test('Débloquer',{disabled:true});
+test('Débloquer',{bar:false});
+console.log('PASS: shared generic DOM selector, old/mobile/new/future UI, completion, ambiguity, disabled and no-progress safety');

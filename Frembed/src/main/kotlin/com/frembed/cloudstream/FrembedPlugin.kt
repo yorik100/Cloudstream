@@ -2,6 +2,8 @@ package com.frembed.cloudstream
 
 import android.app.AlertDialog
 import android.content.Context
+import android.content.ClipData
+import android.content.ClipboardManager
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 import kotlinx.coroutines.CoroutineScope
@@ -42,6 +44,20 @@ class FrembedPlugin : Plugin() {
                                 0 -> FrembedWebViewSettings.setVipEnabled(enabled)
                                 1 -> FrembedWebViewSettings.setVisible(enabled)
                             }
+                        }
+                        .setNeutralButton("Diagnostics VIP") { _, _ ->
+                            val diagnostic = FrembedVipDiagnostics.report()
+                            val preview = diagnostic.take(4800) +
+                                if (diagnostic.length > 4800) "\n\n[aperçu abrégé, Copier tout pour les données complètes]" else ""
+                            AlertDialog.Builder(activity)
+                                .setTitle("Frembed : diagnostic VIP")
+                                .setMessage(preview)
+                                .setPositiveButton("Copier tout") { _, _ ->
+                                    (activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+                                        ?.setPrimaryClip(ClipData.newPlainText("Frembed VIP diagnostic", diagnostic))
+                                }
+                                .setNegativeButton("Fermer", null)
+                                .show()
                         }
                         .setPositiveButton("Fermer", null)
                         .show()
