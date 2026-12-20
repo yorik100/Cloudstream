@@ -867,16 +867,16 @@ internal object FrembedVipWebView {
                                               const unlock=controls.find(e=>{
                                                 const t=norm(e.textContent);
                                                 return visible(e)&&(t.includes('voir la pub et debloquer')||
-                                                  t.includes('voir une publicite')||t.includes('voir la publicite'));
+                                                  t.includes('activer mon pass vip')||
+                                                  t.includes('voir une publicite'));
                                               });
                                               if(!unlock) return JSON.stringify({state:'waiting'});
                                               const text=norm(unlock.textContent);
-                                              const m=text.match(/(\d+)\s*\/\s*3/);
                                               if(${allowClick}){
-                                                try{unlock.click();return JSON.stringify({state:'clicked',progress:m?Number(m[1]):-1,label:text});}
-                                                catch(_){return JSON.stringify({state:'click_error',progress:m?Number(m[1]):-1,label:text});}
+                                                try{unlock.click();return JSON.stringify({state:'clicked',label:text});}
+                                                catch(_){return JSON.stringify({state:'click_error',label:text});}
                                               }
-                                              return JSON.stringify({state:'ready',progress:m?Number(m[1]):-1,label:text});
+                                              return JSON.stringify({state:'ready',label:text});
                                             })()
                                         """.trimIndent()
                                         popup.evaluateJavascript(script) { raw ->
@@ -890,7 +890,7 @@ internal object FrembedVipWebView {
                                                 "clicked" -> {
                                                     unlockClickAttempts++
                                                     lastUnlockClickAt = SystemClock.uptimeMillis()
-                                                    Log.i(TAG, "VIP pub clic $unlockClickAttempts/8 progression=${result.optInt("progress", -1)}/3")
+                                                    Log.i(TAG, "VIP déverrouillage clic n°$unlockClickAttempts sur un bouton reconnu")
                                                 }
                                             }
                                         }
@@ -1283,9 +1283,9 @@ internal object FrembedVipWebView {
                                   const findVip=()=>findControl(x=>/^(lecteur vip|vip)$/.test(x.t)) ||
                                     findControl(x=>x.t==='lancer le lecteur vip' ||
                                       normalize(x.e.getAttribute('aria-label'))==='lancer le lecteur vip');
-                                  const isPubLabel = t => t.includes('voir une publicite') ||
-                                    t.includes('voir la publicite') ||
-                                    /^(?:pub(?:licite)?(?:\s*\d+)?|regarder(?:\s+une)?\s+pub(?:licite)?|continuer\s+pour\s+le\s+lien)$/.test(t);
+                                  const isPubLabel = t => t.includes('voir la pub et debloquer') ||
+                                    t.includes('activer mon pass vip') ||
+                                    t.includes('voir une publicite');
                                   const findInter=()=>findControl(x=>isPubLabel(x.t)) ||
                                     findControl(x=>x.t==='clique pour le lien' && controlId(x.e)!==previousLinkId) ||
                                     findControl(x=>x.t==='clique pour le lien');
