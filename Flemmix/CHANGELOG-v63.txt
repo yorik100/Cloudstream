@@ -1,0 +1,18 @@
+Flemmix v63 : extraction native sans pause de la collecte WebView
+
+- Dès qu'un bouton de la fiche révèle une iframe, le collecteur prévient immédiatement une file d'essais natifs HTTP. Il n'attend pas leur résultat pour cliquer sur les autres lecteurs.
+- Les adresses de vidéo observées directement par le WebView de fiche sont transmises immédiatement à CloudStream, sans attendre la fin du balayage des autres lecteurs.
+- Trois essais HTTP natifs maximum en parallèle, chacun avec une limite de 8 secondes ; un hébergeur en échec ne bloque pas la suite.
+- La voie native n'ouvre aucune WebView secondaire. La collecte WebView et la récupération native fonctionnent indépendamment.
+- Résultats et sous-titres natifs transmis sur le thread principal de l'application ; erreurs isolées sans annuler les autres essais.
+- Dédoublonnage par langue/source et URL pour conserver les préférences VF/VOSTFR ; conservation de la logique de parcours des épisodes de la v62.
+- À la fin de la collecte, attente bornée des essais natifs déjà lancés, puis annulation des retardataires.
+- Aucun mécanisme supplémentaire de contournement des vérifications d'accès.
+
+Vérifications effectuées :
+- Kotlin : module WebView compilé avec interfaces Android simulées.
+- Kotlin : le véritable module FlemmixParallelNative compilé et testé avec les coroutines.
+- Test : 10 URL publiées en 139 ms pendant que leur essai natif dure 240 ms ; jamais plus de 3 essais simultanés ; erreur d'un lecteur isolée ; URL en VF/VOSTFR traitées distinctement.
+- Intégrité ZIP : contrôlée.
+
+Non vérifiés : compilation Gradle Android complète, lecture réelle sur CloudStream Stable, fonctionnement des hébergeurs tiers.
