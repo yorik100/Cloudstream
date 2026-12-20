@@ -8,11 +8,7 @@ import android.webkit.WebView
  * Keeps a lazy-loaded video/player inside the WebView's viewport while media
  * extraction is running. Unlike a single scroll on page load, the position is
  * checked repeatedly: sites often move the document after ads or embeds load.
- * v59 first fits the entire DOM in the viewport by CSS zoom, with scrolling as
- * a fallback if the page is too tall or its own player refuses the layout.
  *
- * Page zoom is CSS-only, recalculated on the Android timer; the attached WebView
- * keeps its normal Android dimensions and remains opaque while hidden.
  * The controller never sends Android input events, calls play(), changes page
  * focus, or pretends to be a trusted user gesture. It only uses DOM scrolling.
  * The WebView must remain attached and View.VISIBLE, including in quiet mode.
@@ -28,7 +24,6 @@ internal class FlemmixKeepPlayerVisible(
         // Driven from Android rather than setInterval, because Chromium may
         // throttle page timers when the attached WebView is covered by the UI.
         private const val INTERVAL_MS = 260L
-        private const val MIN_SCALE = 0.14 // keep embeds large enough to initialize
 
         private val FICHE_SCRIPT = keepVisibleScript(
             "#x_player_wfx, #x_player, iframe[src], video"
@@ -40,55 +35,6 @@ internal class FlemmixKeepPlayerVisible(
         private fun keepVisibleScript(selector: String): String = """
             (function() {
               try {
-                var body = document.body;
-                var root = document.documentElement;
-                var height = window.innerHeight || root.clientHeight;
-                if (body && height > 100 && document.readyState !== 'loading') {
-                  // Page overview: fit the document, not the Android WebView.
-                  // Avoid scaling the WebView itself, which can suppress media
-                  // rendering/intersection observers in the hidden mode.
-                  var fit = window.__flemmixPageFitV59;
-                  if (!fit || fit.body !== body) {
-                    fit = {body:body, unscaled:0, scale:1, smaller:0};
-                    window.__flemmixPageFitV59 = fit;
-                  }
-                  var old = parseFloat(body.style.zoom);
-                  if (!(old > 0) || old > 1) old = 1;
-                  var measured = Math.max(
-                    body.scrollHeight || 0,
-                    body.getBoundingClientRect().height || 0,
-                    root.scrollHeight || 0
-                  ) / old;
-                  // An element's default min-height can equal the viewport
-                  // at low zoom. Remember the first unscaled document height.
-                  if (measured > fit.unscaled) {
-                    fit.unscaled = measured;
-                    fit.smaller = 0;
-                  } else if (measured < fit.unscaled * 0.75) {
-                    // A long episode list may be replaced by a shorter one.
-                    // Re-fit only after repeated measurements, not on one
-                    // transient layout frame or an advertisement disappearing.
-                    if (++fit.smaller >= 8) {
-                      fit.unscaled = measured;
-                      fit.smaller = 0;
-                    }
-                  } else {
-                    fit.smaller = 0;
-                  }
-                  var desired = Math.min(1, Math.max($MIN_SCALE,
-                    (height - 16) / Math.max(height, fit.unscaled)));
-                  if (Math.abs(desired - old) >= 0.012) {
-                    body.style.zoom = desired.toFixed(3);
-                    // Keep the original body width: overriding it with an
-                    // inverse percent expands the *layout viewport* itself.
-                    body.style.transformOrigin = 'top left';
-                    fit.scale = desired;
-                  }
-                  if (root.scrollHeight <= height + 12 && window.scrollY > 0) {
-                    // The entire page now fits; undo site-initiated scrolling.
-                    window.scrollTo(0, 0);
-                  }
-                }
                 var list = document.querySelectorAll('$selector');
                 var node = null;
                 for (var i = 0; i < list.length; i++) {
@@ -103,7 +49,7 @@ internal class FlemmixKeepPlayerVisible(
                 }
                 if (!node) return 'waiting';
                 var rect = node.getBoundingClientRect();
-                var height = window.innerHeight || root.clientHeight;
+                var height = window.innerHeight || document.documentElement.clientHeight;
                 if (!(height > 0)) return 'no-viewport';
                 var margin = Math.min(20, height * 0.045);
                 var available = Math.max(1, height - 2 * margin);
@@ -111,8 +57,8 @@ internal class FlemmixKeepPlayerVisible(
                                          Math.max(rect.top, margin));
                 var enough = Math.min(rect.height, available) * 0.85;
                 var oversized = rect.height > available;
-                // When overview cannot fit a very long page, retain the v58
-                // continuous scroll fallback rather than silently losing media.
+                // A large player can extend below the viewport, but its top
+                // should remain in view. For smaller players require >=85%.
                 var lost = (visible < enough) ||
                            (oversized && (rect.top < -6 || rect.top > margin + 18));
                 if (!lost) return 'in-view';
