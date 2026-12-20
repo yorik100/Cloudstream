@@ -73,10 +73,9 @@ internal object FlemmixWebViewPanel {
     }
 
     /**
-     * Quiet mode: attach a real, fully-sized, opaque VISIBLE WebView to the
-     * activity window, below CloudStream's native content.  Do NOT use
-     * alpha=0/0.01, INVISIBLE/GONE, a 1x1 viewport, offscreen translations,
-     * or a detached WebView: these can suppress WebView media loading.
+     * Quiet mode: keep a full-size, attached WebView below native content,
+     * at EXACTLY alpha=0.00f as requested. It must remain VISIBLE, but
+     * transparent WebViews may stop rendering media on some Android builds.
      *
      * The browser is not presented as a video player; actual playback stays
      * within CloudStream. Returns false if there is no usable window.
@@ -84,7 +83,7 @@ internal object FlemmixWebViewPanel {
     fun attachBehind(activity: Activity, webView: WebView): Boolean {
         val root = activity.findViewById<FrameLayout>(android.R.id.content) ?: return false
         if (webView.parent != null) return false
-        webView.alpha = 1f
+        webView.alpha = 0.00f
         webView.visibility = View.VISIBLE
         webView.setBackgroundColor(Color.WHITE)
         makePassive(webView)
@@ -124,8 +123,8 @@ internal object FlemmixWebViewPanel {
                 // observing sources, and the user immediately regains the screen.
                 (webView.parent as? ViewGroup)?.removeView(webView)
                 (panel.parent as? ViewGroup)?.removeView(panel)
-                // Keep the WebView attached at full size and normal opacity.
-                // Only its Z-order changes, not Android visibility/rendering.
+                // Keep the WebView attached at full size but fully transparent.
+                // Its input remains isolated from CloudStream.
                 attachBehind(activity, webView)
             }
         }
@@ -136,7 +135,7 @@ internal object FlemmixWebViewPanel {
         panel.addView(header, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ))
-        webView.alpha = 1f
+        webView.alpha = 1.00f
         webView.visibility = View.VISIBLE
         // Visible debugging mode must remain operable. Hidden mode is the
         // only mode where user input is blocked.

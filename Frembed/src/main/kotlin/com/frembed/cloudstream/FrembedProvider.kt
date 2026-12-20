@@ -22,7 +22,6 @@ import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.extractorApis
@@ -76,7 +75,6 @@ class FrembedProvider : MainAPI() {
         const val SERIES_PAGE_CACHE_SECONDS = 60
         const val SERIES_PAGE_TIMEOUT_SECONDS = 25L
         const val LOG_TAG = "FrembedDebug"
-        val VOE_VARIANT = Regex("""voe(?:mp4|\d{3,4}p)""")
     }
 
     override var mainUrl = FrembedDomainResolver.KEEP_LINK_ORIGIN
@@ -1549,15 +1547,9 @@ class FrembedProvider : MainAPI() {
     }
 
     private fun rejectNativeLink(link: ExtractorLink): Boolean {
-        // Voe's HLS master and its broken 720p variant can both be named "Voe".
-        // Filter before marking the extractor successful, independently for each player.
-        val source = normalizeExtractorName(link.source)
-        val label = normalizeExtractorName(link.name)
-        if (VOE_VARIANT.matches(source) || VOE_VARIANT.matches(label)) return true
-        if (source == "voe" || label == "voe") {
-            if (label != "voe") return true
-            if (link.quality > 0 && link.quality != Qualities.Unknown.value) return true
-        }
+        // Never filter by host name, extractor label or hard-coded quality.
+        // NativeAudioSelection inspects the actual media and chooses one candidate
+        // for each player, rejecting only demonstrably silent renditions.
 
         // Reject unvalidated Uqload links returned by generic extractors.
         // The dedicated resolver emits validated media directly.
@@ -1637,23 +1629,29 @@ class FrembedProvider : MainAPI() {
 
             if (!matchesHost) continue
 
-            var emitted = false
-
-            runCatching {
+            val candidates = mutableListOf<ExtractorLink>()
+            try {
                 extractor.getUrl(
                     url = url,
                     referer = null,
                     subtitleCallback = subtitleCallback,
                     callback = { link ->
-                        if (!rejectNativeLink(link)) {
-                            emitted = true
-                            callback(link)
-                        }
+                        if (!rejectNativeLink(link)) candidates.add(link)
                     },
                 )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Try another registered extractor if this one failed.
+            } catch (_: LinkageError) {
+                // An incompatible optional extractor must not crash all sources.
             }
 
-            if (emitted) return true
+            val selected = NativeAudioSelection.best(candidates)
+            if (selected != null) {
+                callback(selected)
+                return true
+            }
         }
 
         return false
@@ -1666,25 +1664,28 @@ class FrembedProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         if (FrembedUqloadMediaPolicy.isUqloadUrl(url)) return false
-        var emitted = false
-
-        runCatching {
+        val candidates = mutableListOf<ExtractorLink>()
+        try {
             loadExtractor(
                 url = url,
                 referer = referer,
                 subtitleCallback = subtitleCallback,
                 callback = { link ->
-                    // Some player pages expose a short placeholder/test asset.
-                    // Never forward that asset to CloudStream as a real source.
-                    if (!rejectNativeLink(link)) {
-                        emitted = true
-                        callback(link)
-                    }
+                    // Keep the existing safety checks for invalid test assets.
+                    if (!rejectNativeLink(link)) candidates.add(link)
                 },
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Fail independently of the VIP WebView and other free hosts.
+        } catch (_: LinkageError) {
+            // Some CloudStream variants expose incompatible extractor classes.
         }
 
-        return emitted
+        val selected = NativeAudioSelection.best(candidates) ?: return false
+        callback(selected)
+        return true
     }
 
     private suspend fun probeUrl(

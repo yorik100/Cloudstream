@@ -15,6 +15,8 @@ import android.view.MotionEvent
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.Gravity
+import android.widget.Button
 import android.widget.FrameLayout
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -43,9 +45,9 @@ import org.json.JSONObject
 import kotlin.coroutines.resume
 
 /**
- * An attached, always-invisible WebView using the verified VIP DOM click flow.
- * It remains beneath CloudStream's native player, never opens a Dialog or
- * overlays playback controls, and observes media requests from the player.
+ * An attached VIP WebView using the existing VIP DOM click flow.
+ * By default its alpha is EXACTLY 0.00f and it stays below CloudStream.
+ * A user-controlled diagnostic mode can display it temporarily.
  * It does not construct signed URLs, skip timers or replay advertising calls.
  */
 internal object FrembedVipWebView {
@@ -187,11 +189,19 @@ internal object FrembedVipWebView {
      * This avoids a transparent WebView consuming taps intended for CloudStream.
      */
     private class InputIsolatedWebView(context: Context) : WebView(context) {
-        override fun dispatchTouchEvent(event: MotionEvent): Boolean = false
-        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean = false
-        override fun dispatchHoverEvent(event: MotionEvent): Boolean = false
-        override fun dispatchKeyEvent(event: KeyEvent): Boolean = false
-        override fun onCheckIsTextEditor(): Boolean = false
+        // Never leak touches to hidden WebViews. The visible diagnostic mode
+        // may receive normal human input. VIP automation uses its own method.
+        var acceptsUserInput: Boolean = false
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+            if (acceptsUserInput) super.dispatchTouchEvent(event) else false
+        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+            if (acceptsUserInput) super.dispatchGenericMotionEvent(event) else false
+        override fun dispatchHoverEvent(event: MotionEvent): Boolean =
+            if (acceptsUserInput) super.dispatchHoverEvent(event) else false
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+            if (acceptsUserInput) super.dispatchKeyEvent(event) else false
+        override fun onCheckIsTextEditor(): Boolean =
+            acceptsUserInput && super.onCheckIsTextEditor()
 
         fun dispatchAutomationTouchEvent(event: MotionEvent): Boolean =
             super.dispatchTouchEvent(event)
@@ -217,6 +227,8 @@ internal object FrembedVipWebView {
             Class.forName("android.webkit.RemoteBrowsers", false, WebView::class.java.classLoader)
         }.isSuccess
     }
+
+    fun settingsActivity(): Activity? = activity()
 
     private fun activity(): Activity? {
         foregroundActivity?.get()?.let { active ->
@@ -471,9 +483,10 @@ internal object FrembedVipWebView {
                         val handler = Handler(Looper.getMainLooper())
                         val ended = AtomicBoolean(false)
                         var browser: WebView? = null
+                        var visibleOverlay: ViewGroup? = null
                         var poll: Runnable? = null
-                        // The WebView is always attached behind CloudStream, including
-                        // VIP-only resolutions. Never move it above the native player.
+                        // Hidden mode attaches below CloudStream. Diagnostic mode
+                        // temporarily places the WebView above the UI with a close button.
                         fun disposeBrowser() {
                             poll?.let(handler::removeCallbacks)
                             val oldView = browser ?: return
@@ -485,6 +498,11 @@ internal object FrembedVipWebView {
                             runCatching {
                                 (oldView.parent as? ViewGroup)?.removeView(oldView)
                             }.onFailure { Log.w(TAG, "Détachement de la WebView VIP", it) }
+                            visibleOverlay?.let { overlay ->
+                                runCatching { (overlay.parent as? ViewGroup)?.removeView(overlay) }
+                                    .onFailure { Log.w(TAG, "Détachement de la fenêtre VIP", it) }
+                            }
+                            visibleOverlay = null
                             runCatching { oldView.destroy() }.onFailure { Log.w(TAG, "Destruction de la WebView VIP", it) }
                         }
 
@@ -527,14 +545,18 @@ internal object FrembedVipWebView {
                             }
                             val view = InputIsolatedWebView(browserContext)
                             browser = view
+                            val showBrowser = !desktopBrowser && FrembedWebViewSettings.isVisible()
                             view.apply {
-                                alpha = 0.0f
+                                alpha = if (showBrowser) 1.00f else 0.00f
                                 visibility = View.VISIBLE
-                                isFocusable = false
-                                isFocusableInTouchMode = false
-                                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                                // Physical input belongs to CloudStream, not this browser.
-                                // Automatic clicks bypass these input filters via a private method.
+                                acceptsUserInput = showBrowser
+                                isFocusable = showBrowser
+                                isFocusableInTouchMode = showBrowser
+                                isClickable = showBrowser
+                                importantForAccessibility = if (showBrowser)
+                                    View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                                else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                                // Automation taps use a separate dispatch path.
                             }
                             view.settings.apply {
                                 javaScriptEnabled = true
@@ -751,24 +773,60 @@ internal object FrembedVipWebView {
                                     return false
                                 }
                             }
-                            // A real full-size viewport keeps the website's DOM, video
-                            // loading and scripted clicks functional. alpha=0 does not
-                            // stop the WebView from running, and index 0 guarantees that
-                            // the CloudStream player and its controls stay above it.
-                            // No toolbar, foreground promotion or visibility ticker.
+                            // Keep the full-size Android viewport in both modes.
+                            // Fully transparent alpha=0.00f is intentional on request,
+                            // though certain WebView engines may throttle invisible media.
                             if (desktopBrowser) {
-                                // CS3D's RemoteBrowserHost supplies a hidden 1280x720
-                                // WebView2 page. No dialog and no Android view window.
-                                // Layout gives DOM controls a usable viewport while
-                                // their click() remains an exact JavaScript action.
                                 view.layout(0, 0, 1280, 720)
                                 Log.i(TAG, "WebView VIP WebView2 distante lancée sans fenêtre")
+                            } else if (showBrowser) {
+                                val host = parent!!
+                                val panel = FrameLayout(browserContext)
+                                visibleOverlay = panel
+                                panel.addView(view, FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                ))
+                                val closeButton = Button(browserContext).apply {
+                                    text = "Masquer la WebView VIP"
+                                    isAllCaps = false
+                                    setOnClickListener {
+                                        // Only the VIP browser is hidden. Playback discovery
+                                        // continues in the same instance and cannot consume touch.
+                                        FrembedWebViewSettings.setVisible(browserContext, false)
+                                        view.acceptsUserInput = false
+                                        view.clearFocus()
+                                        view.isFocusable = false
+                                        view.isFocusableInTouchMode = false
+                                        view.isClickable = false
+                                        view.importantForAccessibility =
+                                            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                                        view.alpha = 0.00f
+                                        (view.parent as? ViewGroup)?.removeView(view)
+                                        (panel.parent as? ViewGroup)?.removeView(panel)
+                                        visibleOverlay = null
+                                        host.addView(view, 0, FrameLayout.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ))
+                                    }
+                                }
+                                panel.addView(closeButton, FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    Gravity.TOP or Gravity.END,
+                                ))
+                                host.addView(panel, FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                ))
+                                Log.i(TAG, "WebView VIP visible en mode diagnostic")
                             } else {
                                 parent!!.addView(view, 0, FrameLayout.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                 ))
-                                Log.i(TAG, "WebView VIP toujours invisible en arrière-plan, audio isolé")
+                                Log.i(TAG, "WebView VIP opacité 0.00 et non interactive")
                             }
 
                             val installScan = """

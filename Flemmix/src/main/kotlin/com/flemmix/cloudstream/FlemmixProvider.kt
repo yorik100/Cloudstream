@@ -1331,12 +1331,21 @@ class FlemmixProvider : MainAPI() {
                         notes.add("incompatibilité ${error.javaClass.simpleName}")
                         false
                     }
+                    // A single embed may generate multiple HLS renditions and an MP4.
+                    // Probe actual audio metadata without host, name or quality rules,
+                    // and publish at most one playable candidate per embed.
+                    // This runs in the native IO job, never in the fiche WebView.
+                    val selectedNative = NativeAudioSelection.best(nativeLinks.toList().filter { link ->
+                        FlemmixNative.accepts(link.url, url) ||
+                            (FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(uri.path.orEmpty()) &&
+                                link.url.substringBefore('#') == url.substringBefore('#'))
+                    })
                     // CloudStream callbacks and progress reports are delivered
                     // from the Android main dispatcher, not from an HTTP thread.
                     withContext(Dispatchers.Main.immediate) {
                         for (track in nativeSubtitles.toList()) subtitleCallback(track)
                         var received = 0
-                        for (link in nativeLinks.toList()) {
+                        for (link in listOfNotNull(selectedNative)) {
                             val verifiedDirectMedia =
                                 FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(uri.path.orEmpty()) &&
                                 link.url.substringBefore('#') == url.substringBefore('#')
@@ -1351,6 +1360,7 @@ class FlemmixProvider : MainAPI() {
                                 this.referer = link.referer
                                 quality = link.quality
                                 headers = link.headers
+                                audioTracks = link.audioTracks
                             }
                             callbackOnce(renamed)
                             if (seenSources.size > before) received++
@@ -1860,7 +1870,7 @@ object FlemmixSearchWebViewV16 {
                 cookieManager.setAcceptCookie(true)
                 val view = WebView(activity).apply {
                     setBackgroundColor(Color.TRANSPARENT)
-                    alpha = 0.01f
+                    alpha = 0.00f
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     webViewClient = object : WebViewClient() {
@@ -1953,7 +1963,7 @@ object FlemmixSearchWebViewV16 {
                     cookieManager.setAcceptCookie(true)
                     val view = WebView(activity).apply {
                         setBackgroundColor(Color.TRANSPARENT)
-                        alpha = 0.01f
+                        alpha = 0.00f
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         webViewClient = object : WebViewClient() {
@@ -2061,7 +2071,7 @@ object FlemmixSearchWebViewV16 {
                     cookieManager.setAcceptCookie(true)
                     val view = WebView(activity).apply {
                         setBackgroundColor(Color.TRANSPARENT)
-                        alpha = 0.01f
+                        alpha = 0.00f
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         webViewClient = object : WebViewClient() {

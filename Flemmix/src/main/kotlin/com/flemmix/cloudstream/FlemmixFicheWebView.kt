@@ -593,9 +593,9 @@ internal object FlemmixFicheWebView {
                 // Always isolate real user touches in quiet mode, including
                 // after the optional visible debug panel is closed.
                 val w = InputIsolatedWebView(context).apply {
-                    // Hidden mode is behind the native UI, NOT an invisible WebView.
+                    // Hidden mode stays attached but is fully transparent.
                     setBackgroundColor(Color.WHITE)
-                    alpha = 1f
+                    alpha = if (visible) 1.00f else 0.00f
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
@@ -622,9 +622,8 @@ internal object FlemmixFicheWebView {
                     }
                 }
                 view = w
-                // An attached, full-size, opaque WebView is essential for
-                // lazy-loaded iframe requests. In quiet mode it is inserted
-                // BELOW CloudStream's content, not made transparent/offscreen.
+                // Full-size attached WebView. Hidden mode uses alpha=0.00f,
+                // which may suspend media rendering on some WebView versions.
                 val attached = if (activity != null && visible) {
                     visiblePanel = FlemmixWebViewPanel.attach(
                         activity, w, "Flemmix · fiche et lecteurs"

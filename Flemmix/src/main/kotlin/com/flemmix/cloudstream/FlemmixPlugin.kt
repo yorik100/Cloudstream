@@ -40,7 +40,7 @@ class FlemmixPlugin : Plugin() {
                         }
                     }
                     AlertDialog.Builder(activity)
-                        .setTitle("Flemmix v62 · sources VF/VOSTFR")
+                        .setTitle("Flemmix v66 · WebView opacité 0.00")
                         .setMessage(provider.playbackReport)
                         .setView(showWebView)
                         .setNeutralButton("Copier le diagnostic") { _, _ ->
