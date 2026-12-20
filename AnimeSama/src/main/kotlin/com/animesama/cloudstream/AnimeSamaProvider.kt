@@ -571,7 +571,7 @@ class AnimeSamaProvider : MainAPI() {
         } else {
             // Extractor callbacks cannot suspend. Keep the original links (quality,
             // headers and audio tracks) and check their media after extraction.
-            withTimeoutOrNull(9_000L) {
+            withTimeoutOrNull(20_000L) {
                 try {
                     loadExtractor(source, referer, subtitleCallback = { tracks.add(it) }) { links.add(it) }
                 } catch (cancelled: CancellationException) {
@@ -590,10 +590,11 @@ class AnimeSamaProvider : MainAPI() {
                 else -> continue
             }
             val mediaStatus = AnimeSamaMedia.check(app, link.url, link.referer, link.headers, format)
-            if (mediaStatus != AnimeSamaMedia.Status.VALID) {
+            if (mediaStatus == AnimeSamaMedia.Status.LIMITED) {
                 Log.i(TAG, "Validation $label : ${uri.host} média=${link.type} statut=$mediaStatus")
                 continue
             }
+            if (mediaStatus != AnimeSamaMedia.Status.VALID) Log.i(TAG, "Validation non concluante $label : $mediaStatus, candidat extracteur conservé")
             verified.add(link)
         }
         // Rank only candidates belonging to this reader. Reject confirmed
@@ -667,7 +668,7 @@ class AnimeSamaProvider : MainAPI() {
         if (created) {
             val worker = sourceScope.launch {
                 try {
-                    withTimeout(60_000L) { loadEpisodeLinks(playback, session) }
+                    withTimeout(150_000L) { loadEpisodeLinks(playback, session) }
                 } catch (_: CancellationException) {
                     // Time limit / player closed: release only the completed batch.
                 } catch (error: Exception) {

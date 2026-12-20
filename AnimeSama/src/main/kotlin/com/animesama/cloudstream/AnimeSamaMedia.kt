@@ -12,7 +12,8 @@ internal object AnimeSamaMedia {
     enum class Status { VALID, INVALID, LIMITED }
 
     fun matches(prefix: String, format: Format): Boolean {
-        val mp4 = prefix.startsWith("ftyp", 4) || prefix.startsWith("styp", 4)
+        val mp4 = prefix.startsWith("ftyp", 4) || prefix.startsWith("styp", 4) ||
+            prefix.startsWith("moov", 4) || prefix.startsWith("mdat", 4) || prefix.startsWith("free", 4)
         val text = prefix.removePrefix("\u00ef\u00bb\u00bf").trimStart()
         return when (format) {
             Format.HLS -> text.startsWith("#EXTM3U") && ("#EXT-X-" in text || "#EXTINF:" in text)

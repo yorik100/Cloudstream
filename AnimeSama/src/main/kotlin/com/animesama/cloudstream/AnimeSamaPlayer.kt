@@ -195,8 +195,12 @@ internal class AnimeSamaPlayer(
         val endpoint = absolute(body.attr("data-resolve-url"))
         val token = body.attr("data-resolve-token")
         if (endpoint != null && local(endpoint) && endpoint.rawPath == "/api/player/resolve" && token.isNotBlank()) {
-            val data = request(endpoint.toString(), frame,
-                JSONObject().put("token", token).put("force", false))?.json()
+            val data = try {
+                request(endpoint.toString(), frame, JSONObject().put("token", token).put("force", false))?.json()
+            } catch (stop: Stop) {
+                Log.w("AnimeSamaPlayer", "Résolveur indisponible : ${stop.reason}, secours conservé")
+                null
+            }
             if (data != null) {
                 for (source in candidates(data, frame).sortedBy { it.type != Type.HLS }) {
                     if (playable(source) && emit(source)) return
@@ -219,7 +223,7 @@ internal class AnimeSamaPlayer(
         val found = AtomicBoolean(false)
         var expired = false
         // Sign serially. A quota stops further requests; a rejected reader does not.
-        // Each frame has its own cookie snapshot. Slow hosts can finish independently.
+        // Complete each signed reader before signing the next; preserve session cookies.
         try {
             coroutineScope {
                 val slots = Semaphore(3)
@@ -241,8 +245,8 @@ internal class AnimeSamaPlayer(
                         slots.release()
                         continue
                     }
-                    val session = AnimeSamaPlayer(http, origin, path, page.copy(cookies = cookies.toMap()))
-                    launch {
+                    val session = this@AnimeSamaPlayer
+                    run {
                         try {
                             var accepted = 0
                             // A remote frame can fail independently of the others.
@@ -271,8 +275,8 @@ internal class AnimeSamaPlayer(
         }
         // Preserve other working readers even if one signing request expired.
         return when {
-            found.get() -> Result.PLAYED
             expired -> Result.EXPIRED
+            found.get() -> Result.PLAYED
             else -> Result.UNAVAILABLE
         }
     }
