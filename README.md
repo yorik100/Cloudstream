@@ -34,7 +34,7 @@ Note 2 : Si tu es le propriétaire de GoStrm, contacte moi sur Discord - yorik10
 - Affichage du nom et de la description des épisodes.
 - Résolution automatique du domaine actif.
 
-Note : Si tu es le propriétaire de Frembed et que tu n'es pas d'accord, contacte-moi sur Discord - yorik100 ou Telegram @yorik100GG
+Note : Si tu es le propriétaire de Frembed et que tu n'es pas d'accord sur ce que fait mon extension, contacte-moi sur Discord - yorik100 ou Telegram @yorik100GG
 
 ### Purstream
 
