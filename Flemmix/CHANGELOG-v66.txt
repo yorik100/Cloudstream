@@ -1,6 +1,0 @@
-Flemmix v66
-- WebView de fiche masquée : opacité exactement 0.00f (anciennement 1.00f), toujours attachée et non interactive.
-- WebView de fiche affichée : opacité 1.00f. Le bouton Masquer repasse à 0.00f.
-- WebView de recherche et catalogue : ancienne opacité 0.01f remplacée par 0.00f.
-- Extraction native et logique de récupération des lecteurs identiques à la v65.
-- Attention : une WebView totalement transparente peut être bridée par Android.

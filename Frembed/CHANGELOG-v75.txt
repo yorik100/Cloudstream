@@ -1,7 +1,0 @@
-Frembed v75
-- Paramètre persistant "Afficher la WebView VIP (diagnostic)", désactivé par défaut.
-- En mode masqué : opacité exactement 0.00f (déjà 0.0f en v74), WebView non interactive.
-- En mode visible : opacité 1.00f, WebView interactive et bouton Masquer.
-- Bouton Masquer : revient à 0.00f sans interrompre la récupération VIP.
-- Nettoyage du panneau visible en fin de session et lors d'une annulation.
-- Aucun changement des règles de récupération VIP ni de lecture native.

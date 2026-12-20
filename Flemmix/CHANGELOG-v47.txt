@@ -1,1 +1,0 @@
-v47 : identification de la classe concrète, journalisation des exceptions réseau de secours. Aucun changement des mécanismes de résolution ou des protections. Fire reste désactivé. Compilation Android et lecture non testées.
