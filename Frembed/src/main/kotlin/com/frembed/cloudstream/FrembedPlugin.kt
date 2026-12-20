@@ -1,10 +1,7 @@
 package com.frembed.cloudstream
 
-import android.content.Context
-import android.content.ContextWrapper
-import android.app.Activity
 import android.app.AlertDialog
-import android.widget.CheckBox
+import android.content.Context
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 import kotlinx.coroutines.CoroutineScope
@@ -17,42 +14,35 @@ class FrembedPlugin : Plugin() {
     private val discoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun load(context: Context) {
-        FrembedVipWebView.init(context)
         FrembedWebViewSettings.init(context)
+        FrembedVipWebView.init(context)
         val provider = FrembedProvider()
         registerMainAPI(provider)
+
         openSettings = { screen ->
-            // Same CloudStream settings entry point used by Flemmix.
-            fun activityFrom(context: Context?): Activity? {
-                var current = context
-                val seen = HashSet<Context>()
-                while (current != null && seen.add(current)) {
-                    when (current) {
-                        is Activity -> return current
-                        is ContextWrapper -> current = current.baseContext
-                        else -> return null
-                    }
-                }
-                return null
-            }
-            val activity = activityFrom(screen) ?: FrembedVipWebView.settingsActivity()
+            val activity = FrembedWebViewSettings.currentActivity(screen)
+                ?: FrembedWebViewSettings.currentActivity()
             activity?.runOnUiThread {
                 if (!activity.isFinishing && !activity.isDestroyed) {
-                    val checkbox = CheckBox(activity).apply {
-                        text = "Afficher la WebView VIP (diagnostic)"
-                        isChecked = FrembedWebViewSettings.isVisible()
-                        val padding = (16 * resources.displayMetrics.density).toInt()
-                        setPadding(padding, padding / 2, padding, padding / 2)
-                        setOnCheckedChangeListener { _, checked ->
-                            FrembedWebViewSettings.setVisible(activity, checked)
-                        }
-                    }
+                    val checked = booleanArrayOf(
+                        FrembedWebViewSettings.isVipEnabled(),
+                        FrembedWebViewSettings.isVisible(),
+                    )
                     AlertDialog.Builder(activity)
-                        .setTitle("Frembed · WebView VIP")
-                        .setMessage("Le réglage s'applique à la prochaine récupération VIP. " +
-                            "Désactivé : WebView à opacité 0.00, non interactive. " +
-                            "Activé : WebView visible avec bouton Masquer.")
-                        .setView(checkbox)
+                        .setTitle("Frembed")
+                        .setMultiChoiceItems(
+                            arrayOf(
+                                "Activer le lecteur VIP",
+                                "Afficher la WebView VIP pendant la résolution",
+                            ),
+                            checked,
+                        ) { _, which, enabled ->
+                            checked[which] = enabled
+                            when (which) {
+                                0 -> FrembedWebViewSettings.setVipEnabled(enabled)
+                                1 -> FrembedWebViewSettings.setVisible(enabled)
+                            }
+                        }
                         .setPositiveButton("Fermer", null)
                         .show()
                 }

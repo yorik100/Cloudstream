@@ -18,10 +18,10 @@ internal object NativeAudioSelection {
     enum class Audio { PRESENT, ABSENT, UNKNOWN }
     data class MediaInfo(val audio: Audio, val master: Boolean = false)
 
-    /** Keep a single source per player/embed, without dropping another embed or another language. */
-    suspend fun best(links: List<ExtractorLink>): ExtractorLink? {
+    /** Ordered candidates for one published reader. Do not mix reader ranks. */
+    suspend fun ranked(links: List<ExtractorLink>): List<ExtractorLink> {
         val unique = links.distinctBy { Triple(it.url.substringBefore('#'), it.type, it.referer) }
-        if (unique.isEmpty()) return null
+        if (unique.isEmpty()) return emptyList()
         val evaluated = unique.map { link ->
             val info = try {
                 withTimeoutOrNull(3_500L) { inspect(link) } ?: MediaInfo(Audio.UNKNOWN)
@@ -34,15 +34,18 @@ internal object NativeAudioSelection {
         }
         // Never publish a demonstrably silent video even if it is the only candidate.
         val viable = evaluated.filter { (_, media) -> media.audio != Audio.ABSENT }
-        if (viable.isEmpty()) return null
+        if (viable.isEmpty()) return emptyList()
         // Confirmed audio > not-inspectable; adaptive master preferred when audio is equally likely.
-        return viable.maxWithOrNull(compareBy<Pair<ExtractorLink, MediaInfo>>(
-            { if (it.second.audio == Audio.PRESENT) 100 else 0 },
-            { if (it.second.master) 20 else 0 },
-            { if (it.first.audioTracks.isNotEmpty()) 10 else 0 },
-            { if (it.first.type == ExtractorLinkType.M3U8) 1 else 0 },
-        ))?.first
+        return viable.sortedWith(
+            compareByDescending<Pair<ExtractorLink, MediaInfo>> { it.second.audio == Audio.PRESENT }
+                .thenByDescending { it.second.master }
+                .thenByDescending { it.first.audioTracks.isNotEmpty() }
+                .thenByDescending { it.first.type == ExtractorLinkType.M3U8 },
+        ).map { it.first }
     }
+
+    /** One winning candidate per reader, retaining fallback when callback rejects it. */
+    suspend fun best(links: List<ExtractorLink>): ExtractorLink? = ranked(links).firstOrNull()
 
     private suspend fun inspect(link: ExtractorLink): MediaInfo {
         if (link.audioTracks.isNotEmpty()) return MediaInfo(Audio.PRESENT)

@@ -1547,10 +1547,6 @@ class FrembedProvider : MainAPI() {
     }
 
     private fun rejectNativeLink(link: ExtractorLink): Boolean {
-        // Never filter by host name, extractor label or hard-coded quality.
-        // NativeAudioSelection inspects the actual media and chooses one candidate
-        // for each player, rejecting only demonstrably silent renditions.
-
         // Reject unvalidated Uqload links returned by generic extractors.
         // The dedicated resolver emits validated media directly.
         if (FrembedUqloadMediaPolicy.isUqloadName(link.source) || FrembedUqloadMediaPolicy.isUqloadName(link.name) ||
@@ -1629,27 +1625,21 @@ class FrembedProvider : MainAPI() {
 
             if (!matchesHost) continue
 
-            val candidates = mutableListOf<ExtractorLink>()
-            try {
+            val candidates = ArrayList<ExtractorLink>()
+
+            runCatching {
                 extractor.getUrl(
                     url = url,
                     referer = null,
                     subtitleCallback = subtitleCallback,
                     callback = { link ->
-                        if (!rejectNativeLink(link)) candidates.add(link)
+                        if (!rejectNativeLink(link)) candidates += link
                     },
                 )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // Try another registered extractor if this one failed.
-            } catch (_: LinkageError) {
-                // An incompatible optional extractor must not crash all sources.
             }
 
-            val selected = NativeAudioSelection.best(candidates)
-            if (selected != null) {
-                callback(selected)
+            NativeAudioSelection.best(candidates)?.let {
+                callback(it)
                 return true
             }
         }
@@ -1664,23 +1654,19 @@ class FrembedProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         if (FrembedUqloadMediaPolicy.isUqloadUrl(url)) return false
-        val candidates = mutableListOf<ExtractorLink>()
-        try {
+        val candidates = ArrayList<ExtractorLink>()
+
+        runCatching {
             loadExtractor(
                 url = url,
                 referer = referer,
                 subtitleCallback = subtitleCallback,
                 callback = { link ->
-                    // Keep the existing safety checks for invalid test assets.
-                    if (!rejectNativeLink(link)) candidates.add(link)
+                    // Some player pages expose a short placeholder/test asset.
+                    // Never forward that asset to CloudStream as a real source.
+                    if (!rejectNativeLink(link)) candidates += link
                 },
             )
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            // Fail independently of the VIP WebView and other free hosts.
-        } catch (_: LinkageError) {
-            // Some CloudStream variants expose incompatible extractor classes.
         }
 
         val selected = NativeAudioSelection.best(candidates) ?: return false
@@ -1921,6 +1907,10 @@ class FrembedProvider : MainAPI() {
         // The free resolver remains independent and runs concurrently.
         val vipJob = async {
             try {
+                if (!FrembedWebViewSettings.isVipEnabled()) {
+                    Log.i(LOG_TAG, "Lecteur VIP désactivé dans les réglages : résolution VIP ignorée")
+                    return@async false
+                }
                 val siteVip = when (request.players.vip) {
                     true -> true
                     false -> false

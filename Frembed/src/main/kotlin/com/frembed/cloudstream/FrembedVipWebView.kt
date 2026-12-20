@@ -45,14 +45,17 @@ import org.json.JSONObject
 import kotlin.coroutines.resume
 
 /**
- * An attached VIP WebView using the existing VIP DOM click flow.
- * By default its alpha is EXACTLY 0.00f and it stays below CloudStream.
- * A user-controlled diagnostic mode can display it temporarily.
- * It does not construct signed URLs, skip timers or replay advertising calls.
+ * An attached, always-invisible WebView using the verified VIP DOM click flow.
+ * It remains beneath CloudStream's native player, never opens a Dialog or
+ * overlays playback controls, and observes media requests from the player.
+ * It does not construct signed URLs or skip timers. When Frembed requires its
+ * own VIP unlock window, it follows the site's real buttons in one secondary
+ * same-site WebView while keeping the original title WebView alive. Any further
+ * window.open() from that unlock page is refused.
  */
 internal object FrembedVipWebView {
     private const val TAG = "FrembedVIP"
-    private const val TIMEOUT_MS = 110_000L
+    private const val TIMEOUT_MS = 150_000L
     // A temporary missing Activity or a transient React page is not proof
     // that the selected episode has no VIP source. Keep a bounded, real retry
     // budget instead of returning "no links" after 2-3 immediate failures.
@@ -75,7 +78,7 @@ internal object FrembedVipWebView {
 
     private enum class Stage(val waitMs: Long) {
         OPENING(25_000), EPISODE_LIST(30_000), EPISODE_SELECTED(25_000),
-        VIP(25_000), LINK(30_000), PLAY(35_000), PLAYER(35_000), PLAYING(45_000)
+        VIP(25_000), LINK(55_000), PLAY(40_000), PLAYER(35_000), PLAYING(45_000)
     }
 
     /** Main-thread timing state for one page, using SystemClock.uptimeMillis(). */
@@ -189,19 +192,11 @@ internal object FrembedVipWebView {
      * This avoids a transparent WebView consuming taps intended for CloudStream.
      */
     private class InputIsolatedWebView(context: Context) : WebView(context) {
-        // Never leak touches to hidden WebViews. The visible diagnostic mode
-        // may receive normal human input. VIP automation uses its own method.
-        var acceptsUserInput: Boolean = false
-        override fun dispatchTouchEvent(event: MotionEvent): Boolean =
-            if (acceptsUserInput) super.dispatchTouchEvent(event) else false
-        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
-            if (acceptsUserInput) super.dispatchGenericMotionEvent(event) else false
-        override fun dispatchHoverEvent(event: MotionEvent): Boolean =
-            if (acceptsUserInput) super.dispatchHoverEvent(event) else false
-        override fun dispatchKeyEvent(event: KeyEvent): Boolean =
-            if (acceptsUserInput) super.dispatchKeyEvent(event) else false
-        override fun onCheckIsTextEditor(): Boolean =
-            acceptsUserInput && super.onCheckIsTextEditor()
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean = false
+        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean = false
+        override fun dispatchHoverEvent(event: MotionEvent): Boolean = false
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean = false
+        override fun onCheckIsTextEditor(): Boolean = false
 
         fun dispatchAutomationTouchEvent(event: MotionEvent): Boolean =
             super.dispatchTouchEvent(event)
@@ -227,8 +222,6 @@ internal object FrembedVipWebView {
             Class.forName("android.webkit.RemoteBrowsers", false, WebView::class.java.classLoader)
         }.isSuccess
     }
-
-    fun settingsActivity(): Activity? = activity()
 
     private fun activity(): Activity? {
         foregroundActivity?.get()?.let { active ->
@@ -483,12 +476,37 @@ internal object FrembedVipWebView {
                         val handler = Handler(Looper.getMainLooper())
                         val ended = AtomicBoolean(false)
                         var browser: WebView? = null
-                        var visibleOverlay: ViewGroup? = null
                         var poll: Runnable? = null
-                        // Hidden mode attaches below CloudStream. Diagnostic mode
-                        // temporarily places the WebView above the UI with a close button.
+                        var unlockBrowser: WebView? = null
+                        var unlockPoll: Runnable? = null
+                        var hideButton: Button? = null
+                        var unlockCompleted = false
+                        var unlockClickAttempts = 0
+                        var lastUnlockClickAt = 0L
+
+                        fun destroyChild(child: WebView?) {
+                            if (child == null) return
+                            runCatching {
+                                child.stopLoading()
+                                child.onPause()
+                            }
+                            runCatching { (child.parent as? ViewGroup)?.removeView(child) }
+                            runCatching { child.destroy() }
+                            if (unlockBrowser === child) unlockBrowser = null
+                        }
+                        // The WebView is always attached behind CloudStream, including
+                        // VIP-only resolutions. Never move it above the native player.
                         fun disposeBrowser() {
                             poll?.let(handler::removeCallbacks)
+                            unlockPoll?.let(handler::removeCallbacks)
+                            unlockPoll = null
+                            hideButton?.let { button ->
+                                runCatching { (button.parent as? ViewGroup)?.removeView(button) }
+                            }
+                            hideButton = null
+                            val unlock = unlockBrowser
+                            unlockBrowser = null
+                            destroyChild(unlock)
                             val oldView = browser ?: return
                             browser = null
                             runCatching {
@@ -498,11 +516,6 @@ internal object FrembedVipWebView {
                             runCatching {
                                 (oldView.parent as? ViewGroup)?.removeView(oldView)
                             }.onFailure { Log.w(TAG, "Détachement de la WebView VIP", it) }
-                            visibleOverlay?.let { overlay ->
-                                runCatching { (overlay.parent as? ViewGroup)?.removeView(overlay) }
-                                    .onFailure { Log.w(TAG, "Détachement de la fenêtre VIP", it) }
-                            }
-                            visibleOverlay = null
                             runCatching { oldView.destroy() }.onFailure { Log.w(TAG, "Destruction de la WebView VIP", it) }
                         }
 
@@ -545,25 +558,22 @@ internal object FrembedVipWebView {
                             }
                             val view = InputIsolatedWebView(browserContext)
                             browser = view
-                            val showBrowser = !desktopBrowser && FrembedWebViewSettings.isVisible()
+                            val showWebView = FrembedWebViewSettings.isVisible()
                             view.apply {
-                                alpha = if (showBrowser) 1.00f else 0.00f
+                                alpha = if (showWebView) 1.0f else 0.0f
                                 visibility = View.VISIBLE
-                                acceptsUserInput = showBrowser
-                                isFocusable = showBrowser
-                                isFocusableInTouchMode = showBrowser
-                                isClickable = showBrowser
-                                importantForAccessibility = if (showBrowser)
-                                    View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-                                else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                                // Automation taps use a separate dispatch path.
+                                isFocusable = false
+                                isFocusableInTouchMode = false
+                                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                                // Physical input belongs to CloudStream, not this browser.
+                                // Automatic clicks bypass these input filters via a private method.
                             }
                             view.settings.apply {
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
                                 loadsImagesAutomatically = true
                                 mediaPlaybackRequiresUserGesture = false
-                                javaScriptCanOpenWindowsAutomatically = false
+                                javaScriptCanOpenWindowsAutomatically = true
                                 setSupportMultipleWindows(true)
                                 cacheMode = WebSettings.LOAD_DEFAULT
                             }
@@ -763,70 +773,239 @@ internal object FrembedVipWebView {
                                     }
                                 }
                             }
-                            view.webChromeClient = object : WebChromeClient() {
-                                override fun onCreateWindow(
-                                    view: WebView?, isDialog: Boolean,
-                                    isUserGesture: Boolean, resultMsg: Message?,
-                                ): Boolean {
-                                    // Do not navigate away from the real VIP player
-                                    // when an unrelated pop-up window is requested.
-                                    return false
-                                }
-                            }
-                            // Keep the full-size Android viewport in both modes.
-                            // Fully transparent alpha=0.00f is intentional on request,
-                            // though certain WebView engines may throttle invisible media.
-                            if (desktopBrowser) {
-                                view.layout(0, 0, 1280, 720)
-                                Log.i(TAG, "WebView VIP WebView2 distante lancée sans fenêtre")
-                            } else if (showBrowser) {
-                                val host = parent!!
-                                val panel = FrameLayout(browserContext)
-                                visibleOverlay = panel
-                                panel.addView(view, FrameLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                ))
-                                val closeButton = Button(browserContext).apply {
-                                    text = "Masquer la WebView VIP"
-                                    isAllCaps = false
-                                    setOnClickListener {
-                                        // Only the VIP browser is hidden. Playback discovery
-                                        // continues in the same instance and cannot consume touch.
-                                        FrembedWebViewSettings.setVisible(browserContext, false)
-                                        view.acceptsUserInput = false
-                                        view.clearFocus()
-                                        view.isFocusable = false
-                                        view.isFocusableInTouchMode = false
-                                        view.isClickable = false
-                                        view.importantForAccessibility =
-                                            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                                        view.alpha = 0.00f
-                                        (view.parent as? ViewGroup)?.removeView(view)
-                                        (panel.parent as? ViewGroup)?.removeView(panel)
-                                        visibleOverlay = null
-                                        host.addView(view, 0, FrameLayout.LayoutParams(
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ))
+                            fun attachHiddenWindow(child: WebView) {
+                                if (desktopBrowser) {
+                                    child.layout(0, 0, 1280, 720)
+                                } else {
+                                    val layout = FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    )
+                                    val button = hideButton
+                                    if (FrembedWebViewSettings.isVisible() && button?.parent === parent) {
+                                        parent!!.addView(child, parent!!.indexOfChild(button).coerceAtLeast(0), layout)
+                                    } else {
+                                        parent!!.addView(child, 0, layout)
                                     }
                                 }
-                                panel.addView(closeButton, FrameLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                                    Gravity.TOP or Gravity.END,
-                                ))
-                                host.addView(panel, FrameLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                ))
-                                Log.i(TAG, "WebView VIP visible en mode diagnostic")
+                            }
+
+                            fun configureChildWindow(child: WebView) {
+                                child.apply {
+                                    alpha = if (FrembedWebViewSettings.isVisible()) 1.0f else 0.0f
+                                    visibility = View.VISIBLE
+                                    isFocusable = false
+                                    isFocusableInTouchMode = false
+                                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                                }
+                                child.settings.apply {
+                                    javaScriptEnabled = true
+                                    domStorageEnabled = true
+                                    loadsImagesAutomatically = true
+                                    mediaPlaybackRequiresUserGesture = false
+                                    javaScriptCanOpenWindowsAutomatically = true
+                                    setSupportMultipleWindows(true)
+                                    cacheMode = WebSettings.LOAD_DEFAULT
+                                }
+                                CookieManager.getInstance().apply {
+                                    setAcceptCookie(true)
+                                    setAcceptThirdPartyCookies(child, true)
+                                }
+                                if (!desktopBrowser) runCatching {
+                                    if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
+                                        WebViewCompat.setAudioMuted(child, true)
+                                    }
+                                    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                                        WebViewCompat.addDocumentStartJavaScript(child, muteMediaScript, setOf("*"))
+                                    }
+                                }
+                            }
+
+                            fun finishUnlockFlow(popup: WebView) {
+                                if (unlockCompleted || unlockBrowser !== popup) return
+                                unlockCompleted = true
+                                unlockPoll?.let(handler::removeCallbacks)
+                                unlockPoll = null
+                                Log.i(TAG, "VIP pubs terminées, fermeture de l'onglet secondaire")
+                                handler.postDelayed({
+                                    destroyChild(popup)
+                                    vipPhase = 2
+                                    awaitingPhase = -1
+                                    phaseAttemptCount = 0
+                                    pendingNextSignature = ""
+                                    deadline.advance(Stage.PLAY, SystemClock.uptimeMillis())
+                                    view.evaluateJavascript(
+                                        "window.dispatchEvent(new Event('focus'));" +
+                                            "document.dispatchEvent(new Event('visibilitychange'));",
+                                        null,
+                                    )
+                                    poll?.let { current ->
+                                        handler.removeCallbacks(current)
+                                        handler.post(current)
+                                    }
+                                }, 250L)
+                            }
+
+                            fun startUnlockScanner(popup: WebView) {
+                                unlockPoll?.let(handler::removeCallbacks)
+                                val scanner = object : Runnable {
+                                    override fun run() {
+                                        if (ended.get() || unlockBrowser !== popup || unlockCompleted) return
+                                        val now = SystemClock.uptimeMillis()
+                                        val allowClick = unlockClickAttempts < 8 && now - lastUnlockClickAt >= 1_500L
+                                        val script = """
+                                            (() => {
+                                              const norm=s=>String(s||'').normalize('NFD')
+                                                .replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/\s+/g,' ');
+                                              const controls=[...document.querySelectorAll('button,[role="button"],a')];
+                                              const visible=e=>{const r=e.getBoundingClientRect();const s=getComputedStyle(e);
+                                                return r.width>4&&r.height>4&&s.display!=='none'&&s.visibility!=='hidden'&&!e.disabled;};
+                                              const close=controls.find(e=>visible(e)&&norm(e.textContent).includes('fermer cet onglet'));
+                                              if(close){
+                                                return JSON.stringify({state:'done',label:norm(close.textContent)});
+                                              }
+                                              const unlock=controls.find(e=>{
+                                                const t=norm(e.textContent);
+                                                return visible(e)&&(t.includes('voir la pub et debloquer')||
+                                                  t.includes('voir une publicite')||t.includes('voir la publicite'));
+                                              });
+                                              if(!unlock) return JSON.stringify({state:'waiting'});
+                                              const text=norm(unlock.textContent);
+                                              const m=text.match(/(\d+)\s*\/\s*3/);
+                                              if(${allowClick}){
+                                                try{unlock.click();return JSON.stringify({state:'clicked',progress:m?Number(m[1]):-1,label:text});}
+                                                catch(_){return JSON.stringify({state:'click_error',progress:m?Number(m[1]):-1,label:text});}
+                                              }
+                                              return JSON.stringify({state:'ready',progress:m?Number(m[1]):-1,label:text});
+                                            })()
+                                        """.trimIndent()
+                                        popup.evaluateJavascript(script) { raw ->
+                                            if (ended.get() || unlockBrowser !== popup || unlockCompleted) return@evaluateJavascript
+                                            val result = runCatching {
+                                                val decoded = JSONTokener(raw).nextValue() as? String ?: raw
+                                                JSONTokener(decoded).nextValue() as? JSONObject
+                                            }.getOrNull()
+                                            when (result?.optString("state")) {
+                                                "done" -> finishUnlockFlow(popup)
+                                                "clicked" -> {
+                                                    unlockClickAttempts++
+                                                    lastUnlockClickAt = SystemClock.uptimeMillis()
+                                                    Log.i(TAG, "VIP pub clic $unlockClickAttempts/8 progression=${result.optInt("progress", -1)}/3")
+                                                }
+                                            }
+                                        }
+                                        if (!unlockCompleted && unlockBrowser === popup) {
+                                            handler.postDelayed(this, 350L)
+                                        }
+                                    }
+                                }
+                                unlockPoll = scanner
+                                handler.post(scanner)
+                            }
+
+                            view.webChromeClient = object : WebChromeClient() {
+                                override fun onCreateWindow(
+                                    source: WebView?, isDialog: Boolean,
+                                    isUserGesture: Boolean, resultMsg: Message?,
+                                ): Boolean {
+                                    val message = resultMsg ?: return false
+                                    val transport = message.obj as? WebView.WebViewTransport ?: return false
+                                    if (ended.get()) return false
+                                    if (unlockBrowser != null) return false
+                                    val popup = InputIsolatedWebView(browserContext)
+                                    unlockBrowser = popup
+                                    unlockCompleted = false
+                                    unlockClickAttempts = 0
+                                    lastUnlockClickAt = 0L
+                                    configureChildWindow(popup)
+                                    val mainSiteHost = Uri.parse(pageUrl).host.orEmpty()
+                                    popup.webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(
+                                            child: WebView?, childRequest: WebResourceRequest?,
+                                        ): Boolean {
+                                            val uri = childRequest?.url ?: return false
+                                            val scheme = uri.scheme?.lowercase().orEmpty()
+                                            if (scheme == "about" || scheme == "javascript") return false
+                                            if (scheme != "http" && scheme != "https") {
+                                                Log.i(TAG, "Navigation onglet VIP bloquée schéma=$scheme")
+                                                return true
+                                            }
+                                            if (childRequest.isForMainFrame &&
+                                                !uri.host.orEmpty().equals(mainSiteHost, ignoreCase = true)) {
+                                                Log.i(TAG, "Navigation onglet VIP hors site bloquée host=${uri.host} attendu=$mainSiteHost")
+                                                return true
+                                            }
+                                            return false
+                                        }
+
+                                        override fun onPageFinished(view: WebView?, url: String?) {
+                                            super.onPageFinished(view, url)
+                                            view?.evaluateJavascript(muteMediaScript, null)
+                                            Log.i(TAG, "Onglet VIP secondaire chargé host=${runCatching { Uri.parse(url).host }.getOrNull()}")
+                                            if (view != null) startUnlockScanner(view)
+                                        }
+                                    }
+                                    popup.webChromeClient = object : WebChromeClient() {
+                                        override fun onCreateWindow(
+                                            view: WebView?, isDialog: Boolean, isUserGesture: Boolean, childMsg: Message?,
+                                        ): Boolean {
+                                            Log.i(TAG, "Nouvelle fenêtre refusée depuis l'onglet de déverrouillage VIP")
+                                            return false
+                                        }
+
+                                        override fun onCloseWindow(window: WebView?) {
+                                            handler.post { destroyChild(window ?: popup) }
+                                        }
+                                    }
+                                    attachHiddenWindow(popup)
+                                    transport.setWebView(popup)
+                                    message.sendToTarget()
+                                    Log.i(TAG, "Nouvel onglet VIP ouvert sans fermer la WebView du film")
+                                    startUnlockScanner(popup)
+                                    return true
+                                }
+                            }
+                            // A real full-size viewport keeps the website's DOM, video
+                            // loading and scripted clicks functional. alpha=0 does not
+                            // stop the WebView from running, and index 0 guarantees that
+                            // the CloudStream player and its controls stay above it.
+                            // No toolbar, foreground promotion or visibility ticker.
+                            if (desktopBrowser) {
+                                // CS3D's RemoteBrowserHost supplies a hidden 1280x720
+                                // WebView2 page. No dialog and no Android view window.
+                                // Layout gives DOM controls a usable viewport while
+                                // their click() remains an exact JavaScript action.
+                                view.layout(0, 0, 1280, 720)
+                                Log.i(TAG, "WebView VIP WebView2 distante lancée sans fenêtre")
                             } else {
-                                parent!!.addView(view, 0, FrameLayout.LayoutParams(
+                                val layout = FrameLayout.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT,
-                                ))
-                                Log.i(TAG, "WebView VIP opacité 0.00 et non interactive")
+                                )
+                                if (showWebView) {
+                                    parent!!.addView(view, layout)
+                                    val button = Button(browserContext).apply {
+                                        text = "Masquer"
+                                        setOnClickListener {
+                                            FrembedWebViewSettings.setVisible(false)
+                                            view.alpha = 0.0f
+                                            unlockBrowser?.alpha = 0.0f
+                                            runCatching { (parent as? ViewGroup)?.removeView(this) }
+                                            hideButton = null
+                                            Log.i(TAG, "WebView VIP masquée par l'utilisateur")
+                                        }
+                                    }
+                                    hideButton = button
+                                    parent!!.addView(button, FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                                        Gravity.TOP or Gravity.END,
+                                    ))
+                                    Log.i(TAG, "WebView VIP visible pour diagnostic, toucher désactivé")
+                                } else {
+                                    parent!!.addView(view, 0, layout)
+                                    Log.i(TAG, "WebView VIP toujours invisible en arrière-plan, audio isolé")
+                                }
                             }
 
                             val installScan = """
@@ -1104,7 +1283,9 @@ internal object FrembedVipWebView {
                                   const findVip=()=>findControl(x=>/^(lecteur vip|vip)$/.test(x.t)) ||
                                     findControl(x=>x.t==='lancer le lecteur vip' ||
                                       normalize(x.e.getAttribute('aria-label'))==='lancer le lecteur vip');
-                                  const isPubLabel = t => /^(?:pub(?:licite)?(?:\s*\d+)?|voir(?:\s+une)?\s+pub(?:licite)?|regarder(?:\s+une)?\s+pub(?:licite)?|continuer\s+pour\s+le\s+lien)$/.test(t);
+                                  const isPubLabel = t => t.includes('voir une publicite') ||
+                                    t.includes('voir la publicite') ||
+                                    /^(?:pub(?:licite)?(?:\s*\d+)?|regarder(?:\s+une)?\s+pub(?:licite)?|continuer\s+pour\s+le\s+lien)$/.test(t);
                                   const findInter=()=>findControl(x=>isPubLabel(x.t)) ||
                                     findControl(x=>x.t==='clique pour le lien' && controlId(x.e)!==previousLinkId) ||
                                     findControl(x=>x.t==='clique pour le lien');
@@ -1193,7 +1374,8 @@ internal object FrembedVipWebView {
                                 val minClickDelay = if (phaseAttemptCount == 0) NEW_CONTROL_DELAY_MS else
                                     if (vipPhase == 2) RETRY_FINAL_MS else RETRY_VIP_MS
                                 val maxClickAttempts = if (vipPhase == 2) 4 else 8
-                                val allowVipClick = phaseAttemptCount < maxClickAttempts &&
+                                val popupBusy = vipPhase == 1 && (unlockBrowser != null || unlockCompleted)
+                                val allowVipClick = !popupBusy && phaseAttemptCount < maxClickAttempts &&
                                     SystemClock.uptimeMillis() - lastTapAt >= minClickDelay
                                 // Try exact-element DOM clicks first. Only use native screen
                                 // coordinates if two DOM attempts did not advance the stage.
@@ -1324,6 +1506,7 @@ internal object FrembedVipWebView {
                                         // deadline, not immediately tear down a loading WebView.
                                         // A playing video is probed above on every scan.
                                         if (nextConfirmed && awaitingPhase == vipPhase && vipPhase in 0..1 &&
+                                            (vipPhase != 1 || unlockCompleted) &&
                                             episodeLocked && episodeConfirmed.get()) {
                                             val done = vipPhase
                                             deadline.advance(if (done == 0) Stage.LINK else Stage.PLAY, now)
