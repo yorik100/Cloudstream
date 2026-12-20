@@ -357,28 +357,19 @@ class AnimeSamaProvider : MainAPI() {
         // readers 2/3. On some published seasons the remaining epsN arrays are
         // provided by a separate same-origin script. v17 skipped these scripts
         // as soon as the inline HTML exposed one valid reader.
-        val scriptUrls = Jsoup.parse(html, "$url/").select("script[src]")
-            .mapNotNull { element -> element.absUrl("src").takeIf(String::isNotBlank) }
-            .filter { candidate ->
-                val uri = runCatching { URI(candidate) }.getOrNull() ?: return@filter false
-                val target = uri.path.orEmpty()
-                val namedReaderScript = Regex(
-                    """(?:episodes?|lecteurs?|players?|videos?|saisons?)(?:[-._][^/]*)?\.js$""",
-                    RegexOption.IGNORE_CASE,
-                ).containsMatchIn(target)
-                val seasonScript = target.startsWith("$pagePath/") && target.endsWith(".js", true)
-                uri.host.equals(URI(origin).host, true) && uri.scheme == "https" &&
-                    (namedReaderScript || seasonScript)
-            }.distinct().take(8)
+        // A season can publish eps2/eps3 in a JS file with an unrelated name
+        // (e.g. a hashed /assets file). Do not rely on filename keywords.
+        // Same-origin HTTPS scripts only; no third-party, inline or dynamic JS.
+        val scriptUrls = AnimeSamaParser.seasonScriptUrls(html, origin, pagePath)
         if (scriptUrls.isNotEmpty()) {
             // Fetch in parallel with a small limit: a slow auxiliary script
             // must not consume the entire 60-second reader resolution budget.
             val scriptBodies = coroutineScope {
-                val slots = Semaphore(3)
+                val slots = Semaphore(4)
                 scriptUrls.map { scriptUrl ->
                     async {
                         slots.withPermit {
-                            withTimeoutOrNull(8_000L) { getHtml(scriptUrl, "$url/") }
+                            withTimeoutOrNull(6_000L) { getHtml(scriptUrl, "$url/") }
                         }
                     }
                 }.awaitAll()
@@ -631,13 +622,8 @@ class AnimeSamaProvider : MainAPI() {
         rank: Int, source: AnimeSamaPlayer.Source,
         subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Boolean,
     ): Boolean {
-        // Keep published reader numbers, but give each real alternative a
-        // different selectable label rather than collapsing them by rank.
-        val label = when {
-            source.backup -> "Lecteur $rank · Secours"
-            source.variant > 1 -> "Lecteur $rank · Secours ${source.variant - 1}"
-            else -> "Lecteur $rank"
-        }
+        // The backup is a candidate for this reader, not another reader.
+        val label = "Lecteur $rank"
         val type = when (source.type) {
             AnimeSamaPlayer.Type.EMBED ->
                 return emitSource(source.url, label, source.referer, subtitleCallback, callback)
@@ -748,9 +734,9 @@ class AnimeSamaProvider : MainAPI() {
         if (page.players.getOrNull(playback.episodeIndex)?.any { it.signed } == true) {
             for (attempt in 0..1) {
                 val player = AnimeSamaPlayer(app, origin, playback.page, page)
-                // All validated alternatives from a signed reader are selectable.
-                // The session deduplicates URLs, not published reader numbers.
-                when (player.play(playback.episodeIndex, onePerReader = false) { rank, source ->
+                // Exactly one playable source per published reader, but try
+                // every signed reader independently, including 2 and 3.
+                when (player.play(playback.episodeIndex, skip = session.acceptedRanks()) { rank, source ->
                     emitSigned(rank, source, safeSubtitle, forReader(rank))
                 }.also { state -> Log.i(TAG, "Résolution lecteurs signés : $state " +
                     "rangsAcceptés=${session.acceptedRanks().sorted()}") }) {

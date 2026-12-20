@@ -185,6 +185,24 @@ internal object AnimeSamaParser {
         return Work(title, description, poster, year, AnimeSamaCatalog.classify(entries))
     }
 
+    /** Published season scripts may use arbitrary hashed filenames.
+     * Only return HTTPS scripts that belong to this site's own origin.
+     * Keep page order and bound the fetch list to avoid long waits.
+     */
+    internal fun seasonScriptUrls(html: String, origin: String, pagePath: String): List<String> {
+        val site = runCatching { URI(origin) }.getOrNull() ?: return emptyList()
+        return Jsoup.parse(html, "$origin$pagePath/").select("script[src]")
+            .mapNotNull { el ->
+                val url = el.absUrl("src")
+                val u = runCatching { URI(url) }.getOrNull() ?: return@mapNotNull null
+                url.takeIf {
+                    u.scheme.equals("https", true) && u.host.equals(site.host, true) &&
+                        u.port in listOf(-1, 443) && u.userInfo == null &&
+                        u.rawPath.orEmpty().endsWith(".js", true)
+                }
+            }.distinct().take(16)
+    }
+
     /** Keep indices aligned with epsN, including slots without a reader. */
     fun withPageDetails(page: SeasonPage, html: String, origin: String, pagePath: String): SeasonPage {
         val doc = Jsoup.parse(html, "$origin$pagePath/")
@@ -253,14 +271,22 @@ internal object AnimeSamaParser {
             .find(html)?.groupValues?.getOrNull(1) ?: fallbackToken
         val metadata = Regex("""\b(?:var|const|let)\s+epsMeta\s*=\s*(\{[\s\S]*?\})\s*;""")
             .find(html)?.groupValues?.getOrNull(1)?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val arrays = epsArray.findAll(html).mapNotNull { m ->
-            val rank = m.groupValues[1].toIntOrNull() ?: return@mapNotNull null
+        // Different same-origin scripts may declare a subset of reader ranks.
+        // Merge each epsN by slot: a sparse declaration in a second script
+        // must not erase already published episodes for the same reader.
+        val byRank = linkedMapOf<Int, List<String>>()
+        for (m in epsArray.findAll(html)) {
+            val rank = m.groupValues[1].toIntOrNull()?.takeIf { it in 1..16 } ?: continue
             val body = m.groupValues[2].trimEnd().removeSuffix(",")
             val values = if (body.isBlank()) emptyList() else slot.findAll("," + body).map {
                 (it.groups[1]?.value ?: it.groups[2]?.value ?: it.groups[3]?.value.orEmpty()).replace("\\/", "/")
             }.toList()
-            rank to values
-        }.sortedBy { it.first }.toList()
+            val existing = byRank[rank]
+            byRank[rank] = if (existing == null) values else List(maxOf(existing.size, values.size)) { i ->
+                existing.getOrNull(i).orEmpty().ifBlank { values.getOrNull(i).orEmpty() }
+            }
+        }
+        val arrays = byRank.entries.sortedBy { it.key }.map { it.key to it.value }
         // If a *single-film* page serializes sources without eps1=..., the
         // published lien markers still identify its player IDs. Do not apply
         // this shortcut to multi-episode seasons (there is no mapping then).

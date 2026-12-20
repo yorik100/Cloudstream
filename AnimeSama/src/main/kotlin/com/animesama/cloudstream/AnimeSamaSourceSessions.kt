@@ -5,9 +5,9 @@ import java.net.URI
 
 /**
  * One bounded lookup for an episode, shared by successive player requests.
- * Links remain associated with their published reader rank, but a reader may
- * advertise multiple independent, verified backup media URLs. Replays of the
- * same media URL, including across reader ranks or retries, are deduplicated.
+ * Exactly one playable media URL is retained per published reader rank.
+ * Different readers are independent. Identical media URLs are deduplicated,
+ * and no result is emitted until the other declared readers are processed.
  *
  * Strict all-before-play contract: collect without calling the host callbacks,
  * then publish the complete batch when the worker finishes (or times out).
@@ -21,15 +21,8 @@ internal class AnimeSamaSourceSessions<K, L, S>(
 ) {
     private val active = LinkedHashMap<K, Session>()
 
-    private companion object {
-        const val MAX_MEDIA_PER_READER = 9 // 1 primary + up to 8 declared alternatives.
-    }
-
     inner class Session internal constructor(private val key: K, private val createdAt: Long) {
-        // Preserve separate media candidates for a single published reader.
-        // v18 keyed only by rank and silently discarded every backup after the
-        // first valid candidate.
-        private val links = LinkedHashMap<Int, LinkedHashMap<String, L>>()
+        private val links = LinkedHashMap<Int, L>()
         private val urls = mutableSetOf<String>()
         private val subtitles = LinkedHashMap<Pair<String, String>, S>()
         private var linkSink: ((L) -> Unit)? = null
@@ -49,11 +42,8 @@ internal class AnimeSamaSourceSessions<K, L, S>(
 
         fun publish(rank: Int, url: String, link: L): Boolean = synchronized(this@AnimeSamaSourceSessions) {
             val id = urlKey(url)
-            if (closed || complete || active[key] !== this || id in urls) return@synchronized false
-            val readerLinks = links.getOrPut(rank) { linkedMapOf() }
-            // Avoid an unbounded number of renditions from a malformed player.
-            if (readerLinks.size >= MAX_MEDIA_PER_READER) return@synchronized false
-            readerLinks[id] = link
+            if (closed || complete || active[key] !== this || rank in links || id in urls) return@synchronized false
+            links[rank] = link
             urls.add(id)
             // Do not invoke the host callback yet. Its first result may cause
             // immediate playback and cancellation of all other pending readers.
@@ -77,9 +67,7 @@ internal class AnimeSamaSourceSessions<K, L, S>(
             subtitleSink = onSubtitle
             if (complete) {
                 subtitles.values.forEach { subtitle -> runCatching { onSubtitle(subtitle) } }
-                links.toSortedMap().values.forEach { reader ->
-                    reader.values.forEach { link -> runCatching { onLink(link) } }
-                }
+                links.toSortedMap().values.forEach { link -> runCatching { onLink(link) } }
             }
         }
 
@@ -99,9 +87,7 @@ internal class AnimeSamaSourceSessions<K, L, S>(
                 subtitles.values.forEach { track -> runCatching { onSubtitle(track) } }
             }
             if (onLink != null) {
-                links.toSortedMap().values.forEach { reader ->
-                    reader.values.forEach { link -> runCatching { onLink(link) } }
-                }
+                links.toSortedMap().values.forEach { link -> runCatching { onLink(link) } }
             }
         }
 

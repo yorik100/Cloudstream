@@ -53,4 +53,28 @@ class AnimeSamaParserTest {
         assertFalse(listing.valid)
         assertTrue(listing.showEpisode(1))
     }
+    @Test fun readersTwoAndThreeCanLiveInArbitrarilyNamedSameOriginJs() {
+        val html = """
+            <script>window.__PROFILE = { csrf: "valid" };
+            window.__EPISODE_NUMBERS = [1,2]; var eps1 = ["1","1"];</script>
+            <script src="/assets/47f2bd.js?v=3"></script>
+            <script src="https://ads.example/evil.js"></script>
+        """.trimIndent()
+        assertEquals(listOf("https://animes-sama.fr/assets/47f2bd.js?v=3"),
+            AnimeSamaParser.seasonScriptUrls(html, "https://animes-sama.fr", "/catalogue/dr-stone/saison1/vf"))
+        val supplemental = "var eps2 = ["1","1"]; var eps3 = ["1","1"];"
+        val merged = AnimeSamaParser.season(html + "<script>" + supplemental + "</script>")
+        assertEquals(2, merged.count)
+        assertEquals(listOf(1,2,3), merged.players[0].map { it.rank })
+        assertEquals(listOf(1,2,3), merged.players[1].map { it.rank })
+    }
+
+    @Test fun duplicateSparseDeclarationDoesNotErasePreviousReaderSlots() {
+        val html = """window.__PROFILE = {csrf:"x"}; window.__EPISODE_NUMBERS = [1,2];
+          var eps1 = ["1","1"]; var eps2 = ["1",""]; var eps2 = ["","1"]; var eps3=["1","1"];"""
+        val page = AnimeSamaParser.season(html)
+        assertEquals(listOf(1,2,3),page.players[0].map{it.rank})
+        assertEquals(listOf(1,2,3),page.players[1].map{it.rank})
+    }
+
 }

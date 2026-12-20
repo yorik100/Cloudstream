@@ -159,7 +159,7 @@ class AnimeSamaPlayerTest {
             var calls = 0
             val player = reader { calls++; reply(code = code) }
             assertEquals(expected, player.play(0) { _, _ -> throw AssertionError() })
-            assertEquals(1, calls)
+            assertEquals(if (code == 403) 2 else 1, calls)
         }
     }
 
@@ -207,7 +207,7 @@ class AnimeSamaPlayerTest {
         assertEquals(listOf(1 to true, 4 to false, 5 to true), received.sortedBy { it.first })
     }
 
-    @Test fun fallbackRedirectChainAndDistinctNativeVariantsAreAllChecked() = runBlocking {
+    @Test fun fallbackRedirectChainWinsAndProducesOneSourceOnly() = runBlocking {
         val player = reader {
             when (url.encodedPath) {
                 sign -> reply("""{"ok":true,"url":"/player/watch"}""")
@@ -224,12 +224,11 @@ class AnimeSamaPlayerTest {
         val received = mutableListOf<AnimeSamaPlayer.Source>()
         val result = player.play(1) { _, stream -> received.add(stream) }
         assertEquals(AnimeSamaPlayer.Result.PLAYED, result)
-        assertEquals(3, received.size)
-        assertEquals("https://cdn.example/spare.mp4", received.single { it.backup }.url)
-        assertEquals(listOf(1, 2), received.filterNot { it.backup }.map { it.variant })
+        assertEquals(1, received.size)
+        assertEquals("https://cdn.example/spare.mp4", received.single().url)
     }
 
-    @Test fun threeVerifiedAlternativesFromOneSignedReaderStaySelectable() = runBlocking {
+    @Test fun threeVerifiedAlternativesFromOneSignedReaderYieldOneSourceOnly() = runBlocking {
         val manifest = page.copy(players = listOf(listOf(
             AnimeSamaParser.Player(1, null, null, null, false, signed = true)
         )))
@@ -248,15 +247,14 @@ class AnimeSamaPlayerTest {
             }
         }
         val results = mutableListOf<AnimeSamaPlayer.Source>()
-        val result = player.play(0, onePerReader = false) { rank, source ->
+        val result = player.play(0) { rank, source ->
             assertEquals(1, rank)
             results += source
             true
         }
         assertEquals(AnimeSamaPlayer.Result.PLAYED, result)
-        assertEquals(listOf("/player/primary", "/player/backup1", "/player/backup2"),
+        assertEquals(listOf("/player/primary"),
             results.map { java.net.URI(it.url).path })
-        assertEquals(listOf(1, 2, 3), results.map { it.variant })
     }
 
     @Test fun cyclicFallbackAndDeadMainDoNotProduceLinks() = runBlocking {
@@ -295,4 +293,64 @@ class AnimeSamaPlayerTest {
         assertTrue(AnimeSamaMedia.matches("#EXTM3U\n#EXTINF:5,\nchunk.ts", AnimeSamaMedia.Format.HLS))
         assertTrue(AnimeSamaMedia.matches("0000ftypisom", AnimeSamaMedia.Format.VIDEO))
     }
+    @Test fun attemptsReadersTwoAndThreeWhenReaderOneFails() = runBlocking {
+        val three = page.copy(players = listOf((1..3).map { rank ->
+            AnimeSamaParser.Player(rank, null, null, null, false, signed = true)
+        }))
+        val signedRanks = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val player = reader(three) {
+            when (url.encodedPath) {
+                sign -> {
+                    val rank = json().getInt("lecteur")
+                    signedRanks += rank
+                    reply("""{"ok":true,"url":"/player/watch/$rank"}""")
+                }
+                "/player/watch/1" -> reply(code = 404)
+                "/player/watch/2", "/player/watch/3" -> reply(resolveOnly
+                    .replace("fresh",url.encodedPath.substringAfterLast('/')))
+                "/api/player/resolve" -> {
+                    val rank = json().getString("token")
+                    reply("""{"success":true,"play_url":"/player/media/$rank", "media_type":"mp4"}""")
+                }
+                "/player/media/2", "/player/media/3" -> reply("0000ftypisom")
+                else -> throw AssertionError("Unexpected route ${url.encodedPath}")
+            }
+        }
+        val received = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val result = player.play(0) { rank, _ -> received += rank; true }
+        assertEquals(AnimeSamaPlayer.Result.PLAYED, result)
+        assertEquals(listOf(1,2,3), signedRanks.sorted())
+        assertEquals(listOf(2,3), received.sorted())
+    }
+
+    @Test fun expiredSignatureOnReaderOneDoesNotHideReadersTwoAndThree() = runBlocking {
+        val three = page.copy(players = listOf((1..3).map { rank ->
+            AnimeSamaParser.Player(rank, null, null, null, false, signed = true)
+        }))
+        val attempts = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val player = reader(three) {
+            when (url.encodedPath) {
+                sign -> {
+                    val rank = json().getInt("lecteur")
+                    attempts += rank
+                    if (rank == 1) reply(code = 403)
+                    else reply("""{"ok":true,"url":"/player/watch/$rank"}""")
+                }
+                "/player/watch/2", "/player/watch/3" ->
+                    reply(resolveOnly.replace("fresh",url.encodedPath.substringAfterLast('/')))
+                "/api/player/resolve" -> {
+                    val rank = json().getString("token")
+                    reply("""{"success":true,"play_url":"/player/media/$rank", "media_type":"mp4"}""")
+                }
+                "/player/media/2", "/player/media/3" -> reply("0000ftypisom")
+                else -> throw AssertionError("Unexpected route ${url.encodedPath}")
+            }
+        }
+        val received = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val result = player.play(0) { rank, _ -> received += rank; true }
+        assertEquals(AnimeSamaPlayer.Result.PLAYED, result)
+        assertEquals(listOf(1,2,3), attempts.sorted())
+        assertEquals(listOf(2,3), received.sorted())
+    }
+
 }

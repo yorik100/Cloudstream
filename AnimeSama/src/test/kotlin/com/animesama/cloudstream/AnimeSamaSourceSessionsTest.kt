@@ -4,44 +4,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AnimeSamaSourceSessionsTest {
-    @Test fun keepsThreeRealBackupUrlsFromOneReader() {
+    @Test fun oneSourcePerReaderButAllThreeReadersAreKept() {
         val sessions = AnimeSamaSourceSessions<String, String, String>()
-        val emitted = mutableListOf<String>()
-        val (session, created) = sessions.begin("dr-stone/s1/vf/e1", emitted::add) { }
+        val output = mutableListOf<String>()
+        val (s, created) = sessions.begin("dr-stone/s1/vf/e1", output::add) { }
         assertTrue(created)
-        assertTrue(session.publish(1, "https://cdn.example/primary.m3u8", "main"))
-        assertTrue(session.publish(1, "https://cdn.example/backup1.mp4", "backup1"))
-        assertTrue(session.publish(1, "https://cdn.example/backup2.mp4", "backup2"))
-        assertFalse(session.publish(1, "https://cdn.example/backup1.mp4#x", "same-backup"))
-        assertEquals(setOf(1), session.acceptedRanks())
-        assertTrue(emitted.isEmpty()) // no early auto-play before all readers resolved
-        session.finish()
-        assertEquals(listOf("main", "backup1", "backup2"), emitted)
+        assertTrue(s.publish(1, "https://cdn.example/one.m3u8", "Lecteur 1"))
+        assertFalse(s.publish(1, "https://cdn.example/one-backup.mp4", "extra reader 1"))
+        assertTrue(s.publish(2, "https://cdn.example/two.mp4", "Lecteur 2"))
+        assertTrue(s.publish(3, "https://cdn.example/three.m3u8", "Lecteur 3"))
+        assertFalse(s.publish(4, "https://cdn.example/two.mp4#duplicate", "same media"))
+        assertEquals(setOf(1, 2, 3), s.acceptedRanks())
+        assertTrue(output.isEmpty())
+        s.finish()
+        assertEquals(listOf("Lecteur 1", "Lecteur 2", "Lecteur 3"), output)
         val replay = mutableListOf<String>()
-        val (_, reopened) = sessions.begin("dr-stone/s1/vf/e1", replay::add) { }
-        assertFalse(reopened)
-        assertEquals(emitted, replay)
+        val (_, fresh) = sessions.begin("dr-stone/s1/vf/e1", replay::add) { }
+        assertFalse(fresh)
+        assertEquals(output, replay)
     }
 
-    @Test fun separatesReadersButNeverRepeatsTheSameMediaUrl() {
+    @Test fun failureOfReader1DoesNotBlockReader2And3() {
         val sessions = AnimeSamaSourceSessions<String, String, String>()
         val output = mutableListOf<String>()
-        val (session, _) = sessions.begin("episode", output::add) { }
-        assertTrue(session.publish(3, "https://cdn.example/three.mp4", "three"))
-        assertTrue(session.publish(1, "https://cdn.example/one.mp4", "one"))
-        assertTrue(session.publish(2, "https://cdn.example/two.mp4", "two"))
-        assertFalse(session.publish(4, "https://cdn.example/two.mp4", "duplicate-cross-reader"))
-        session.finish()
-        assertEquals(listOf("one", "two", "three"), output)
-    }
-
-    @Test fun capsUnexpectedFloodOfVariantsPerReader() {
-        val sessions = AnimeSamaSourceSessions<String, String, String>()
-        val output = mutableListOf<String>()
-        val (session, _) = sessions.begin("episode", output::add) { }
-        for (i in 0 until 9) assertTrue(session.publish(1, "https://cdn.example/$i.mp4", "link-$i"))
-        assertFalse(session.publish(1, "https://cdn.example/10.mp4", "too-many"))
-        session.finish()
-        assertEquals(9, output.size)
+        val (s, _) = sessions.begin("episode", output::add) { }
+        assertTrue(s.publish(2, "https://cdn.example/2", "Lecteur 2"))
+        assertTrue(s.publish(3, "https://cdn.example/3", "Lecteur 3"))
+        s.finish()
+        assertEquals(listOf("Lecteur 2", "Lecteur 3"), output)
     }
 }
