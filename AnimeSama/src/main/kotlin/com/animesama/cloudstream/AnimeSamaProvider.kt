@@ -136,37 +136,39 @@ class AnimeSamaProvider : MainAPI() {
     }
 
     private val detailsLimit = Semaphore(6)
-    private val homeLock = Mutex()
+    private val homeLocks = Array(64) { Mutex() }
+    private val homeRequests = Semaphore(6)
     private data class HomeCards(val at: Long, val cards: List<SearchResponse>)
     private val homeCards = linkedMapOf<String, HomeCards>()
     private val homeTtl = 30 * 60_000L
 
     // Language discovery needs only the season HTML, not player scripts.
     private suspend fun homeSeason(origin: String, path: String): AnimeSamaParser.SeasonPage? {
-        val html = getHtml(origin + path, "$origin/catalogue/", path) ?: return null
+        val html = homeRequests.withPermit { getHtml(origin + path, "$origin/catalogue/", path) } ?: return null
         val parsed = AnimeSamaParser.season(html, singleFilm = path.split('/').getOrNull(3)?.startsWith("film", true) == true)
         return AnimeSamaParser.withPageDetails(parsed, html, origin, path)
     }
 
-    private suspend fun expandHome(cards: List<AnimeSamaParser.Card>, origin: String): List<SearchResponse> = homeLock.withLock {
-        val now = System.currentTimeMillis()
-        cards.distinctBy { it.slug }.flatMap { card ->
+    private suspend fun expandHome(cards: List<AnimeSamaParser.Card>, origin: String): List<SearchResponse> = coroutineScope {
+        cards.distinctBy { it.slug }.map { card -> async {
             val key = "$origin/catalogue/${card.slug}"
-            val cached = homeCards[key]
-            if (cached != null && now - cached.at < homeTtl) cached.cards
-            else {
-                val html = getHtml(key)
-                if (html == null) cached?.cards.orEmpty()
+            homeLocks[(key.hashCode() and Int.MAX_VALUE) % homeLocks.size].withLock {
+                val cached = synchronized(homeCards) { homeCards[key] }
+                if (cached != null && System.currentTimeMillis() - cached.at < homeTtl) cached.cards
                 else {
-                    val result = editionCards(origin, "/catalogue/${card.slug}", AnimeSamaParser.title(html, origin, "/catalogue/${card.slug}"), card, home = true)
-                    if (result.isNotEmpty()) {
-                        homeCards[key] = HomeCards(System.currentTimeMillis(), result)
-                        if (homeCards.size > 1000) homeCards.remove(homeCards.keys.first())
+                    val html = homeRequests.withPermit { withTimeoutOrNull(6000L) { getHtml(key) } }
+                    if (html == null) cached?.cards.orEmpty()
+                    else {
+                        val result = editionCards(origin, "/catalogue/${card.slug}", AnimeSamaParser.title(html, origin, "/catalogue/${card.slug}"), card, home = true)
+                        if (result.isNotEmpty()) synchronized(homeCards) {
+                            homeCards[key] = HomeCards(System.currentTimeMillis(), result)
+                            if (homeCards.size > 1000) homeCards.remove(homeCards.keys.first())
+                        }
+                        result.ifEmpty { cached?.cards.orEmpty() }
                     }
-                    result.ifEmpty { cached?.cards.orEmpty() }
                 }
             }
-        }
+        } }.awaitAll().flatten()
     }
     private fun preview(banner: String?, film: Boolean): String? {
         if (banner.isNullOrBlank()) return banner
@@ -739,7 +741,7 @@ class AnimeSamaProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        ASDebug.log("LOAD LINKS v24 casting=$isCasting")
+        ASDebug.log("LOAD LINKS v26 casting=$isCasting")
         val playback = Playback.decode(data) ?: run { ASDebug.log("DECODE FAILED"); return false }
         val (session, created) = sourceSessions.begin(playback, callback, subtitleCallback)
         ASDebug.log("SESSION created=$created episode=${playback.episodeIndex + 1} ranks=${session.acceptedRanks()}")
