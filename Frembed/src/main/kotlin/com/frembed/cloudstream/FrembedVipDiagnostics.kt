@@ -49,13 +49,13 @@ internal object FrembedVipDiagnostics {
     }
 
     @Synchronized fun report(): String = buildString {
-        appendLine("FREMBED VIP LOGS v84")
+        appendLine("FREMBED VIP LOGS v85")
         appendLine("Etape: $stage")
         appendLine("Raison: ${lastReason.ifEmpty { "non determinée" }}")
         appendLine("Durée: ${if (startMs == 0L) 0 else SystemClock.uptimeMillis()-startMs} ms")
-        appendLine("Logs copiés depuis les options, collectés en mémoire. Aucun cookie ni jeton.
-CS3D WebView2: si onCreateWindow retourne false, WebView2 réutilise la fenêtre source.
-La v84 intercepte window.open avant les clics pour gérer la seconde WebView elle-même.")
+        appendLine("Logs copiés depuis les options, collectés en mémoire.")
+        appendLine("CS3D WebView2: si onCreateWindow retourne false, WebView2 peut réutiliser la fenêtre source.")
+        appendLine("La v85 intercepte window.open avant les clics pour gérer la seconde WebView elle-même.")
         appendLine("=== JOURNAL CHRONOLOGIQUE ===")
         lines.forEach { appendLine(it) }
         appendLine("=== DUMP DES DEUX PAGES ET DE LEURS ELEMENTS ===")
