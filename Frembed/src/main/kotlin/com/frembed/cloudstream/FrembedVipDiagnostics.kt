@@ -49,15 +49,17 @@ internal object FrembedVipDiagnostics {
     }
 
     @Synchronized fun report(): String = buildString {
-        appendLine("FREMBED VIP DIAGNOSTIC v82")
+        appendLine("FREMBED VIP LOGS v84")
         appendLine("Etape: $stage")
         appendLine("Raison: ${lastReason.ifEmpty { "non determinée" }}")
         appendLine("Durée: ${if (startMs == 0L) 0 else SystemClock.uptimeMillis()-startMs} ms")
-        appendLine("Informations collectées localement. Les liens sont réduits à leur host et chemin.")
-        appendLine("=== CHRONOLOGIE ===")
+        appendLine("Logs copiés depuis les options, collectés en mémoire. Aucun cookie ni jeton.
+CS3D WebView2: si onCreateWindow retourne false, WebView2 réutilise la fenêtre source.
+La v84 intercepte window.open avant les clics pour gérer la seconde WebView elle-même.")
+        appendLine("=== JOURNAL CHRONOLOGIQUE ===")
         lines.forEach { appendLine(it) }
-        appendLine("=== ETATS ET ELEMENTS DES PAGES ===")
-        if (snapshots.isEmpty()) appendLine("Aucune capture enregistrée. Lancer une résolution VIP de plus de 10 secondes.")
+        appendLine("=== DUMP DES DEUX PAGES ET DE LEURS ELEMENTS ===")
+        if (snapshots.isEmpty()) appendLine("Aucune capture encore enregistrée : démarrer une résolution VIP.")
         snapshots.forEach { (key, value) -> appendLine("--- $key ---"); appendLine(value) }
     }
 
@@ -67,7 +69,7 @@ internal object FrembedVipDiagnostics {
       (() => {
         try {
           const normal=s=>String(s||'').replace(/\s+/g,' ').trim().slice(0,200);
-          const url=s=>{try {const u=new URL(String(s||''),document.baseURI);return u.protocol+'//'+u.hostname+u.pathname.replace(/\/[^/]{22,}/g,'/[segment]');}catch(_){return null;}};
+          const url=s=>{try {const u=new URL(String(s||''),document.baseURI);return u.protocol+'//'+u.hostname+u.pathname.replace(/\/[^/]{12,}/g,'/[id]');}catch(_){return null;}};
           const visible=e=>{try {const r=e.getBoundingClientRect(),c=getComputedStyle(e);return r.width>0&&r.height>0&&c.display!=='none'&&c.visibility!=='hidden'}catch(_){return false}};
           const describe=e=>({tag:e.tagName.toLowerCase(),text:normal(e.innerText||e.textContent),
             id:normal(e.id).slice(0,80),className:normal(typeof e.className==='string'?e.className:'').slice(0,180),
@@ -86,6 +88,10 @@ internal object FrembedVipDiagnostics {
             return {...describe(e),accessible};});
           return JSON.stringify({url:url(location.href),ready:document.readyState,title:normal(document.title),
             visibility:document.visibilityState,counts:counted,
+            popupBridge:{mainHook:!!window.__frembedVipMainPopupHook,
+              pending:(window.__frembedVipPopupRequests||[]).length,
+              blocked:window.__frembedVipBlockedPopups||0,
+              rejected:window.__frembedVipPopupRejected||0},
             bodyText:normal(document.body?.innerText).slice(0,200),
             vipTexts:[...document.querySelectorAll('h1,h2,h3,p,div')]
               .filter(e=>e.children.length<3&&/(voir une publicit|activer mon pass vip|voir la pub et d[eé]bloquer|fermer cet onglet|lancer la vid[eé]o|lecteur vip)/i.test(e.textContent||''))

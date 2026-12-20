@@ -2,8 +2,6 @@ package com.frembed.cloudstream
 
 import android.app.AlertDialog
 import android.content.Context
-import android.content.ClipData
-import android.content.ClipboardManager
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 import kotlinx.coroutines.CoroutineScope
@@ -45,19 +43,14 @@ class FrembedPlugin : Plugin() {
                                 1 -> FrembedWebViewSettings.setVisible(enabled)
                             }
                         }
-                        .setNeutralButton("Diagnostics VIP") { _, _ ->
-                            val diagnostic = FrembedVipDiagnostics.report()
-                            val preview = diagnostic.take(4800) +
-                                if (diagnostic.length > 4800) "\n\n[aperçu abrégé, Copier tout pour les données complètes]" else ""
-                            AlertDialog.Builder(activity)
-                                .setTitle("Frembed : diagnostic VIP")
-                                .setMessage(preview)
-                                .setPositiveButton("Copier tout") { _, _ ->
-                                    (activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
-                                        ?.setPrimaryClip(ClipData.newPlainText("Frembed VIP diagnostic", diagnostic))
-                                }
-                                .setNegativeButton("Fermer", null)
-                                .show()
+                        .setNeutralButton("Copier les logs VIP") { _, _ ->
+                            val logs = FrembedVipDiagnostics.report()
+                            val copied = FrembedVipLogClipboard.copy(activity, logs)
+                            android.widget.Toast.makeText(
+                                activity,
+                                if (copied) "Logs VIP copiés : coller ici" else "Copie impossible dans CS3D",
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
                         }
                         .setPositiveButton("Fermer", null)
                         .show()
