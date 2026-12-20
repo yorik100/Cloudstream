@@ -361,6 +361,7 @@ class AnimeSamaProvider : MainAPI() {
         // (e.g. a hashed /assets file). Do not rely on filename keywords.
         // Same-origin HTTPS scripts only; no third-party, inline or dynamic JS.
         val scriptUrls = AnimeSamaParser.seasonScriptUrls(html, origin, pagePath)
+        ASDebug.log("SEASON html=${html.length} scripts=${scriptUrls.size} episodes=${result.count} ranks=${result.players.flatten().map { it.rank }.distinct()}")
         if (scriptUrls.isNotEmpty()) {
             // Fetch in parallel with a small limit: a slow auxiliary script
             // must not consume the entire 60-second reader resolution budget.
@@ -560,6 +561,7 @@ class AnimeSamaProvider : MainAPI() {
         val uri = runCatching { URI(source) }.getOrNull() ?: return false
         if (uri.scheme !in setOf("https", "http") || uri.host.isNullOrBlank() || uri.userInfo != null) return false
         val directType = mediaType(source)
+        ASDebug.log("EXTRACT $label host=${uri.host} direct=$directType")
         val links = CopyOnWriteArrayList<ExtractorLink>()
         val tracks = CopyOnWriteArrayList<SubtitleFile>()
         if (directType != null) {
@@ -581,6 +583,7 @@ class AnimeSamaProvider : MainAPI() {
                 }
             }
         }
+        ASDebug.log("EXTRACT END $label candidates=${links.size}")
         val verified = mutableListOf<ExtractorLink>()
         for (link in links.distinctBy { Triple(it.url, it.type, it.referer) }) {
             val format = when (link.type) {
@@ -590,6 +593,7 @@ class AnimeSamaProvider : MainAPI() {
                 else -> continue
             }
             val mediaStatus = AnimeSamaMedia.check(app, link.url, link.referer, link.headers, format)
+            ASDebug.log("VALIDATION $label type=${link.type} status=$mediaStatus")
             if (mediaStatus == AnimeSamaMedia.Status.LIMITED) {
                 Log.i(TAG, "Validation $label : ${uri.host} média=${link.type} statut=$mediaStatus")
                 continue
@@ -631,6 +635,7 @@ class AnimeSamaProvider : MainAPI() {
     ): Boolean {
         // The backup is a candidate for this reader, not another reader.
         val label = "Lecteur $rank"
+        ASDebug.log("SIGNED EMIT rank=$rank type=${source.type} backup=${source.backup} host=${ASDebug.host(source.url)}")
         val type = when (source.type) {
             AnimeSamaPlayer.Type.EMBED ->
                 return emitSource(source.url, label, source.referer, subtitleCallback, callback)
@@ -645,8 +650,9 @@ class AnimeSamaProvider : MainAPI() {
         }
         // Signed direct media must follow the same audio rules as extracted
         // embeds. If it is provably silent, let this reader try its fallback.
-        val selected = NativeAudioSelection.best(listOf(nativeLink)) ?: return false
+        val selected = NativeAudioSelection.best(listOf(nativeLink)) ?: run { ASDebug.log("AUDIO REJECT rank=$rank"); return false }
         val accepted = callback(selected)
+        ASDebug.log("SIGNED CALLBACK rank=$rank accepted=$accepted")
         if (!accepted) return false
         for (track in source.subtitles) {
             subtitleCallback(newSubtitleFile(track.language, track.url) {
@@ -663,17 +669,21 @@ class AnimeSamaProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val playback = Playback.decode(data) ?: return false
+        ASDebug.log("LOAD LINKS v23 casting=$isCasting")
+        val playback = Playback.decode(data) ?: run { ASDebug.log("DECODE FAILED"); return false }
         val (session, created) = sourceSessions.begin(playback, callback, subtitleCallback)
+        ASDebug.log("SESSION created=$created episode=${playback.episodeIndex + 1} ranks=${session.acceptedRanks()}")
         if (created) {
             val worker = sourceScope.launch {
                 try {
                     withTimeout(150_000L) { loadEpisodeLinks(playback, session) }
-                } catch (_: CancellationException) {
+                } catch (e: CancellationException) {
+                    ASDebug.log("WORKER CANCEL ${e.javaClass.simpleName}")
                     // Time limit / player closed: release only the completed batch.
                 } catch (error: Exception) {
                     Log.w(TAG, "Résolution des autres lecteurs interrompue (${error.javaClass.simpleName})")
                 } finally {
+                    ASDebug.log("WORKER FINISH ranks=${session.acceptedRanks()}")
                     session.finish()
                     Log.i(TAG, "Recherche complète, sources transmises en lot : ${session.acceptedRanks().size} lecteurs")
                 }
@@ -685,6 +695,7 @@ class AnimeSamaProvider : MainAPI() {
         // If the host cancels this call, the independent worker still finishes
         // and keeps its result available to the next loadLinks request.
         session.worker?.join()
+        ASDebug.log("LOAD LINKS END ranks=${session.acceptedRanks()}")
         return session.hasSources()
     }
 
@@ -702,6 +713,7 @@ class AnimeSamaProvider : MainAPI() {
             return@coroutineScope false
         }
         val declared = page.players.getOrNull(playback.episodeIndex).orEmpty()
+        ASDebug.log("DISCOVERY episode=${playback.episodeIndex + 1} readers=${declared.map { "${it.rank}:signed=${it.signed}:removed=${it.removed}:id=${it.id != null}:url=${it.url != null}" }} csrf=${!page.csrf.isNullOrBlank()} token=${!page.token.isNullOrBlank()}")
         session.expectReaders(declared.filterNot { it.removed }.map { it.rank }.toSet())
         Log.i(TAG, "Épisode ${playback.episodeIndex + 1} : lecteurs publiés=" +
             declared.map { "${it.rank}:${when { it.removed -> "retiré"; it.signed -> "signé"; it.id != null -> "id"; it.url != null -> "lien"; else -> "vide" }}" }
@@ -712,6 +724,7 @@ class AnimeSamaProvider : MainAPI() {
         }
         fun forReader(rank: Int): (ExtractorLink) -> Boolean = { link ->
             session.publish(rank, link.url, link).also {
+                ASDebug.log("PUBLISH rank=$rank accepted=$it type=${link.type} host=${ASDebug.host(link.url)}")
                 if (it) Log.i(TAG, "Source résolue (en attente du lot) : lecteur $rank")
             }
         }
@@ -720,6 +733,7 @@ class AnimeSamaProvider : MainAPI() {
         val directJobs = mutableListOf<Job>()
         val referer = origin + playback.page + "/"
         fun schedule(rank: Int, url: String) {
+            ASDebug.log("SCHEDULE rank=$rank host=${ASDebug.host(url)} already=${session.hasRank(rank)}")
             if (session.hasRank(rank) || !scheduled.add(rank to url)) return
             directJobs += launch {
                 directSlots.withPermit {
@@ -809,6 +823,7 @@ class AnimeSamaProvider : MainAPI() {
         val missing = page.players.getOrNull(playback.episodeIndex).orEmpty()
             .filterNot { it.removed || it.rank in acceptedRanks }.map { it.rank }.distinct().sorted()
         val count = acceptedRanks.size
+        ASDebug.log("RESOLUTION END accepted=$acceptedRanks missing=$missing")
         Log.i(TAG, "Résolution terminée : $count lecteur(s) distinct(s) pour ${playback.page} " +
             "épisode=${playback.episodeIndex + 1} acceptés=${acceptedRanks.sorted()} manquants=$missing")
         count > 0

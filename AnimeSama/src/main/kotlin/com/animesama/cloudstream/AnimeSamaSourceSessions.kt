@@ -48,7 +48,10 @@ internal class AnimeSamaSourceSessions<K, L, S>(
             // Deduplicate within each published reader, never across readers.
             // Two different reader buttons may legitimately lead to the same
             // CDN media URL. The global URL filter in v20 silently removed one.
-            if (url.isBlank() || closed || complete || active[key] !== this || rank in links) return@synchronized false
+            if (url.isBlank() || closed || complete || active[key] !== this || rank in links) {
+                ASDebug.log("SESSION REJECT rank=$rank blank=${url.isBlank()} closed=$closed complete=$complete active=${active[key] === this} duplicate=${rank in links}")
+                return@synchronized false
+            }
             links[rank] = link
             // Do not invoke the host callback yet. Its first result may cause
             // immediate playback and cancellation of all other pending readers.
@@ -72,7 +75,10 @@ internal class AnimeSamaSourceSessions<K, L, S>(
             subtitleSink = onSubtitle
             if (complete) {
                 subtitles.values.forEach { subtitle -> runCatching { onSubtitle(subtitle) } }
-                links.toSortedMap().values.forEach { link -> runCatching { onLink(link) } }
+                links.toSortedMap().forEach { (rank, link) ->
+                    ASDebug.log("HOST CALLBACK start rank=$rank")
+                    runCatching { onLink(link) }.onSuccess { ASDebug.log("HOST CALLBACK ok rank=$rank") }.onFailure { ASDebug.log("HOST CALLBACK error rank=$rank ${it.javaClass.simpleName}") }
+                }
             }
         }
 
@@ -82,6 +88,7 @@ internal class AnimeSamaSourceSessions<K, L, S>(
 
         fun finish() = synchronized(this@AnimeSamaSourceSessions) {
             if (closed || complete) return@synchronized
+            ASDebug.log("SESSION FINISH expected=$expectedRanks actual=${links.keys} sink=${linkSink != null}")
             complete = true
             // Publish all completed results back-to-back, with no suspension
             // between callbacks. Subtitles are available before the player sees
@@ -94,7 +101,10 @@ internal class AnimeSamaSourceSessions<K, L, S>(
                 subtitles.values.forEach { track -> runCatching { onSubtitle(track) } }
             }
             if (onLink != null) {
-                links.toSortedMap().values.forEach { link -> runCatching { onLink(link) } }
+                links.toSortedMap().forEach { (rank, link) ->
+                    ASDebug.log("HOST CALLBACK start rank=$rank")
+                    runCatching { onLink(link) }.onSuccess { ASDebug.log("HOST CALLBACK ok rank=$rank") }.onFailure { ASDebug.log("HOST CALLBACK error rank=$rank ${it.javaClass.simpleName}") }
+                }
             }
         }
 

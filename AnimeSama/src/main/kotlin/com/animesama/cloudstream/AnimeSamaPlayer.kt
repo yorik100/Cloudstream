@@ -43,7 +43,8 @@ internal class AnimeSamaPlayer(
         throw e
     } catch (e: Stop) {
         throw e
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        ASDebug.log("PLAYER EXCEPTION ${e.javaClass.simpleName}")
         null
     }
 
@@ -75,6 +76,7 @@ internal class AnimeSamaPlayer(
                 json = body, allowRedirects = false, cacheTime = 0, timeout = if (csrf == null) 15L else 8L)
         }
         try {
+            ASDebug.log("HTTP ${if (body == null) "GET" else "POST"} route=${URI(url).path.split('/').take(3).joinToString("/")} code=${response.code} redirect=${response.headers["Location"] != null}")
             cookies.putAll(response.cookies)
             when {
                 response.code == 429 -> throw Stop(Result.LIMITED)
@@ -96,6 +98,7 @@ internal class AnimeSamaPlayer(
     }
 
     private fun candidates(data: JSONObject, frame: String): List<Source> {
+        ASDebug.log("RESOLVE success=${data.optBoolean("success")} candidates=${data.optJSONArray("play_candidates")?.length() ?: 0}")
         if (!data.optBoolean("success")) return emptyList()
         val rows = data.optJSONArray("play_candidates")
         val sources = mutableListOf<Source>()
@@ -126,6 +129,7 @@ internal class AnimeSamaPlayer(
         }
         val sameSite = local(URI(source.url))
         val status = AnimeSamaMedia.check(http, source.url, source.referer, source.headers, format, sameSite)
+        ASDebug.log("PLAYABLE type=${source.type} backup=${source.backup} host=${ASDebug.host(source.url)} status=$status")
         if (sameSite && status == AnimeSamaMedia.Status.LIMITED) throw Stop(Result.LIMITED)
         return status == AnimeSamaMedia.Status.VALID
     }
@@ -133,6 +137,7 @@ internal class AnimeSamaPlayer(
     // Follow only the declared player route. Never pass the session cookie or
     // the signed frame URL to an external host, even after multiple redirects.
     private suspend fun fallback(raw: String, frame: String): Source? {
+        ASDebug.log("BACKUP start present=${raw.isNotBlank()}")
         var embed = absolute(raw, frame) ?: return null
         val visited = mutableSetOf(frame)
         while (true) {
@@ -179,6 +184,7 @@ internal class AnimeSamaPlayer(
         val signUrl = "$origin/api/player/sign/" + path.removePrefix("/catalogue/")
         val response = request(signUrl, origin + path,
             JSONObject().put("ep", episode).put("lecteur", rank), csrf)?.json() ?: return null
+        ASDebug.log("SIGN rank=$rank ok=${response.optBoolean("ok")} urlPresent=${response.optString("url").isNotBlank()}")
         if (!response.optBoolean("ok")) return null
         return playerUrl(response.optString("url"))
     }
@@ -186,11 +192,13 @@ internal class AnimeSamaPlayer(
     private suspend fun reader(frame: String, emit: suspend (Source) -> Boolean) {
         val player = request(frame, origin + path) ?: return
         val body = Jsoup.parse(player.text).body()
+        ASDebug.log("FRAME html=${player.text.length} redirect=${player.location != null} fallback=${body.hasAttr("data-fallback-url")} resolve=${body.hasAttr("data-resolve-url")} token=${body.hasAttr("data-resolve-token")}")
 
         // Prefer a usable HLS fallback immediately; an MP4 fallback must wait
         // until any HLS candidate declared by the same reader has been tested.
         // This is per-reader only: readers 1, 2 and 3 remain independent.
         val backup = attempt { fallback(player.location ?: body.attr("data-fallback-url"), frame) }
+        ASDebug.log("BACKUP result type=${backup?.type} host=${backup?.let { ASDebug.host(it.url) }}")
         if (backup?.type == Type.HLS && playable(backup) && emit(backup)) return
         val endpoint = absolute(body.attr("data-resolve-url"))
         val token = body.attr("data-resolve-token")
@@ -218,6 +226,7 @@ internal class AnimeSamaPlayer(
         index: Int, skip: Set<Int> = emptySet(),
         emit: suspend (Int, Source) -> Boolean,
     ): Result {
+        ASDebug.log("PLAY index=$index skip=$skip csrf=${page.csrf != null}")
         val csrf = page.csrf ?: return Result.UNAVAILABLE
         val row = page.players.getOrNull(index) ?: return Result.UNAVAILABLE
         val found = AtomicBoolean(false)
@@ -228,6 +237,7 @@ internal class AnimeSamaPlayer(
             coroutineScope {
                 val slots = Semaphore(3)
                 for (player in row.filter { it.signed && !it.removed && it.rank !in skip }.distinctBy { it.rank }) {
+                    ASDebug.log("READER START rank=${player.rank}")
                     slots.acquire()
                     val frame = try {
                         sign(page.episodeNumber(index), player.rank, csrf)
@@ -240,6 +250,7 @@ internal class AnimeSamaPlayer(
                         expired = true
                         continue
                     }
+                    ASDebug.log("READER SIGN rank=${player.rank} frame=${frame != null}")
                     if (frame == null) {
                         Log.i("AnimeSamaPlayer", "Lecteur ${player.rank} : signature sans URL exploitable")
                         slots.release()
@@ -255,13 +266,14 @@ internal class AnimeSamaPlayer(
                             val delivered = try {
                                 attempt {
                                     session.reader(frame) { source ->
-                                        emit(player.rank, source).also { if (it) { found.set(true); accepted++ } }
+                                        emit(player.rank, source).also { ASDebug.log("READER EMIT rank=${player.rank} type=${source.type} backup=${source.backup} accepted=$it"); if (it) { found.set(true); accepted++ } }
                                     }
                                 }
                             } catch (stop: Stop) {
                                 Log.w("AnimeSamaPlayer", "Lecteur ${player.rank} : réponse ${stop.reason} isolée")
                                 null
                             }
+                            ASDebug.log("READER END rank=${player.rank} accepted=$accepted error=${delivered == null}")
                             Log.i("AnimeSamaPlayer", "Lecteur ${player.rank} : " +
                                 "sourcesAcceptées=$accepted erreur=${delivered == null}")
                         } finally {

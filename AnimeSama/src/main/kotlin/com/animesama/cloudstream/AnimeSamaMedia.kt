@@ -36,6 +36,7 @@ internal object AnimeSamaMedia {
             val response = http.get(url, headers = requestHeaders,
                 referer = referer, allowRedirects = !sameSite, cacheTime = 0, timeout = 8L)
             try {
+                ASDebug.log("MEDIA HTTP host=${ASDebug.host(url)} format=$format range=$ranged code=${response.code}")
                 return when {
                     response.code == 429 -> Status.LIMITED to response.code
                     !response.isSuccessful -> Status.INVALID to response.code
@@ -59,7 +60,8 @@ internal object AnimeSamaMedia {
             } else status
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            ASDebug.log("MEDIA EXCEPTION host=${ASDebug.host(url)} ${e.javaClass.simpleName}")
             Status.INVALID
         }
     }

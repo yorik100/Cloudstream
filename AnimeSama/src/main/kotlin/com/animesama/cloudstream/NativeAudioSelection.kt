@@ -30,10 +30,12 @@ internal object NativeAudioSelection {
             } catch (_: Exception) {
                 MediaInfo(Audio.UNKNOWN)
             }
+            ASDebug.log("AUDIO host=${ASDebug.host(link.url)} type=${link.type} status=${info.audio} master=${info.master}")
             link to info
         }
         // Never publish a demonstrably silent video even if it is the only candidate.
         val viable = evaluated.filter { (_, media) -> media.audio != Audio.ABSENT }
+        ASDebug.log("AUDIO FILTER total=${evaluated.size} viable=${viable.size}")
         if (viable.isEmpty()) return emptyList()
         // Confirmed audio > not-inspectable; adaptive master preferred when audio is equally likely.
         return viable.sortedWith(
