@@ -33,6 +33,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.async
@@ -134,6 +136,38 @@ class AnimeSamaProvider : MainAPI() {
     }
 
     private val detailsLimit = Semaphore(6)
+    private val homeLock = Mutex()
+    private data class HomeCards(val at: Long, val cards: List<SearchResponse>)
+    private val homeCards = linkedMapOf<String, HomeCards>()
+    private val homeTtl = 30 * 60_000L
+
+    // Language discovery needs only the season HTML, not player scripts.
+    private suspend fun homeSeason(origin: String, path: String): AnimeSamaParser.SeasonPage? {
+        val html = getHtml(origin + path, "$origin/catalogue/", path) ?: return null
+        val parsed = AnimeSamaParser.season(html, singleFilm = path.split('/').getOrNull(3)?.startsWith("film", true) == true)
+        return AnimeSamaParser.withPageDetails(parsed, html, origin, path)
+    }
+
+    private suspend fun expandHome(cards: List<AnimeSamaParser.Card>, origin: String): List<SearchResponse> = homeLock.withLock {
+        val now = System.currentTimeMillis()
+        cards.distinctBy { it.slug }.flatMap { card ->
+            val key = "$origin/catalogue/${card.slug}"
+            val cached = homeCards[key]
+            if (cached != null && now - cached.at < homeTtl) cached.cards
+            else {
+                val html = getHtml(key)
+                if (html == null) cached?.cards.orEmpty()
+                else {
+                    val result = editionCards(origin, "/catalogue/${card.slug}", AnimeSamaParser.title(html, origin, "/catalogue/${card.slug}"), card, home = true)
+                    if (result.isNotEmpty()) {
+                        homeCards[key] = HomeCards(System.currentTimeMillis(), result)
+                        if (homeCards.size > 1000) homeCards.remove(homeCards.keys.first())
+                    }
+                    result.ifEmpty { cached?.cards.orEmpty() }
+                }
+            }
+        }
+    }
     private fun preview(banner: String?, film: Boolean): String? {
         if (banner.isNullOrBlank()) return banner
         val uri = runCatching { URI(banner) }.getOrNull() ?: return banner
@@ -181,12 +215,20 @@ class AnimeSamaProvider : MainAPI() {
     }
 
     private suspend fun editionCards(origin: String, path: String, info: AnimeSamaParser.Work,
-                                     fallback: AnimeSamaParser.Card): List<SearchResponse> = coroutineScope {
+                                     fallback: AnimeSamaParser.Card, home: Boolean = false): List<SearchResponse> = coroutineScope {
         val published = info.editions
         val explicit = published.map { it.discoveryKey() }.toSet()
         val missing = AnimeSamaCatalog.candidates(published).filter { it.discoveryKey() !in explicit }
             .groupBy { it.discoveryKey() }
-        suspend fun inspect(edition: Edition) = readSeason(origin, "$path/${edition.path}")
+        val inspections = mutableMapOf<String, AnimeSamaParser.SeasonPage?>()
+        val inspectionLock = Mutex()
+        suspend fun inspect(edition: Edition): AnimeSamaParser.SeasonPage? {
+            if (!home) return readSeason(origin, "$path/${edition.path}")
+            return inspectionLock.withLock {
+                if (!inspections.containsKey(edition.path)) inspections[edition.path] = homeSeason(origin, "$path/${edition.path}")
+                inspections[edition.path]
+            }
+        }
         // Check the switch for each distinct title, with one time budget per
         // group (not per season). Start it only after waiting for a free slot.
         val extra = missing.values.map { variants -> async {
@@ -204,7 +246,7 @@ class AnimeSamaProvider : MainAPI() {
         // When both languages are already published, still distinguish a
         // single film from a list of films on the same page.
         val knownGroups = missing.values.flatten().map { it.group }.toSet()
-        published.filter { it.group !in knownGroups && it.kind in setOf(Kind.FILM, Kind.NAMED) }
+        published.filter { !home && it.group !in knownGroups && it.kind in setOf(Kind.FILM, Kind.NAMED) }
             .distinctBy { it.group }.map { edition -> async {
                 detailsLimit.withPermit { withTimeoutOrNull(8_000L) { inspect(edition) } }
             } }.awaitAll()
@@ -243,7 +285,7 @@ class AnimeSamaProvider : MainAPI() {
         if (cards.isEmpty()) throw ErrorLoadingException("Catalogue Anime-Sama : aucun titre reconnu")
         val hasNext = request.data != "recent" &&
             (Jsoup.parse(html).select("a[rel=next],a[href*='page=${page + 1}'],a[href*='p=${page + 1}']").isNotEmpty() || cards.size >= 24)
-        val results = expand(if (request.data == "recent") cards.take(16) else cards, origin)
+        val results = expandHome(if (request.data == "recent") cards.take(16) else cards, origin)
         return newHomePageResponse(request, results, hasNext)
     }
 
