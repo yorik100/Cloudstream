@@ -107,6 +107,26 @@ class AnimeSamaPlayerTest {
         assertEquals(AnimeSamaPlayer.Result.PLAYED, result)
     }
 
+    @Test fun signedReaderPrefersHlsFromResolveOverMp4Fallback() = runBlocking {
+        val player = reader {
+            when (url.encodedPath) {
+                sign -> reply("""{"ok":true,"url":"/player/watch"}""")
+                "/player/watch" -> reply("""<body data-resolve-url="/api/player/resolve" data-resolve-token="fresh"
+                    data-fallback-url="/player/media-fallback"></body>""")
+                "/player/media-fallback" -> reply(code = 302, location = "https://cdn.example/backup.mp4")
+                "/api/player/resolve" -> reply("""{"success":true,
+                    "play_url":"/player/audio.m3u8","media_type":"hls"}""")
+                "/player/audio.m3u8" -> reply("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200,CODECS=\"avc1.640028,mp4a.40.2\"\nlow.m3u8")
+                else -> throw AssertionError("Unexpected route ${url.encodedPath}")
+            }
+        }
+        val result = player.play(0) { _, stream ->
+            assertEquals(AnimeSamaPlayer.Type.HLS, stream.type)
+            true
+        }
+        assertEquals(AnimeSamaPlayer.Result.PLAYED, result)
+    }
+
     @Test fun invalidMediaIsSkippedAndTheNextCandidateIsProbed() = runBlocking {
         val player = reader {
             when (url.encodedPath) {

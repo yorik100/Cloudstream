@@ -187,25 +187,27 @@ internal class AnimeSamaPlayer(
         val player = request(frame, origin + path) ?: return
         val body = Jsoup.parse(player.text).body()
 
-        // A declared fallback is an independent path. Publish a verified
-        // playlist immediately, even when the native resolver is slow or down.
+        // Prefer a usable HLS fallback immediately; an MP4 fallback must wait
+        // until any HLS candidate declared by the same reader has been tested.
+        // This is per-reader only: readers 1, 2 and 3 remain independent.
         val backup = attempt { fallback(player.location ?: body.attr("data-fallback-url"), frame) }
-        val backupAccepted = backup != null && backup.type != Type.EMBED && playable(backup) && emit(backup)
-        if (backupAccepted) return
+        if (backup?.type == Type.HLS && playable(backup) && emit(backup)) return
         val endpoint = absolute(body.attr("data-resolve-url"))
         val token = body.attr("data-resolve-token")
         if (endpoint != null && local(endpoint) && endpoint.rawPath == "/api/player/resolve" && token.isNotBlank()) {
             val data = request(endpoint.toString(), frame,
                 JSONObject().put("token", token).put("force", false))?.json()
             if (data != null) {
-                for (source in candidates(data, frame)) {
+                for (source in candidates(data, frame).sortedBy { it.type != Type.HLS }) {
                     if (playable(source) && emit(source)) return
                 }
             }
         }
+        // A confirmed HLS candidate has now had priority; MP4 is a fallback.
+        if (backup?.type == Type.MP4 && playable(backup) && emit(backup)) return
         // An embed is never sent as a video URL. The provider must extract
         // real media and probe it before accepting the fallback.
-        if (backup != null && backup.type == Type.EMBED) emit(backup)
+        if (backup?.type == Type.EMBED) emit(backup)
     }
 
     suspend fun play(

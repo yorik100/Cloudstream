@@ -6,8 +6,8 @@ import java.net.URI
 /**
  * One bounded lookup for an episode, shared by successive player requests.
  * Exactly one playable media URL is retained per published reader rank.
- * Different readers are independent. Identical media URLs are deduplicated,
- * and no result is emitted until the other declared readers are processed.
+ * Different reader ranks are independent, even when they resolve to the
+ * same media URL. No result is emitted until the other ranks are processed.
  *
  * Strict all-before-play contract: collect without calling the host callbacks,
  * then publish the complete batch when the worker finishes (or times out).
@@ -23,12 +23,12 @@ internal class AnimeSamaSourceSessions<K, L, S>(
 
     inner class Session internal constructor(private val key: K, private val createdAt: Long) {
         private val links = LinkedHashMap<Int, L>()
-        private val urls = mutableSetOf<String>()
         private val subtitles = LinkedHashMap<Pair<String, String>, S>()
         private var linkSink: ((L) -> Unit)? = null
         private var subtitleSink: ((S) -> Unit)? = null
         private var closed = false
         private var complete = false
+        private var expectedRanks = emptySet<Int>()
         var worker: Job? = null
             private set
 
@@ -40,11 +40,16 @@ internal class AnimeSamaSourceSessions<K, L, S>(
         fun hasSources(): Boolean = synchronized(this@AnimeSamaSourceSessions) { links.isNotEmpty() }
         fun hasRank(rank: Int): Boolean = synchronized(this@AnimeSamaSourceSessions) { rank in links }
 
+        fun expectReaders(ranks: Set<Int>) = synchronized(this@AnimeSamaSourceSessions) {
+            if (!complete) expectedRanks = expectedRanks + ranks
+        }
+
         fun publish(rank: Int, url: String, link: L): Boolean = synchronized(this@AnimeSamaSourceSessions) {
-            val id = urlKey(url)
-            if (closed || complete || active[key] !== this || rank in links || id in urls) return@synchronized false
+            // Deduplicate within each published reader, never across readers.
+            // Two different reader buttons may legitimately lead to the same
+            // CDN media URL. The global URL filter in v20 silently removed one.
+            if (url.isBlank() || closed || complete || active[key] !== this || rank in links) return@synchronized false
             links[rank] = link
-            urls.add(id)
             // Do not invoke the host callback yet. Its first result may cause
             // immediate playback and cancellation of all other pending readers.
             // Every usable link stays buffered until finish().
@@ -71,7 +76,9 @@ internal class AnimeSamaSourceSessions<K, L, S>(
             }
         }
 
-        internal fun isFresh() = !closed && now() - createdAt < cacheMs && (!complete || links.isNotEmpty())
+        internal fun isFresh() = !closed && now() - createdAt < cacheMs &&
+            (!complete || (links.isNotEmpty() && expectedRanks.isNotEmpty() &&
+                links.keys.containsAll(expectedRanks)))
 
         fun finish() = synchronized(this@AnimeSamaSourceSessions) {
             if (closed || complete) return@synchronized

@@ -581,8 +581,8 @@ class AnimeSamaProvider : MainAPI() {
                 }
             }
         }
-        var emitted = false
-        for (link in links.distinctBy { it.url }) {
+        val verified = mutableListOf<ExtractorLink>()
+        for (link in links.distinctBy { Triple(it.url, it.type, it.referer) }) {
             val format = when (link.type) {
                 ExtractorLinkType.M3U8 -> AnimeSamaMedia.Format.HLS
                 ExtractorLinkType.DASH -> AnimeSamaMedia.Format.DASH
@@ -594,6 +594,12 @@ class AnimeSamaProvider : MainAPI() {
                 Log.i(TAG, "Validation $label : ${uri.host} média=${link.type} statut=$mediaStatus")
                 continue
             }
+            verified.add(link)
+        }
+        // Rank only candidates belonging to this reader. Reject confirmed
+        // silent renditions and prefer HLS when audio evidence is comparable.
+        var emitted = false
+        for (link in NativeAudioSelection.ranked(verified)) {
             // Preserve specialized link classes. Standard extractor links can
             // also show the reader number and whether this is the backup.
             val accepted = if (directType != null || link.javaClass != ExtractorLink::class.java) {
@@ -632,10 +638,14 @@ class AnimeSamaProvider : MainAPI() {
         }
         // The site's /player/media URLs have no extension. Use the format
         // returned by the player and keep its HTTP context for the stream.
-        val accepted = callback(newExtractorLink(this.name, "Anime-Sama · $label", source.url, type) {
+        val nativeLink = newExtractorLink(this.name, "Anime-Sama · $label", source.url, type) {
             referer = source.referer
             headers = source.headers
-        })
+        }
+        // Signed direct media must follow the same audio rules as extracted
+        // embeds. If it is provably silent, let this reader try its fallback.
+        val selected = NativeAudioSelection.best(listOf(nativeLink)) ?: return false
+        val accepted = callback(selected)
         if (!accepted) return false
         for (track in source.subtitles) {
             subtitleCallback(newSubtitleFile(track.language, track.url) {
@@ -691,6 +701,7 @@ class AnimeSamaProvider : MainAPI() {
             return@coroutineScope false
         }
         val declared = page.players.getOrNull(playback.episodeIndex).orEmpty()
+        session.expectReaders(declared.filterNot { it.removed }.map { it.rank }.toSet())
         Log.i(TAG, "Épisode ${playback.episodeIndex + 1} : lecteurs publiés=" +
             declared.map { "${it.rank}:${when { it.removed -> "retiré"; it.signed -> "signé"; it.id != null -> "id"; it.url != null -> "lien"; else -> "vide" }}" }
                 .joinToString(",").ifBlank { "aucun" } +
@@ -749,6 +760,8 @@ class AnimeSamaProvider : MainAPI() {
                     AnimeSamaPlayer.Result.EXPIRED -> {
                         if (attempt != 0) break
                         page = readSeason(origin, playback.page, fresh = true) ?: break
+                        session.expectReaders(page.players.getOrNull(playback.episodeIndex).orEmpty()
+                            .filterNot { it.removed }.map { it.rank }.toSet())
                         schedulePublishedDirect()
                     }
                 }
@@ -774,6 +787,8 @@ class AnimeSamaProvider : MainAPI() {
                     TOKEN_EXPIRED -> if (!refreshed) {
                         refreshed = true
                         page = readSeason(origin, playback.page, fresh = true) ?: break@restart
+                        session.expectReaders(page.players.getOrNull(playback.episodeIndex).orEmpty()
+                            .filterNot { it.removed }.map { it.rank }.toSet())
                         schedulePublishedDirect()
                         continue@restart
                     } else break@restart
