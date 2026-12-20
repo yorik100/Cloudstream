@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
 class AnimeSamaPlugin : Plugin() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     override fun load(context: Context) {
-        ASDebug.log("v23 PLUGIN LOAD")
+        ASDebug.log("v24 PLUGIN LOAD")
         val provider = AnimeSamaProvider()
         registerMainAPI(provider)
         scope.launch { runCatching { provider.prepareDomain() } }

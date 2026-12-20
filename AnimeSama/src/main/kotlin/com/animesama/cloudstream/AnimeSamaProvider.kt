@@ -583,6 +583,34 @@ class AnimeSamaProvider : MainAPI() {
                 }
             }
         }
+        if (directType == null && links.isEmpty() &&
+            (uri.host == "ansembed.net" || uri.host.endsWith(".ansembed.net"))) {
+            try {
+                val response = app.get(source, referer = referer,
+                    headers = AnimeSamaDomainResolver.HEADERS, cacheTime = 0, timeout = 8L)
+                ASDebug.log("ANSEMBED HTTP code=${response.code} length=${response.text.length}")
+                val embedOrigin = "${uri.scheme}://${uri.rawAuthority}"
+                val candidates = Regex("""(?:["']?file["']?)\s*:\s*["']([^"']+)["']""")
+                    .findAll(response.text).mapNotNull { match ->
+                        val raw = match.groupValues[1].replace("\\/", "/")
+                        runCatching { uri.resolve(raw) }.getOrNull()?.takeIf {
+                            it.scheme == "https" && !it.host.isNullOrBlank() && it.userInfo == null &&
+                                it.path.endsWith(".m3u8", true)
+                        }?.toString()
+                    }.distinct().toList()
+                ASDebug.log("ANSEMBED HLS candidates=${candidates.size}")
+                for (url in candidates) {
+                    links.add(newExtractorLink(this.name, "Anime-Sama · $label", url, ExtractorLinkType.M3U8) {
+                        this.referer = "$embedOrigin/"
+                        headers = AnimeSamaDomainResolver.HEADERS + ("Origin" to embedOrigin)
+                    })
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                ASDebug.log("ANSEMBED ERROR ${error.javaClass.simpleName}")
+            }
+        }
         ASDebug.log("EXTRACT END $label candidates=${links.size}")
         val verified = mutableListOf<ExtractorLink>()
         for (link in links.distinctBy { Triple(it.url, it.type, it.referer) }) {
@@ -669,7 +697,7 @@ class AnimeSamaProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        ASDebug.log("LOAD LINKS v23 casting=$isCasting")
+        ASDebug.log("LOAD LINKS v24 casting=$isCasting")
         val playback = Playback.decode(data) ?: run { ASDebug.log("DECODE FAILED"); return false }
         val (session, created) = sourceSessions.begin(playback, callback, subtitleCallback)
         ASDebug.log("SESSION created=$created episode=${playback.episodeIndex + 1} ranks=${session.acceptedRanks()}")
