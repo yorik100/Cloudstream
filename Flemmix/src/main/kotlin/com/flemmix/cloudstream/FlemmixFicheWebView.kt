@@ -40,6 +40,8 @@ internal object FlemmixFicheWebView {
         val attemptedClicks: Int,
         val resolvedClicks: Int,
         val status: String,
+        // Original VF/VS group for each token, even if HTML parsing finds no player list.
+        val languagesByToken: Map<String, String> = emptyMap(),
     )
 
     private data class Target(val token: String, val language: String)
@@ -326,6 +328,9 @@ internal object FlemmixFicheWebView {
         pageUrl: String,
         episode: Int? = null,
         timeoutMs: Long = 30_000L,
+        onGroups: ((Map<String, String>) -> Unit)? = null,
+        onEmbed: ((token: String, url: String, language: String?) -> Unit)? = null,
+        onMedia: ((token: String, media: FlemmixMediaWebView.Media) -> Unit)? = null,
     ): Result = suspendCancellableCoroutine { continuation ->
         val parsed = runCatching { URI(pageUrl) }.getOrNull()
         if (parsed?.scheme != "https" || parsed.host.isNullOrBlank() || parsed.userInfo != null) {
@@ -341,6 +346,7 @@ internal object FlemmixFicheWebView {
         val done = AtomicBoolean(false)
         val activeToken = AtomicReference<String?>(null)
         val embeds = linkedMapOf<String, String>()
+        val languagesByToken = linkedMapOf<String, String>()
         val medias = linkedMapOf<String, FlemmixMediaWebView.Media>()
         val pendingMedias = linkedMapOf<String, Pair<String, Map<String, String>>>()
         var firstEmbed: String? = null
@@ -360,7 +366,8 @@ internal object FlemmixFicheWebView {
             scrollKeeper?.stop()
             scrollKeeper = null
             activeToken.set(null)
-            val result = Result(firstEmbed, embeds.toMap(), medias.toMap(), attempted, resolved, status)
+            val result = Result(firstEmbed, embeds.toMap(), medias.toMap(), attempted, resolved,
+                status, languagesByToken.toMap())
             main.post {
                 runCatching {
                     view?.let { w ->
@@ -416,14 +423,24 @@ internal object FlemmixFicheWebView {
             val agent = view?.settings?.userAgentString
             val origin = headers.entries.firstOrNull { it.key.equals("Origin", true) }?.value
                 ?.takeIf { runCatching { URI(it).scheme == "https" }.getOrDefault(false) }
-            medias[token] = FlemmixMediaWebView.Media(raw, referer, agent, origin)
+            val media = FlemmixMediaWebView.Media(raw, referer, agent, origin)
+            medias[token] = media
+            // Report the media immediately, not only after every other button
+            // has been clicked. This callback must remain non-blocking.
+            runCatching { onMedia?.invoke(token, media) }
             return true
         }
 
         fun saveEmbed(token: String, url: String) {
-            if (embeds.put(token, url) == null) resolved++
+            val previous = embeds.put(token, url)
+            if (previous == null) resolved++
             pendingMedias.remove(token)?.let { pending ->
                 storeMedia(token, pending.first, pending.second)
+            }
+            // Non-blocking notification: native HTTP extraction begins as soon
+            // as this iframe resolves, while the fiche WebView continues clicks.
+            if (previous != url) runCatching {
+                onEmbed?.invoke(token, url, languagesByToken[token])
             }
         }
 
@@ -463,6 +480,12 @@ internal object FlemmixFicheWebView {
         }
 
         fun collectGroups(w: WebView, groups: List<Group>) {
+            for (group in groups) {
+                for (target in group.targets) {
+                    languagesByToken.putIfAbsent(target.token, group.language)
+                }
+            }
+            runCatching { onGroups?.invoke(languagesByToken.toMap()) }
             fun nextGroup(groupIndex: Int) {
                 if (done.get()) return
                 if (groupIndex >= groups.size) {
