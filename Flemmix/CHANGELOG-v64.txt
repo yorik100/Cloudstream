@@ -1,0 +1,9 @@
+Flemmix v64 — Correction de compilation de la v63
+
+- Corrige deux affectations de référent vers le lien à l’intérieur du constructeur newExtractorLink (this.referer).
+- Exécute newExtractorLink dans une coroutine enfant pour les médias détectés par la WebView de fiche : le callback onMedia n’est pas suspend.
+- Préserve la découverte WebView continue et la file de vérification native HTTP (3 concurrents).
+- Aucun changement des paramètres de requête ou des protections de sites.
+
+Validation: erreurs Kotlin 1387, 1447 et 1457 corrigées dans le source.
+La compilation Android complète et la lecture réelle ne sont pas vérifiées dans cet environnement.

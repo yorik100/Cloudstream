@@ -885,7 +885,6 @@ class FlemmixProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
         onDiagnostic: (String) -> Unit,
-        allowWebViewFallback: Boolean = true,
     ): Boolean {
         val family = FlemmixHostFamilies.identify(server.label, server.url)
         val playerUrl = FlemmixHostFamilies.playerUrl(family, server.url)
@@ -992,7 +991,6 @@ class FlemmixProvider : MainAPI() {
         val visited = hashSetOf<String>()
         var httpState = "non testé"
         var htmlState = ""
-        var accessRestricted = false
         for (attempt in 0..2) {
             if (!visited.add(embedUrl)) break
             val response = try {
@@ -1014,7 +1012,6 @@ class FlemmixProvider : MainAPI() {
             val status = http.code
             httpState = "HTTP $status"
             if (status !in 200..299 || status == 204 || status == 205) {
-                if (status in setOf(401, 403, 429, 503)) accessRestricted = true
                 http.close()
                 break
             }
@@ -1034,7 +1031,6 @@ class FlemmixProvider : MainAPI() {
                 val unavailable = FlemmixEmbedParser.unavailable(html)
                 if (unavailable != null) {
                     htmlState = unavailable
-                    if (unavailable == "validation interactive") accessRestricted = true
                     break
                 }
                 htmlState = FlemmixEmbedParser.fingerprint(html)
@@ -1070,42 +1066,7 @@ class FlemmixProvider : MainAPI() {
         }
         onDiagnostic("$httpState${if (htmlState.isNotEmpty()) " ; $htmlState" else ""} ; 0 flux")
 
-        // WebView is used solely as a temporary media-URL observer. The final
-        // stream is always passed to CloudStream's native player. Never try to
-        // solve interactive challenges or fake user clicks.
-        if (allowWebViewFallback && family != null && family != "save" && !accessRestricted &&
-            FlemmixHostFamilies.isKnownHost(playerUrl)) {
-            val observed = try {
-                FlemmixMediaWebView.sniff(playerUrl, referer)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                FlemmixMediaWebView.Result(null, "erreur WebView")
-            }
-            onDiagnostic("WebView · ${observed.status}")
-            val media = observed.media
-            if (media != null && FlemmixNative.accepts(media.url, playerUrl)) {
-                val kind = FlemmixMediaWebView.mediaType(media.url)
-                val link = newExtractorLink(
-                    source = name,
-                    name = "$name · ${server.label} · WebView",
-                    url = media.url,
-                    type = when (kind) {
-                        "hls" -> ExtractorLinkType.M3U8
-                        "dash" -> ExtractorLinkType.DASH
-                        else -> ExtractorLinkType.VIDEO
-                    },
-                ) {
-                    this.referer = media.referer
-                    headers = buildMap {
-                        media.userAgent?.let { put("User-Agent", it) }
-                        media.origin?.let { put("Origin", it) }
-                    }
-                }
-                emit(link)
-                if (emitted) return true
-            }
-        }
+        // Fiche WebView discovers embed URLs only. This extractor is native-only.
         return false
     }
 
@@ -1261,7 +1222,7 @@ class FlemmixProvider : MainAPI() {
             opaque > 0 -> "Clé/signature non reconnue dans le HTML"
             else -> "Non nécessaire"
         }
-        var summary = "v64 · $state\nAdresses directes · $direct" +
+        var summary = "v65 · $state\nAdresses directes · $direct" +
             if (interactive) "\nBoutons fx1_ · $opaque\nPreuve de lecture · $proofState" else ""
         playbackReport = summary
         // For a series, try the attached WebView even if HTTP did not
@@ -1301,9 +1262,9 @@ class FlemmixProvider : MainAPI() {
                     "\nLecteurs testés :\n${extractorReports.takeLast(16).joinToString("\n")}" else "")
         }
         val referer = page.url
-        // Native HTTP extraction and WebView capture are independent. Launch a
-        // native-only extraction as soon as the fiche WebView reveals an iframe,
-        // without waiting for its remaining buttons or stopping that WebView.
+        // Native HTTP extraction and fiche discovery are independent. Launch a
+        // native-only extraction as soon as the fiche reveals an iframe, without
+        // waiting for its remaining buttons or pausing its discovery.
         // At most three simultaneous HTTP jobs; each has its own hard deadline.
         val nativeQueue = FlemmixParallelNative(this, maxConcurrent = 3, onError = { error ->
             extractorReports += "natif isolé : ${error.javaClass.simpleName}"
@@ -1326,7 +1287,7 @@ class FlemmixProvider : MainAPI() {
             if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) return
             val family = FlemmixHostFamilies.identify(readerName.orEmpty(), url)
             if (!FlemmixHostFamilies.isKnownHost(url) &&
-                FlemmixMediaWebView.mediaType(url) == null) return
+                !FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(uri.path.orEmpty())) return
             val identity = FlemmixHostFamilies.playerUrl(family, url).substringBefore('#')
             // A repeated callback for the same token must not start a duplicate
             // job; different VF/VOSTFR tokens still get independently labelled.
@@ -1359,7 +1320,6 @@ class FlemmixProvider : MainAPI() {
                                 subtitleCallback = { track -> nativeSubtitles.add(track) },
                                 callback = { link -> nativeLinks.add(link) },
                                 onDiagnostic = { note -> notes.add(note) },
-                                allowWebViewFallback = false,
                             )
                         }
                     } catch (cancelled: CancellationException) {
@@ -1377,11 +1337,14 @@ class FlemmixProvider : MainAPI() {
                         for (track in nativeSubtitles.toList()) subtitleCallback(track)
                         var received = 0
                         for (link in nativeLinks.toList()) {
-                            if (!FlemmixNative.accepts(link.url, url)) continue
+                            val verifiedDirectMedia =
+                                FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(uri.path.orEmpty()) &&
+                                link.url.substringBefore('#') == url.substringBefore('#')
+                            if (!FlemmixNative.accepts(link.url, url) && !verifiedDirectMedia) continue
                             val before = seenSources.size
                             val renamed = newExtractorLink(
                                 source = label.source,
-                                name = "${label.name} · Natif",
+                                name = label.name,
                                 url = link.url,
                                 type = link.type,
                             ) {
@@ -1411,8 +1374,8 @@ class FlemmixProvider : MainAPI() {
             val url = player.url ?: continue
             queueNative(player.opaqueToken, url, readerName = player.label)
         }
-        // One attached WebView for film or the specific episode selected in
-        // CloudStream. Observe its media requests in-place like Frembed VIP.
+        // One attached WebView for the requested film or episode. It stays on
+        // that fiche, exposes embed URLs, and NEVER extracts media or emits links.
         // Never use the site's default last episode for a different request.
         updateReport("WebView : ${request.episode?.let { "épisode $it" } ?: "film"} et lecteurs")
         val ficheClicks = try {
@@ -1429,45 +1392,6 @@ class FlemmixProvider : MainAPI() {
                     onEmbed = { token, url, language ->
                         queueNative(token, url, languageHint = language)
                     },
-                    onMedia = { token, media ->
-                        // A media request seen by the fiche WebView is delivered
-                        // immediately. Never wait for the remaining reader clicks.
-                        val kind = FlemmixMediaWebView.mediaType(media.url)
-                        if (kind != null) {
-                            val player = originalPlayersByToken[token]
-                                ?: FlemmixPlayer(
-                                    listOfNotNull(
-                                        FlemmixSourceNaming.languageFromGroup(tokenLanguages[token])?.title,
-                                        "Lecteur",
-                                    ).joinToString(" · "), null, token,
-                                )
-                            val label = FlemmixSourceNaming.describe(
-                                player, bilingualDetected.get(),
-                                tokenLanguages[token]?.let { mapOf(token to it) }.orEmpty(),
-                            )
-                            // onMedia is a regular WebView callback. The CloudStream
-                            // link builder is suspend, so schedule it as a child of
-                            // loadLinks on Main without blocking further discovery.
-                            launch(Dispatchers.Main.immediate) {
-                                callbackOnce(newExtractorLink(
-                                    source = label.source,
-                                    name = "${label.name} · WebView fiche",
-                                    url = media.url,
-                                    type = when (kind) {
-                                        "hls" -> ExtractorLinkType.M3U8
-                                        "dash" -> ExtractorLinkType.DASH
-                                        else -> ExtractorLinkType.VIDEO
-                                    },
-                                ) {
-                                    this.referer = media.referer
-                                    headers = buildMap {
-                                        media.userAgent?.let { put("User-Agent", it) }
-                                        media.origin?.let { put("Origin", it) }
-                                    }
-                                })
-                            }
-                        }
-                    },
                 )
             }
         } catch (cancelled: CancellationException) {
@@ -1477,7 +1401,6 @@ class FlemmixProvider : MainAPI() {
         }
         extractorReports += "Fiche WebView : ${ficheClicks?.status ?: "indisponible"}"
         val clickedEmbeds = ficheClicks?.embedsByToken.orEmpty()
-        val clickedMedia = ficheClicks?.mediaByToken.orEmpty()
         val languagesByToken = ficheClicks?.languagesByToken.orEmpty()
         if (servers.isEmpty() && request.type == "tv" && clickedEmbeds.isNotEmpty()) {
             // The chosen episode's WebView supplied the buttons and URLs.
@@ -1494,7 +1417,7 @@ class FlemmixProvider : MainAPI() {
             opaque = servers.size
             direct = 0
             interactive = true
-            summary = "v64 · $state\nAdresses directes · 0\nLecteurs de l’épisode détectés dans WebView · $opaque"
+            summary = "v65 · $state\nAdresses directes · 0\nLecteurs de l’épisode détectés dans WebView · $opaque"
         }
         if (servers.isEmpty()) {
             playbackReport = "$summary\nFiche WebView : ${ficheClicks?.status ?: "indisponible"}" +
@@ -1557,137 +1480,33 @@ class FlemmixProvider : MainAPI() {
                 }
                 else -> continue
             }
-            // A URL discovered by HTML, an initial iframe, or a late WebView
-            // capture is tested natively while the per-host media WebView runs.
-            queueNative(token, url, readerName = player.label,
-                preferredLabel = sourceLabel)
+            // The fiche WebView NEVER checks media or publishes CloudStream links.
+            // Its only output is the embed URL. The native queue, already running
+            // independently, is the sole publisher of playable sources.
+            queueNative(token, url, readerName = player.label, preferredLabel = sourceLabel)
             val family = FlemmixHostFamilies.identify(player.label, url)
             val identity = FlemmixHostFamilies.playerUrl(family, url).substringBefore('#')
             if (!seenEmbeds.add(identity)) {
-                updateReport("$step · adresse déjà traitée")
+                updateReport("$step · lecteur déjà découvert")
                 continue
             }
             tested++
-            val fromFiche = token?.let(clickedMedia::get)
-            if (fromFiche != null && FlemmixNative.accepts(fromFiche.url, url)) {
-                val kind = FlemmixMediaWebView.mediaType(fromFiche.url)
-                if (kind != null) {
-                    callbackOnce(newExtractorLink(
-                        source = sourceLabel.source,
-                        name = "${sourceLabel.name} · WebView fiche",
-                        url = fromFiche.url,
-                        type = when (kind) {
-                            "hls" -> ExtractorLinkType.M3U8
-                            "dash" -> ExtractorLinkType.DASH
-                            else -> ExtractorLinkType.VIDEO
-                        },
-                    ) {
-                        this.referer = fromFiche.referer
-                        headers = buildMap {
-                            fromFiche.userAgent?.let { put("User-Agent", it) }
-                            fromFiche.origin?.let { put("Origin", it) }
-                        }
-                    })
-                    extractorReports += "${player.label.take(35)} : média récupéré sur la fiche"
-                    updateReport("$step · source ajoutée depuis la fiche")
-                    continue
-                }
-            }
-            val server = FlemmixServer(player.label, url)
-            val host = runCatching { URI(server.url).host }.getOrNull().orEmpty()
-            val path = URI(server.url).path.orEmpty()
-            if (FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(path)) {
-                callbackOnce(
-                    newExtractorLink(
-                        source = sourceLabel.source,
-                        name = sourceLabel.name,
-                        url = server.url,
-                        type = when {
-                            path.endsWith(".m3u8", true) -> ExtractorLinkType.M3U8
-                            path.endsWith(".mpd", true) -> ExtractorLinkType.DASH
-                            else -> ExtractorLinkType.VIDEO
-                        },
-                    ) {
-                        this.referer = referer
-                        quality = getQualityFromName(server.label)
-                        headers = browserHeaders
-                    },
-                )
-                extractorReports += "${server.label.take(35)} [$host] : adresse vidéo directe"
-                updateReport("$step · flux transmis")
-                continue
-            }
-
-            // Do not call the failing native extractors or the HTML HTTP
-            // fallback again. Every discovered embed is observed automatically
-            // in a short-lived WebView. No player button is clicked.
-            if (!FlemmixHostFamilies.isKnownHost(server.url)) {
-                extractorReports += "${server.label.take(35)} [$host] : domaine hors liste WebView"
-                updateReport("$step · hébergeur ignoré")
-                continue
-            }
-            updateReport("$step [$host] · observation WebView en cours")
-            val hostStarted = android.os.SystemClock.elapsedRealtime()
-            val remaining = (65_000L - elapsedMs()).coerceIn(1L, 3_500L)
-            val observed = try {
-                withTimeoutOrNull(remaining + 250L) {
-                    FlemmixMediaWebView.sniff(
-                        server.url,
-                        referer,
-                        timeoutMs = remaining,
-                    )
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                extractorReports += "${server.label.take(35)} [$host] : WebView indisponible (${error.javaClass.simpleName})"
-                null
-            }
-            val sourcesBefore = seenSources.size
-            val media = observed?.media
-            if (media != null && FlemmixNative.accepts(media.url, server.url)) {
-                val kind = FlemmixMediaWebView.mediaType(media.url)
-                if (kind != null) {
-                    callbackOnce(
-                        newExtractorLink(
-                            source = sourceLabel.source,
-                            name = "${sourceLabel.name} · WebView",
-                            url = media.url,
-                            type = when (kind) {
-                                "hls" -> ExtractorLinkType.M3U8
-                                "dash" -> ExtractorLinkType.DASH
-                                else -> ExtractorLinkType.VIDEO
-                            },
-                        ) {
-                            this.referer = media.referer
-                            headers = buildMap {
-                                media.userAgent?.let { put("User-Agent", it) }
-                                media.origin?.let { put("Origin", it) }
-                            }
-                        },
-                    )
-                }
-            }
-            val received = seenSources.size > sourcesBefore
-            extractorReports += "${server.label.take(35)} [$host] : WebView ${observed?.status ?: "expiration"}" +
-                " ; ${if (received) "média transmis" else "aucun média exploitable"}" +
-                " ; ${android.os.SystemClock.elapsedRealtime() - hostStarted} ms"
-            updateReport("$step · ${if (received) "source ajoutée" else "aucune source"}")
+            updateReport("$step · adresse confiée à l'extracteur natif")
         }
 
-        // Collection and WebView sniffing are complete. Give already running
-        // native HTTP jobs a final bounded chance, then cancel stragglers.
-        val completedNative = nativeQueue.await(12_000L)
+        // Fiche discovery is complete. Native jobs were running throughout the
+        // WebView collection, and can finish without ever opening host WebViews.
+        val completedNative = nativeQueue.await(35_000L)
         if (!completedNative) nativeQueue.cancel()
         playbackReport = summary + "\nLecteurs fx1_ : $resolved résolus / $attempted tentés / $opaque détectés" +
             "\nSources uniques : ${seenSources.size}" +
             "\nNatif HTTP : ${nativeQueue.finished}/${nativeQueue.queued} testé(s), " +
-            "${nativeSources.get()} source(s) ajoutée(s) ; WebView en parallèle" +
+            "${nativeSources.get()} source(s) ajoutée(s) ; WebView de fiche uniquement" +
             (if (extractorReports.isNotEmpty()) "\nLecteurs testés :\n${extractorReports.take(200).joinToString("\n")}" else "") +
             when {
                 emitted.get() -> "\n${seenSources.size} flux transmis à CloudStream." + failure?.let { "\n$it" }.orEmpty()
                 !failure.isNullOrBlank() -> "\n$failure"
-                direct > 0 || resolved > 0 -> "\nAucun média récupéré automatiquement par WebView."
+                direct > 0 || resolved > 0 -> "\nAucun flux fourni par les extracteurs natifs."
                 proof == null && opaque > 0 -> "\nClé/signature Flemmix non reconnue."
                 else -> "\nAucune adresse exploitable renvoyée par Flemmix."
             }

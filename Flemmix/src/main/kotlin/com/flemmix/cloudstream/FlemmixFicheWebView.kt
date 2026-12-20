@@ -11,7 +11,6 @@ import android.view.MotionEvent
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -22,13 +21,13 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
 /**
  * One attached WebView, as with Frembed VIP: select the requested Flemmix
- * episode/language, activate its ordinary HTML buttons, and observe media
- * requests made by the resulting iframe. Playback itself remains native.
+ * episode/language and activate ordinary HTML buttons to obtain iframe URLs.
+ * It stays on the detail page and NEVER sniffs, checks or publishes media.
+ * Only native HTTP extractors publish sources to the CloudStream player.
  *
  * No trusted-event impersonation, token forgery or challenge handling.
  */
@@ -36,7 +35,6 @@ internal object FlemmixFicheWebView {
     data class Result(
         val firstEmbedUrl: String?,
         val embedsByToken: Map<String, String>,
-        val mediaByToken: Map<String, FlemmixMediaWebView.Media>,
         val attemptedClicks: Int,
         val resolvedClicks: Int,
         val status: String,
@@ -49,7 +47,7 @@ internal object FlemmixFicheWebView {
 
     private const val READY_WAIT_MS = 9_000L
     private const val CLICK_WAIT_MS = 2_000L
-    private const val MEDIA_SETTLE_MS = 650L
+    private const val IFRAME_SETTLE_MS = 140L
     private const val POLL_MS = 140L
 
     // Prevent any audio created by the temporary fiche WebView itself. The
@@ -229,6 +227,16 @@ internal object FlemmixFicheWebView {
         handler.post(attempt)
     }
 
+    /** Keep the top-level WebView on the original film/episode fiche. */
+    private fun sameFiche(original: String, candidate: String): Boolean = runCatching {
+        val a = URI(original)
+        val b = URI(candidate)
+        a.scheme.equals("https", true) && b.scheme.equals("https", true) &&
+            a.host.equals(b.host, true) &&
+            a.path.trimEnd('/') == b.path.trimEnd('/') &&
+            a.port == b.port
+    }.getOrDefault(false)
+
     private fun decodeJsString(value: String?): String =
         runCatching { JSONTokener(value ?: "null").nextValue() as? String }
             .getOrNull().orEmpty()
@@ -330,25 +338,21 @@ internal object FlemmixFicheWebView {
         timeoutMs: Long = 30_000L,
         onGroups: ((Map<String, String>) -> Unit)? = null,
         onEmbed: ((token: String, url: String, language: String?) -> Unit)? = null,
-        onMedia: ((token: String, media: FlemmixMediaWebView.Media) -> Unit)? = null,
     ): Result = suspendCancellableCoroutine { continuation ->
         val parsed = runCatching { URI(pageUrl) }.getOrNull()
         if (parsed?.scheme != "https" || parsed.host.isNullOrBlank() || parsed.userInfo != null) {
-            continuation.resume(Result(null, emptyMap(), emptyMap(), 0, 0, "fiche non HTTPS"))
+            continuation.resume(Result(null, emptyMap(), 0, 0, "fiche non HTTPS"))
             return@suspendCancellableCoroutine
         }
         if (episode != null && episode !in 1..500) {
-            continuation.resume(Result(null, emptyMap(), emptyMap(), 0, 0, "épisode invalide"))
+            continuation.resume(Result(null, emptyMap(), 0, 0, "épisode invalide"))
             return@suspendCancellableCoroutine
         }
 
         val main = Handler(Looper.getMainLooper())
         val done = AtomicBoolean(false)
-        val activeToken = AtomicReference<String?>(null)
         val embeds = linkedMapOf<String, String>()
         val languagesByToken = linkedMapOf<String, String>()
-        val medias = linkedMapOf<String, FlemmixMediaWebView.Media>()
-        val pendingMedias = linkedMapOf<String, Pair<String, Map<String, String>>>()
         var firstEmbed: String? = null
         var view: WebView? = null
         var scrollKeeper: FlemmixKeepPlayerVisible? = null
@@ -365,8 +369,7 @@ internal object FlemmixFicheWebView {
             deadline?.let(main::removeCallbacks)
             scrollKeeper?.stop()
             scrollKeeper = null
-            activeToken.set(null)
-            val result = Result(firstEmbed, embeds.toMap(), medias.toMap(), attempted, resolved,
+            val result = Result(firstEmbed, embeds.toMap(), attempted, resolved,
                 status, languagesByToken.toMap())
             main.post {
                 runCatching {
@@ -403,55 +406,13 @@ internal object FlemmixFicheWebView {
             }
         }
 
-        fun storeMedia(token: String, raw: String, headers: Map<String, String>): Boolean {
-            if (done.get() || medias.containsKey(token)) return false
-            val embed = embeds[token] ?: return false
-            if (!FlemmixNative.accepts(raw, embed)) return false
-            val headerReferer = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
-            // Avoid attributing a late media request from the previous host
-            // to the next reader while both iframe loads overlap.
-            if (headerReferer != null && FlemmixHostFamilies.isKnownHost(headerReferer)) {
-                val sourceHost = runCatching { URI(headerReferer).host }.getOrNull()
-                val playerHost = runCatching { URI(embed).host }.getOrNull()
-                if (sourceHost != null && playerHost != null &&
-                    !sourceHost.equals(playerHost, true) &&
-                    !sourceHost.endsWith(".$playerHost", true)) return false
-            }
-            val referer = headerReferer
-                ?.takeIf { runCatching { URI(it).scheme == "https" }.getOrDefault(false) }
-                ?: embed
-            val agent = view?.settings?.userAgentString
-            val origin = headers.entries.firstOrNull { it.key.equals("Origin", true) }?.value
-                ?.takeIf { runCatching { URI(it).scheme == "https" }.getOrDefault(false) }
-            val media = FlemmixMediaWebView.Media(raw, referer, agent, origin)
-            medias[token] = media
-            // Report the media immediately, not only after every other button
-            // has been clicked. This callback must remain non-blocking.
-            runCatching { onMedia?.invoke(token, media) }
-            return true
-        }
-
         fun saveEmbed(token: String, url: String) {
             val previous = embeds.put(token, url)
             if (previous == null) resolved++
-            pendingMedias.remove(token)?.let { pending ->
-                storeMedia(token, pending.first, pending.second)
-            }
             // Non-blocking notification: native HTTP extraction begins as soon
             // as this iframe resolves, while the fiche WebView continues clicks.
             if (previous != url) runCatching {
                 onEmbed?.invoke(token, url, languagesByToken[token])
-            }
-        }
-
-        fun observeMedia(raw: String, headers: Map<String, String>) {
-            if (done.get() || FlemmixMediaWebView.mediaType(raw) == null) return
-            val token = activeToken.get() ?: return
-            main.post {
-                if (done.get() || medias.containsKey(token)) return@post
-                if (!storeMedia(token, raw, headers) && !embeds.containsKey(token)) {
-                    pendingMedias.putIfAbsent(token, raw to headers)
-                }
             }
         }
 
@@ -489,7 +450,7 @@ internal object FlemmixFicheWebView {
             fun nextGroup(groupIndex: Int) {
                 if (done.get()) return
                 if (groupIndex >= groups.size) {
-                    finish("${resolved}/${attempted} iframe(s), ${medias.size} média(s), " +
+                    finish("${resolved}/${attempted} iframe(s), " +
                         "$usedGroups groupe(s), $unavailableGroups groupe(s) non sélectionné(s)")
                     return
                 }
@@ -499,13 +460,11 @@ internal object FlemmixFicheWebView {
                     fun clickAt(index: Int, previous: String) {
                         if (done.get()) return
                         if (index >= group.targets.size) {
-                            activeToken.set(null)
                             main.postDelayed({ nextGroup(groupIndex + 1) }, 100L)
                             return
                         }
                         val target = group.targets[index]
                         attempted++
-                        activeToken.set(target.token)
                         // First scroll the player into view, then perform the
                         // ordinary DOM click. No isTrusted impersonation.
                         scrollKeeper?.beforeCapture(1_100L) { inView ->
@@ -536,8 +495,8 @@ internal object FlemmixFicheWebView {
                                             if (firstAlreadyActive) firstEmbed = current
                                         }
                                         if (accepted) {
-                                            // Give the embedded browser time to request its manifest.
-                                            main.postDelayed({ clickAt(index + 1, current) }, MEDIA_SETTLE_MS)
+                                            // Give the page a short moment to update the iframe.
+                                            main.postDelayed({ clickAt(index + 1, current) }, IFRAME_SETTLE_MS)
                                         } else if (android.os.SystemClock.elapsedRealtime() - start >= CLICK_WAIT_MS) {
                                             main.postDelayed({ clickAt(index + 1, current.ifBlank { previous }) }, 80L)
                                         } else {
@@ -567,12 +526,10 @@ internal object FlemmixFicheWebView {
                     // The site's .clicbtn handler automatically clicks its first
                     // reader. Preserve that response before starting readers 2/3.
                     readIframe(w) { beforeSelection ->
-                        activeToken.set(group.targets.first().token)
                         w.evaluateJavascript(episodeSelectScript(episode, group.language)) { returned ->
                             if (done.get()) return@evaluateJavascript
                             if (decodeJsString(returned) != "selected") {
                                 unavailableGroups++
-                                activeToken.set(null)
                                 nextGroup(groupIndex + 1)
                                 return@evaluateJavascript
                             }
@@ -593,7 +550,7 @@ internal object FlemmixFicheWebView {
                                                     FlemmixHostFamilies.isKnownHost(current)) {
                                                     saveEmbed(group.targets.first().token, current)
                                                     attempted++
-                                                    main.postDelayed({ startButtons(1, current) }, MEDIA_SETTLE_MS)
+                                                    main.postDelayed({ startButtons(1, current) }, IFRAME_SETTLE_MS)
                                                 } else if (android.os.SystemClock.elapsedRealtime() - waitStart >= 850L) {
                                                     // No auto-switch, click the first
                                                     // player normally inside the chosen block.
@@ -606,8 +563,7 @@ internal object FlemmixFicheWebView {
                                         main.postDelayed({ waitForAutoPlayer() }, 150L)
                                     } else if (android.os.SystemClock.elapsedRealtime() - started > 1_800L) {
                                         unavailableGroups++
-                                        activeToken.set(null)
-                                        nextGroup(groupIndex + 1)
+                                                nextGroup(groupIndex + 1)
                                     } else {
                                         main.postDelayed({ awaitSelected() }, POLL_MS)
                                     }
@@ -652,18 +608,17 @@ internal object FlemmixFicheWebView {
                             view.evaluateJavascript(muteMediaScript, null)
                         }
 
-                        override fun shouldInterceptRequest(
+                        // This WebView is deliberately fiche-only. Prevent top-level
+                        // navigation to players, adverts or unrelated pages. Iframes
+                        // may still load normally so their src can be observed.
+                        override fun shouldOverrideUrlLoading(
                             view: WebView,
                             request: WebResourceRequest,
-                        ): WebResourceResponse? {
-                            if (!done.get() && request.method == "GET") {
-                                val uri = request.url.toString()
-                                if (FlemmixMediaWebView.mediaType(uri) != null) {
-                                    observeMedia(uri, request.requestHeaders)
-                                }
-                            }
-                            return null
-                        }
+                        ): Boolean = request.isForMainFrame && !sameFiche(pageUrl, request.url.toString())
+
+                        @Suppress("DEPRECATION")
+                        override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
+                            !sameFiche(pageUrl, url)
                     }
                 }
                 view = w
@@ -683,7 +638,7 @@ internal object FlemmixFicheWebView {
                     return@post
                 }
 
-                val timeout = Runnable { finish("expiration : ${resolved}/${attempted} iframe(s), ${medias.size} média(s)") }
+                val timeout = Runnable { finish("expiration : ${resolved}/${attempted} iframe(s)") }
                 deadline = timeout
                 main.postDelayed(timeout, timeoutMs)
                 w.loadUrl(pageUrl)
