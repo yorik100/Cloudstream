@@ -18,7 +18,7 @@ Ce dépôt contient plusieurs extensions pour [CloudStream](https://github.com/r
 
 Note 1 : Si tu transformes ton ordinateur en télé Android TV (dualboot/emulateur) alors cette application ne marchera pas (????).
 
-Note 2 : Si tu es le propriétaire de GoStrm, contacte moi sur Discord - yorik100
+Note 2 : Si tu es le propriétaire de GoStrm, contacte moi sur Discord - yorik100 ou Telegram @yorik100GG
 
 ### Frembed
 
@@ -33,6 +33,8 @@ Note 2 : Si tu es le propriétaire de GoStrm, contacte moi sur Discord - yorik10
 - Indicateur du temps restant lorsqu'un épisode de série n'est pas encore sorti.
 - Affichage du nom et de la description des épisodes.
 - Résolution automatique du domaine actif.
+
+Note : Si tu es le propriétaire de Frembed et que tu n'es pas d'accord, contacte-moi sur Discord - yorik100 ou Telegram @yorik100GG
 
 ### Purstream
 
