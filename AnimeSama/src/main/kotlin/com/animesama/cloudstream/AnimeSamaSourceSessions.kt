@@ -7,12 +7,9 @@ import java.net.URI
  * One bounded lookup for an episode, shared by successive player requests.
  * Exactly one playable media URL is retained per published reader rank.
  * Different reader ranks are independent, even when they resolve to the
- * same media URL. No result is emitted until the other ranks are processed.
- *
- * Strict all-before-play contract: collect without calling the host callbacks,
- * then publish the complete batch when the worker finishes (or times out).
- * Otherwise CloudStream/CS3D can auto-start and cancel its source scan after
- * the first resolved reader, leaving the other readers unavailable.
+ * same media URL. Each validated reader is delivered to CloudStream as soon
+ * as it is ready, without waiting for any slower or unavailable reader.
+ * The remaining extraction jobs continue in the independent source worker.
  */
 internal class AnimeSamaSourceSessions<K, L, S>(
     private val cacheMs: Long = 120_000L,
@@ -53,9 +50,15 @@ internal class AnimeSamaSourceSessions<K, L, S>(
                 return@synchronized false
             }
             links[rank] = link
-            // Do not invoke the host callback yet. Its first result may cause
-            // immediate playback and cancellation of all other pending readers.
-            // Every usable link stays buffered until finish().
+            // Publish each validated reader immediately; don't hold it until
+            // the slowest (or unavailable) reader has finished. The worker
+            // runs separately from CloudStream's loadLinks job.
+            linkSink?.let { sink ->
+                ASDebug.log("HOST CALLBACK start rank=$rank")
+                runCatching { sink(link) }
+                    .onSuccess { ASDebug.log("HOST CALLBACK ok rank=$rank") }
+                    .onFailure { ASDebug.log("HOST CALLBACK error rank=$rank ${it.javaClass.simpleName}") }
+            }
             true
         }
 
@@ -64,20 +67,25 @@ internal class AnimeSamaSourceSessions<K, L, S>(
                 val id = language to urlKey(url)
                 if (!subtitles.containsKey(id)) {
                     subtitles[id] = subtitle
+                    subtitleSink?.let { sink ->
+                        runCatching { sink(subtitle) }.onFailure {
+                            ASDebug.log("SUBTITLE CALLBACK error ${it.javaClass.simpleName}")
+                        }
+                    }
                 }
             }
         }
 
         internal fun subscribe(onLink: (L) -> Unit, onSubtitle: (S) -> Unit) {
-            // An in-flight session must not leak partial results on re-entry.
-            // Only a finished session may replay its cached batch.
-            linkSink = onLink
-            subtitleSink = onSubtitle
-            if (complete) {
-                subtitles.values.forEach { subtitle -> runCatching { onSubtitle(subtitle) } }
-                links.toSortedMap().forEach { (rank, link) ->
-                    ASDebug.log("HOST CALLBACK start rank=$rank")
-                    runCatching { onLink(link) }.onSuccess { ASDebug.log("HOST CALLBACK ok rank=$rank") }.onFailure { ASDebug.log("HOST CALLBACK error rank=$rank ${it.javaClass.simpleName}") }
+            // A re-entering host gets the links already validated, even if
+            // the remaining readers are still being resolved.
+            linkSink = if (complete) null else onLink
+            subtitleSink = if (complete) null else onSubtitle
+            subtitles.values.forEach { subtitle -> runCatching { onSubtitle(subtitle) } }
+            links.toSortedMap().forEach { (rank, link) ->
+                ASDebug.log("HOST CALLBACK replay rank=$rank complete=$complete")
+                runCatching { onLink(link) }.onFailure {
+                    ASDebug.log("HOST CALLBACK error rank=$rank ${it.javaClass.simpleName}")
                 }
             }
         }
@@ -90,22 +98,10 @@ internal class AnimeSamaSourceSessions<K, L, S>(
             if (closed || complete) return@synchronized
             ASDebug.log("SESSION FINISH expected=$expectedRanks actual=${links.keys} sink=${linkSink != null}")
             complete = true
-            // Publish all completed results back-to-back, with no suspension
-            // between callbacks. Subtitles are available before the player sees
-            // the first video link. There is deliberately no early release.
-            val onLink = linkSink
-            val onSubtitle = subtitleSink
+            // Every validated link was already sent by publish(). Finish
+            // only closes the session and releases the host callbacks.
             linkSink = null
             subtitleSink = null
-            if (onSubtitle != null) {
-                subtitles.values.forEach { track -> runCatching { onSubtitle(track) } }
-            }
-            if (onLink != null) {
-                links.toSortedMap().forEach { (rank, link) ->
-                    ASDebug.log("HOST CALLBACK start rank=$rank")
-                    runCatching { onLink(link) }.onSuccess { ASDebug.log("HOST CALLBACK ok rank=$rank") }.onFailure { ASDebug.log("HOST CALLBACK error rank=$rank ${it.javaClass.simpleName}") }
-                }
-            }
         }
 
         internal fun stop() {

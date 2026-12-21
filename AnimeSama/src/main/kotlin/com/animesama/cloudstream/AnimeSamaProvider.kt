@@ -729,7 +729,11 @@ class AnimeSamaProvider : MainAPI() {
         // Rank only candidates belonging to this reader. Reject confirmed
         // silent renditions and prefer HLS when audio evidence is comparable.
         var emitted = false
-        for (link in NativeAudioSelection.ranked(verified)) {
+        val ranked = NativeAudioSelection.ranked(verified)
+        // With progressive links, subtitles must reach the host before the
+        // first video callback (which may trigger immediate playback).
+        if (ranked.isNotEmpty()) tracks.forEach(subtitleCallback)
+        for (link in ranked) {
             // Preserve specialized link classes. Standard extractor links can
             // also show the reader number and whether this is the backup.
             val accepted = if (directType != null || link.javaClass != ExtractorLink::class.java) {
@@ -748,8 +752,7 @@ class AnimeSamaProvider : MainAPI() {
                 break // One working source per published reader.
             }
         }
-        if (emitted) tracks.forEach(subtitleCallback)
-        else Log.i(TAG, "Aucun lien exploitable $label : hébergeur=${uri.host} " +
+        if (!emitted) Log.i(TAG, "Aucun lien exploitable $label : hébergeur=${uri.host} " +
             "candidatsExtracteur=${links.size} typeDirect=${directType != null}")
         return emitted
     }
@@ -776,9 +779,6 @@ class AnimeSamaProvider : MainAPI() {
         // Signed direct media must follow the same audio rules as extracted
         // embeds. If it is provably silent, let this reader try its fallback.
         val selected = NativeAudioSelection.best(listOf(nativeLink)) ?: run { ASDebug.log("AUDIO REJECT rank=$rank"); return false }
-        val accepted = callback(selected)
-        ASDebug.log("SIGNED CALLBACK rank=$rank accepted=$accepted")
-        if (!accepted) return false
         for (track in source.subtitles) {
             subtitleCallback(newSubtitleFile(track.language, track.url) {
                 if (URI(track.url).rawAuthority == URI(source.url).rawAuthority) {
@@ -786,7 +786,9 @@ class AnimeSamaProvider : MainAPI() {
                 }
             })
         }
-        return true
+        val accepted = callback(selected)
+        ASDebug.log("SIGNED CALLBACK rank=$rank accepted=$accepted")
+        return accepted
     }
 
     override suspend fun loadLinks(
@@ -794,7 +796,7 @@ class AnimeSamaProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        ASDebug.log("LOAD LINKS v28 casting=$isCasting")
+        ASDebug.log("LOAD LINKS v29 casting=$isCasting")
         val playback = Playback.decode(data) ?: run { ASDebug.log("DECODE FAILED"); return false }
         val (session, created) = sourceSessions.begin(playback, callback, subtitleCallback)
         ASDebug.log("SESSION created=$created episode=${playback.episodeIndex + 1} ranks=${session.acceptedRanks()}")
@@ -804,21 +806,21 @@ class AnimeSamaProvider : MainAPI() {
                     withTimeout(150_000L) { loadEpisodeLinks(playback, session) }
                 } catch (e: CancellationException) {
                     ASDebug.log("WORKER CANCEL ${e.javaClass.simpleName}")
-                    // Time limit / player closed: release only the completed batch.
+                    // Time limit / player closed: any validated links were already delivered.
                 } catch (error: Exception) {
                     Log.w(TAG, "Résolution des autres lecteurs interrompue (${error.javaClass.simpleName})")
                 } finally {
                     ASDebug.log("WORKER FINISH ranks=${session.acceptedRanks()}")
                     session.finish()
-                    Log.i(TAG, "Recherche complète, sources transmises en lot : ${session.acceptedRanks().size} lecteurs")
+                    Log.i(TAG, "Recherche complète, sources transmises au fil de l'eau : ${session.acceptedRanks().size} lecteurs")
                 }
             }
             session.start(worker)
         }
-        // Do not trigger player auto-start before all usable readers have been
-        // checked. finish() emits the entire batch of distinct reader links.
-        // If the host cancels this call, the independent worker still finishes
-        // and keeps its result available to the next loadLinks request.
+        // Keep loadLinks alive while the independent worker searches the other
+        // readers, but deliver each validated reader immediately in publish().
+        // Returning before the first callback can make some hosts treat the
+        // episode as empty. A cancelled host request cannot stop the worker.
         session.worker?.join()
         ASDebug.log("LOAD LINKS END ranks=${session.acceptedRanks()}")
         return session.hasSources()
@@ -850,7 +852,7 @@ class AnimeSamaProvider : MainAPI() {
         fun forReader(rank: Int): (ExtractorLink) -> Boolean = { link ->
             session.publish(rank, link.url, link).also {
                 ASDebug.log("PUBLISH rank=$rank accepted=$it type=${link.type} host=${ASDebug.host(link.url)}")
-                if (it) Log.i(TAG, "Source résolue (en attente du lot) : lecteur $rank")
+                if (it) Log.i(TAG, "Source transmise immédiatement : lecteur $rank")
             }
         }
         val directSlots = Semaphore(3)
