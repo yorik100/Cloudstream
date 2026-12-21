@@ -609,6 +609,7 @@ class AnimeSamaProvider : MainAPI() {
         // Keep Ansembed's existing fast path: it is a separate, known player
         // family and does not need a VOE metadata probe before HLS fallback.
         val isAnsembed = uri.host == "ansembed.net" || uri.host.endsWith(".ansembed.net")
+        val isSendvid = AnimeSamaSendvidFallback.isSendvid(uri.host)
         ASDebug.log("EXTRACT $label host=${uri.host} direct=$directType")
         val links = CopyOnWriteArrayList<ExtractorLink>()
         val tracks = CopyOnWriteArrayList<SubtitleFile>()
@@ -635,12 +636,50 @@ class AnimeSamaProvider : MainAPI() {
                 }
             } ?: ASDebug.log("NATIVE $label timeout=20000ms host=${uri.host}")
 
+            // CloudStream's built-in Sendvid extractor currently only handles
+            // og:video:secure_url when it is HLS. HTML5 video/source tags and
+            // direct MP4 metadata are invisible to it. Preserve native first;
+            // only inspect the official Sendvid page if it returned no link.
+            if (links.isEmpty() && isSendvid) {
+                val attemptedPages = linkedSetOf(source)
+                AnimeSamaSendvidFallback.embedPage(source)?.let(attemptedPages::add)
+                withTimeoutOrNull(15_000L) {
+                    for (playerUrl in attemptedPages) {
+                        try {
+                            val page = app.get(playerUrl,
+                                referer = if (playerUrl == source) referer else source,
+                                headers = AnimeSamaDomainResolver.HEADERS,
+                                cacheTime = 0, timeout = 7L)
+                            val candidates = AnimeSamaSendvidFallback.parse(page.text, page.url)
+                            ASDebug.log("SENDVID HTML5 $label code=${page.code} " +
+                                "pageHost=${ASDebug.host(page.url)} candidates=${candidates.size}")
+                            val mediaOrigin = URI(page.url).let { "${it.scheme}://${it.rawAuthority}" }
+                            for (candidate in candidates) {
+                                links.add(newExtractorLink(this@AnimeSamaProvider.name,
+                                    "Anime-Sama · $label · Sendvid HTML5", candidate.url,
+                                    if (candidate.format == AnimeSamaSendvidFallback.Format.HLS)
+                                        ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO) {
+                                    this.referer = page.url
+                                    headers = AnimeSamaDomainResolver.HEADERS + ("Origin" to mediaOrigin)
+                                })
+                            }
+                            if (links.isNotEmpty()) break
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            ASDebug.log("SENDVID HTML5 ERROR $label " +
+                                "host=${ASDebug.host(playerUrl)} error=${error.javaClass.simpleName}")
+                        }
+                    }
+                } ?: ASDebug.log("SENDVID HTML5 TIMEOUT $label")
+            }
+
             // The URL comes from Anime-Sama's own player API. VOE rotates its
             // domains, sometimes through several HTTP 302s. Never identify
             // VOE by hostname: try the *native* Voe extractor on /e/<id>
             // URLs, or on pages whose metadata identifies VOE. An /e/ URL is
             // only a candidate, not proof: native Voe must produce a stream.
-            if (links.isEmpty() && uri.scheme.equals("https", true) && !isAnsembed) {
+            if (links.isEmpty() && uri.scheme.equals("https", true) && !isAnsembed && !isSendvid) {
                 val playerShape = AnimeSamaNativeVoeRouting.isVoeEmbedCandidate(source)
                 var pageEvidence = false
                 if (!playerShape) {
@@ -758,11 +797,11 @@ class AnimeSamaProvider : MainAPI() {
     }
 
     private suspend fun emitSigned(
-        rank: Int, source: AnimeSamaPlayer.Source,
+        rank: Int, source: AnimeSamaPlayer.Source, label: String,
         subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Boolean,
     ): Boolean {
-        // The backup is a candidate for this reader, not another reader.
-        val label = "Lecteur $rank"
+        // Keep the upstream raw rank for signing and de-duplication, while
+        // the source label follows the visible ordinal in the episode UI.
         ASDebug.log("SIGNED EMIT rank=$rank type=${source.type} backup=${source.backup} host=${ASDebug.host(source.url)}")
         val type = when (source.type) {
             AnimeSamaPlayer.Type.EMBED ->
@@ -796,7 +835,7 @@ class AnimeSamaProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        ASDebug.log("LOAD LINKS v29 casting=$isCasting")
+        ASDebug.log("LOAD LINKS v30 casting=$isCasting")
         val playback = Playback.decode(data) ?: run { ASDebug.log("DECODE FAILED"); return false }
         val (session, created) = sourceSessions.begin(playback, callback, subtitleCallback)
         ASDebug.log("SESSION created=$created episode=${playback.episodeIndex + 1} ranks=${session.acceptedRanks()}")
@@ -840,6 +879,12 @@ class AnimeSamaProvider : MainAPI() {
             return@coroutineScope false
         }
         val declared = page.players.getOrNull(playback.episodeIndex).orEmpty()
+        // Example: upstream exposes eps1,eps2,eps3,eps5. The fourth visible
+        // reader is still raw rank 5 for signing, but should be named Lecteur 4.
+        val visibleRanks = declared.filterNot { it.removed }.map { it.rank }.distinct().sorted()
+        val displayByRank = visibleRanks.mapIndexed { index, rank -> rank to index + 1 }.toMap()
+        fun displayLabel(rawRank: Int): String = "Lecteur ${displayByRank[rawRank] ?: rawRank}"
+        ASDebug.log("DISPLAY RANKS " + displayByRank.entries.joinToString { "${it.key}->${it.value}" })
         ASDebug.log("DISCOVERY episode=${playback.episodeIndex + 1} readers=${declared.map { "${it.rank}:signed=${it.signed}:removed=${it.removed}:id=${it.id != null}:url=${it.url != null}" }} csrf=${!page.csrf.isNullOrBlank()} token=${!page.token.isNullOrBlank()}")
         session.expectReaders(declared.filterNot { it.removed }.map { it.rank }.toSet())
         Log.i(TAG, "Épisode ${playback.episodeIndex + 1} : lecteurs publiés=" +
@@ -866,7 +911,7 @@ class AnimeSamaProvider : MainAPI() {
                 directSlots.withPermit {
                     if (!session.hasRank(rank)) {
                         try {
-                            emitSource(url, "Lecteur $rank", referer, safeSubtitle, forReader(rank))
+                            emitSource(url, displayLabel(rank), referer, safeSubtitle, forReader(rank))
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (error: Exception) {
@@ -890,7 +935,7 @@ class AnimeSamaProvider : MainAPI() {
                 // Exactly one playable source per published reader, but try
                 // every signed reader independently, including 2 and 3.
                 when (player.play(playback.episodeIndex, skip = session.acceptedRanks()) { rank, source ->
-                    emitSigned(rank, source, safeSubtitle, forReader(rank))
+                    emitSigned(rank, source, displayLabel(rank), safeSubtitle, forReader(rank))
                 }.also { state -> Log.i(TAG, "Résolution lecteurs signés : $state " +
                     "rangsAcceptés=${session.acceptedRanks().sorted()}") }) {
                     AnimeSamaPlayer.Result.PLAYED, AnimeSamaPlayer.Result.UNAVAILABLE -> break
