@@ -24,6 +24,7 @@ import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.getQualityFromName
+import com.lagradost.cloudstream3.extractors.Voe
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
@@ -615,15 +616,63 @@ class AnimeSamaProvider : MainAPI() {
                 headers = AnimeSamaDomainResolver.HEADERS
             })
         } else {
-            // Extractor callbacks cannot suspend. Keep the original links (quality,
-            // headers and audio tracks) and check their media after extraction.
+            // Native CloudStream extraction is always the primary path for all
+            // three readers. A successful dispatch is NOT proof of a link:
+            // loadExtractor can return true without calling the callback.
             withTimeoutOrNull(20_000L) {
                 try {
-                    loadExtractor(source, referer, subtitleCallback = { tracks.add(it) }) { links.add(it) }
+                    val routed = loadExtractor(source, referer,
+                        subtitleCallback = { tracks.add(it) }) { links.add(it) }
+                    ASDebug.log("NATIVE $label routed=$routed candidates=${links.size} host=${uri.host}")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
+                    ASDebug.log("NATIVE $label error=${error.javaClass.simpleName}")
                     Log.w(TAG, "Extracteur $label indisponible (${error.javaClass.simpleName})")
+                }
+            } ?: ASDebug.log("NATIVE $label timeout=20000ms host=${uri.host}")
+
+            // VOE frequently rotates through unrelated domains. The native
+            // Voe extractor is available in CloudStream, but loadExtractor
+            // dispatches by known hostname and can miss the fresh alias.
+            // Invoke that SAME native class with the live domain as mainUrl;
+            // do not introduce a custom video parser or hardcode episode URLs.
+            if (links.isEmpty() && uri.scheme.equals("https", true) &&
+                !uri.host.isNullOrBlank() &&
+                !AnimeSamaNativeVoeRouting.isKnownNonVoe(uri.host)) {
+                var voeAlias = AnimeSamaNativeVoeRouting.isKnownAlias(uri.host)
+                if (!voeAlias) {
+                    withTimeoutOrNull(7_000L) {
+                        try {
+                            val page = app.get(source, referer = referer,
+                                cacheTime = 0, timeout = 6L)
+                            voeAlias = AnimeSamaNativeVoeRouting.isVoePage(page.text)
+                            ASDebug.log("VOE IDENTIFY $label code=${page.code} " +
+                                "finalHost=${ASDebug.host(page.url)} nativeVoe=$voeAlias")
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            ASDebug.log("VOE IDENTIFY $label error=${error.javaClass.simpleName}")
+                        }
+                    }
+                }
+                if (voeAlias) {
+                    val currentOrigin = "${uri.scheme}://${uri.rawAuthority}"
+                    withTimeoutOrNull(20_000L) {
+                        try {
+                            val nativeVoe = object : Voe() {
+                                override val mainUrl: String = currentOrigin
+                            }
+                            nativeVoe.getUrl(source, referer,
+                                subtitleCallback = { tracks.add(it) }) { links.add(it) }
+                            ASDebug.log("VOE NATIVE ALIAS $label " +
+                                "host=${uri.host} candidates=${links.size}")
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            ASDebug.log("VOE NATIVE ALIAS $label error=${error.javaClass.simpleName}")
+                        }
+                    } ?: ASDebug.log("VOE NATIVE ALIAS $label timeout=20000ms")
                 }
             }
         }
@@ -741,7 +790,7 @@ class AnimeSamaProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        ASDebug.log("LOAD LINKS v26 casting=$isCasting")
+        ASDebug.log("LOAD LINKS v27 casting=$isCasting")
         val playback = Playback.decode(data) ?: run { ASDebug.log("DECODE FAILED"); return false }
         val (session, created) = sourceSessions.begin(playback, callback, subtitleCallback)
         ASDebug.log("SESSION created=$created episode=${playback.episodeIndex + 1} ranks=${session.acceptedRanks()}")
