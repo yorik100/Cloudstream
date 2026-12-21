@@ -1,1 +1,0 @@
-Accueil : concurrence bornée à six requêtes de fiches/saisons, cache partagé 30 minutes, verrou par groupe de clés pour éviter les doublons. Ordre des cartes et découverte des langues conservés. Extraction vidéo inchangée. Compilation Android non vérifiée.
