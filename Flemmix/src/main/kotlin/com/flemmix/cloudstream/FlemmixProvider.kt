@@ -1351,9 +1351,12 @@ class FlemmixProvider : MainAPI() {
                                 link.url.substringBefore('#') == url.substringBefore('#')
                             if (!FlemmixNative.accepts(link.url, url) && !verifiedDirectMedia) continue
                             val before = seenSources.size
+                            val publishedLabel = FlemmixSourceNaming.withResolvedHost(
+                                label, url, link.source,
+                            )
                             val renamed = newExtractorLink(
-                                source = label.source,
-                                name = label.name,
+                                source = publishedLabel.source,
+                                name = publishedLabel.name,
                                 url = link.url,
                                 type = link.type,
                             ) {

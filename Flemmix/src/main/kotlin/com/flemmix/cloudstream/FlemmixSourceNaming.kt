@@ -58,6 +58,54 @@ internal object FlemmixSourceNaming {
         ).map { it.value }
     }
 
+    // The raw fiche often shows only "Lecteur HD" until its JavaScript
+    // decodes data-n. By the time the native extractor returns a stream, the
+    // embed URL is known: use its host family to restore the *actual* reader
+    // name instead of publishing several identical "Flemmix · Lecteur" rows.
+    // Never override a meaningful name advertised by the site.
+    private val genericReader = Regex(
+        """^(?:Lecteur|Player)(?:\s*(?:#?\d+|HD|FHD|4K))*$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val hostNames = mapOf(
+        "vidara" to "Vidara",
+        "voe" to "Voe",
+        "mixdrop" to "MixDrop",
+        "lulu" to "LuLuTV",
+        "vidmoly" to "Vidmoly",
+        "dood" to "DdStream",
+        "uqload" to "Uqload",
+        "fire" to "Fire",
+        "wish" to "StreamWish",
+        "save" to "Save",
+    )
+
+    fun withResolvedHost(
+        label: SourceLabel,
+        embedUrl: String,
+        nativeSource: String? = null,
+    ): SourceLabel {
+        // Extract only the reader suffix: preserve "Flemmix", "VF" and
+        // "VOSTFR" as CloudStream's preferred-source identifiers.
+        val currentReader = label.name.substringAfterLast(" · ").trim()
+        if (!genericReader.matches(currentReader)) return label
+
+        val hostReader = FlemmixHostFamilies.identify("", embedUrl)?.let(hostNames::get)
+        // If a future host is not mapped yet, trust its *native extractor's*
+        // real name, but never a generic or Flemmix provider label.
+        val nativeReader = nativeSource?.trim()?.takeIf { candidate ->
+            candidate.length in 2..40 &&
+                !genericReader.matches(candidate) &&
+                !candidate.startsWith("Flemmix", ignoreCase = true) &&
+                !candidate.contains('·') &&
+                !candidate.contains('/') &&
+                candidate.none { it.isISOControl() }
+        }
+        val reader = hostReader ?: nativeReader ?: return label
+        return label.copy(name = label.name.dropLast(currentReader.length) + reader)
+    }
+
     fun describe(
         player: FlemmixPlayer,
         hasBothLanguages: Boolean,
