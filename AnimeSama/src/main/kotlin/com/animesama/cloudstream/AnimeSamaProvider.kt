@@ -606,6 +606,9 @@ class AnimeSamaProvider : MainAPI() {
         val uri = runCatching { URI(source) }.getOrNull() ?: return false
         if (uri.scheme !in setOf("https", "http") || uri.host.isNullOrBlank() || uri.userInfo != null) return false
         val directType = mediaType(source)
+        // Keep Ansembed's existing fast path: it is a separate, known player
+        // family and does not need a VOE metadata probe before HLS fallback.
+        val isAnsembed = uri.host == "ansembed.net" || uri.host.endsWith(".ansembed.net")
         ASDebug.log("EXTRACT $label host=${uri.host} direct=$directType")
         val links = CopyOnWriteArrayList<ExtractorLink>()
         val tracks = CopyOnWriteArrayList<SubtitleFile>()
@@ -632,52 +635,53 @@ class AnimeSamaProvider : MainAPI() {
                 }
             } ?: ASDebug.log("NATIVE $label timeout=20000ms host=${uri.host}")
 
-            // VOE frequently rotates through unrelated domains. The native
-            // Voe extractor is available in CloudStream, but loadExtractor
-            // dispatches by known hostname and can miss the fresh alias.
-            // Invoke that SAME native class with the live domain as mainUrl;
-            // do not introduce a custom video parser or hardcode episode URLs.
-            if (links.isEmpty() && uri.scheme.equals("https", true) &&
-                !uri.host.isNullOrBlank() &&
-                !AnimeSamaNativeVoeRouting.isKnownNonVoe(uri.host)) {
-                var voeAlias = AnimeSamaNativeVoeRouting.isKnownAlias(uri.host)
-                if (!voeAlias) {
+            // The URL comes from Anime-Sama's own player API. VOE rotates its
+            // domains, sometimes through several HTTP 302s. Never identify
+            // VOE by hostname: try the *native* Voe extractor on /e/<id>
+            // URLs, or on pages whose metadata identifies VOE. An /e/ URL is
+            // only a candidate, not proof: native Voe must produce a stream.
+            if (links.isEmpty() && uri.scheme.equals("https", true) && !isAnsembed) {
+                val playerShape = AnimeSamaNativeVoeRouting.isVoeEmbedCandidate(source)
+                var pageEvidence = false
+                if (!playerShape) {
                     withTimeoutOrNull(7_000L) {
                         try {
+                            // app.get follows the usual HTTP redirects; we
+                            // inspect the destination's metadata, not its host.
                             val page = app.get(source, referer = referer,
                                 cacheTime = 0, timeout = 6L)
-                            voeAlias = AnimeSamaNativeVoeRouting.isVoePage(page.text)
+                            pageEvidence = AnimeSamaNativeVoeRouting.isVoePage(page.text)
                             ASDebug.log("VOE IDENTIFY $label code=${page.code} " +
-                                "finalHost=${ASDebug.host(page.url)} nativeVoe=$voeAlias")
+                                "finalHost=${ASDebug.host(page.url)} metadata=$pageEvidence")
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (error: Exception) {
                             ASDebug.log("VOE IDENTIFY $label error=${error.javaClass.simpleName}")
                         }
-                    }
+                    } ?: ASDebug.log("VOE IDENTIFY $label timeout=7000ms")
                 }
-                if (voeAlias) {
-                    val currentOrigin = "${uri.scheme}://${uri.rawAuthority}"
+                if (playerShape || pageEvidence) {
+                    ASDebug.log("VOE NATIVE TRY $label evidence=${if (playerShape) "embed-path" else "page-metadata"} " +
+                        "host=${uri.host}")
                     withTimeoutOrNull(20_000L) {
                         try {
-                            val nativeVoe = object : Voe() {
-                                override val mainUrl: String = currentOrigin
-                            }
-                            nativeVoe.getUrl(source, referer,
+                            // Use CloudStream's Voe class *unchanged*: its
+                            // own redirect handling, F7 decoding and stream
+                            // Origin/Referer behavior apply to every alias.
+                            Voe().getUrl(source, referer,
                                 subtitleCallback = { tracks.add(it) }) { links.add(it) }
-                            ASDebug.log("VOE NATIVE ALIAS $label " +
-                                "host=${uri.host} candidates=${links.size}")
+                            ASDebug.log("VOE NATIVE RESULT $label " +
+                                "candidates=${links.size} host=${uri.host}")
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (error: Exception) {
-                            ASDebug.log("VOE NATIVE ALIAS $label error=${error.javaClass.simpleName}")
+                            ASDebug.log("VOE NATIVE ERROR $label error=${error.javaClass.simpleName}")
                         }
-                    } ?: ASDebug.log("VOE NATIVE ALIAS $label timeout=20000ms")
+                    } ?: ASDebug.log("VOE NATIVE TIMEOUT $label timeout=20000ms")
                 }
             }
         }
-        if (directType == null && links.isEmpty() &&
-            (uri.host == "ansembed.net" || uri.host.endsWith(".ansembed.net"))) {
+        if (directType == null && links.isEmpty() && isAnsembed) {
             try {
                 val response = app.get(source, referer = referer,
                     headers = AnimeSamaDomainResolver.HEADERS, cacheTime = 0, timeout = 8L)
@@ -790,7 +794,7 @@ class AnimeSamaProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        ASDebug.log("LOAD LINKS v27 casting=$isCasting")
+        ASDebug.log("LOAD LINKS v28 casting=$isCasting")
         val playback = Playback.decode(data) ?: run { ASDebug.log("DECODE FAILED"); return false }
         val (session, created) = sourceSessions.begin(playback, callback, subtitleCallback)
         ASDebug.log("SESSION created=$created episode=${playback.episodeIndex + 1} ranks=${session.acceptedRanks()}")

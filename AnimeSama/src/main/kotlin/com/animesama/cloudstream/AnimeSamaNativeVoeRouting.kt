@@ -1,26 +1,26 @@
 package com.animesama.cloudstream
 
+import java.net.URI
+
 /**
- * Recognise VOE's rotating hosts without implementing a second video extractor.
- * The actual decode/stream extraction is delegated to CloudStream's native Voe.
+ * VOE's temporary domains change regularly, so no hostname belongs in this
+ * detector. Recognise a *candidate* by the /e/<video-id> player URL shape,
+ * and fall back to VOE-branded document metadata for other URL shapes.
+ *
+ * This does not extract streams or claim that every /e/ URL is VOE. The
+ * definitive check remains CloudStream's own native Voe.getUrl callback.
  */
 internal object AnimeSamaNativeVoeRouting {
-    // Current VOE alias seen in Anime-Sama's own player API.
-    // Exact/suffix matching prevents lookalike domains from being accepted.
-    fun isKnownAlias(host: String): Boolean {
-        val h = host.lowercase().trimEnd('.')
-        return h == "teresapoliticallearn.com" || h.endsWith(".teresapoliticallearn.com")
+    private val playerPath = Regex("""^/e/[A-Za-z0-9_-]{6,128}/?$""")
+
+    fun isVoeEmbedCandidate(url: String): Boolean {
+        val parsed = runCatching { URI(url) }.getOrNull() ?: return false
+        return parsed.scheme.equals("https", ignoreCase = true) &&
+            !parsed.host.isNullOrBlank() && parsed.userInfo == null &&
+            playerPath.matches(parsed.rawPath.orEmpty())
     }
 
-    /** Avoid a needless network probe on known other reader families. */
-    fun isKnownNonVoe(host: String): Boolean {
-        val h = host.lowercase().trimEnd('.')
-        return h == "ansembed.net" || h.endsWith(".ansembed.net") ||
-            h.startsWith("uqload.") || h.contains(".uqload.") ||
-            h.startsWith("strm") && h.contains(".uqload.")
-    }
-
-    /** Identify a future VOE alias from its own page branding, not its URL. */
+    /** Evidence from the HTTP-redirected page, not from its changing host. */
     fun isVoePage(html: String): Boolean {
         val head = html.take(200_000)
         return Regex("""(?is)<title[^>]*>\s*VOE\s*(?:[|:\u2013\u2014-]|</title>)""").containsMatchIn(head) ||
