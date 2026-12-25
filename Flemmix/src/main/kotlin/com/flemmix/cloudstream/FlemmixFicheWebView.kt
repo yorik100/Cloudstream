@@ -238,7 +238,7 @@ internal object FlemmixFicheWebView {
                 delay(85L)
                 when (tapState(true)?.optString("state")) {
                     "confirmed" -> {
-                        view.activated = true
+                        view.initialGestureConfirmed = true
                         progress = progress.copy(confirmed = true)
                         report("Clic initial confirmé par la fiche")
                         return

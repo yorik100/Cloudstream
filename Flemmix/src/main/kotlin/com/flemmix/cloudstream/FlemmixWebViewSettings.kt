@@ -17,9 +17,9 @@ import android.widget.TextView
 /** The explicit neutral gesture has its own input route. Real input is
  * accepted only after activation and only in the optional visible panel. */
 internal class FlemmixFicheView(context: Context) : WebView(context) {
-    var activated = false
+    var initialGestureConfirmed = false
     var panelVisible = false
-    private val interactive get() = activated && panelVisible
+    private val interactive get() = initialGestureConfirmed && panelVisible
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean =
         interactive && super.dispatchTouchEvent(event)
@@ -31,7 +31,7 @@ internal class FlemmixFicheView(context: Context) : WebView(context) {
         interactive && super.dispatchKeyEvent(event)
 
     fun sendNeutralInput(event: MotionEvent): Boolean =
-        !activated && super.dispatchTouchEvent(event)
+        !initialGestureConfirmed && super.dispatchTouchEvent(event)
 }
 
 /** User-controlled, persisted visibility of the temporary source-finding WebViews. */
