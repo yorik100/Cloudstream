@@ -7,19 +7,31 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.MotionEvent
+import android.view.KeyEvent
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 
-/**
- * A WebView that rejects user input in the background but can receive ONE
- * explicit native touch from the source-collector, as in Frembed VIP.
- */
-internal interface FlemmixAutomationTouchTarget {
-    var acceptsUserInput: Boolean
-    fun dispatchAutomationTouchEvent(event: MotionEvent): Boolean
+/** The explicit neutral gesture has its own input route. Real input is
+ * accepted only after activation and only in the optional visible panel. */
+internal class FlemmixFicheView(context: Context) : WebView(context) {
+    var activated = false
+    var panelVisible = false
+    private val interactive get() = activated && panelVisible
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+        interactive && super.dispatchTouchEvent(event)
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+        interactive && super.dispatchGenericMotionEvent(event)
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        interactive && super.dispatchKeyEvent(event)
+
+    fun sendNeutralInput(event: MotionEvent): Boolean =
+        !activated && super.dispatchTouchEvent(event)
 }
 
 /** User-controlled, persisted visibility of the temporary source-finding WebViews. */
@@ -49,27 +61,16 @@ internal object FlemmixWebViewSettings {
  * Playback after discovery still goes to CloudStream's native player.
  */
 internal object FlemmixWebViewPanel {
-    /**
-     * Block ALL real Android input when a WebView is hidden behind CloudStream.
-     * JS evaluation and DOM scripts still execute normally: no synthetic
-     * Android gesture is created or trusted input forged.
-     */
-    private fun makePassive(webView: WebView) {
+    // Input filtering is already implemented by FlemmixFicheView. Installing
+    // extra listener interfaces here can fail on a partial Android runtime.
+    private fun makePassive(webView: FlemmixFicheView) {
+        webView.panelVisible = false
         webView.clearFocus()
         webView.isFocusable = false
         webView.isFocusableInTouchMode = false
-        val nativeTapTarget = webView as? FlemmixAutomationTouchTarget
-        nativeTapTarget?.acceptsUserInput = false
-        // The isolated WebView refuses all user-dispatched touches itself.
-        // Keep its native dispatch path enabled ONLY for its explicit tap API.
-        webView.isClickable = nativeTapTarget != null
+        webView.isClickable = true
         webView.isLongClickable = false
         webView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        if (nativeTapTarget != null) webView.setOnTouchListener(null)
-        else webView.setOnTouchListener { _, _ -> true }
-        webView.setOnGenericMotionListener { _, _ -> true }
-        webView.setOnHoverListener { _, _ -> true }
-        webView.setOnKeyListener { _, _, _ -> true }
     }
 
     /**
@@ -80,10 +81,11 @@ internal object FlemmixWebViewPanel {
      * The browser is not presented as a video player; actual playback stays
      * within CloudStream. Returns false if there is no usable window.
      */
-    fun attachBehind(activity: Activity, webView: WebView): Boolean {
-        val root = activity.findViewById<FrameLayout>(android.R.id.content) ?: return false
-        if (webView.parent != null) return false
+    fun attachBehind(activity: Activity, webView: FlemmixFicheView): Boolean {
+        webView.panelVisible = false
         webView.alpha = 0.00f
+        val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return false
+        if (webView.parent != null) return false
         webView.visibility = View.VISIBLE
         webView.setBackgroundColor(Color.WHITE)
         makePassive(webView)
@@ -94,8 +96,8 @@ internal object FlemmixWebViewPanel {
         return webView.parent != null
     }
 
-    fun attach(activity: Activity, webView: WebView, title: String): ViewGroup? {
-        val root = activity.findViewById<FrameLayout>(android.R.id.content) ?: return null
+    fun attach(activity: Activity, webView: FlemmixFicheView, title: String): ViewGroup? {
+        val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return null
         val density = activity.resources.displayMetrics.density
         fun dp(value: Int): Int = (value * density + 0.5f).toInt()
 
@@ -139,15 +141,11 @@ internal object FlemmixWebViewPanel {
         webView.visibility = View.VISIBLE
         // Visible debugging mode must remain operable. Hidden mode is the
         // only mode where user input is blocked.
-        webView.setOnTouchListener(null)
-        webView.setOnGenericMotionListener(null)
-        webView.setOnHoverListener(null)
-        webView.setOnKeyListener(null)
         webView.isFocusable = true
         webView.isFocusableInTouchMode = true
         webView.isClickable = true
         webView.isLongClickable = true
-        (webView as? FlemmixAutomationTouchTarget)?.acceptsUserInput = true
+        webView.panelVisible = true
         webView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         panel.addView(webView, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,

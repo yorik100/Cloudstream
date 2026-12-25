@@ -92,12 +92,9 @@ class FlemmixProvider : MainAPI() {
 
     // Aggregate information only. Never retain cookies, page addresses or titles here.
     @Volatile
-    internal var playbackReport = "Aucune demande de lecture depuis le démarrage."
+    internal var playbackReport = ""
         private set(value) {
             field = value
-            // CS3D runs the resolver in a sandbox and the options in a fresh
-            // in-app plugin instance. A field in one instance is not visible
-            // to the other, so persist only this bounded, aggregate report.
             FlemmixPlaybackDiagnostics.record(value)
         }
 
@@ -875,9 +872,8 @@ class FlemmixProvider : MainAPI() {
     ): Map<Int, List<FlemmixPlayer>> = playerParser.series(html, origin)
 
     /**
-     * Extract media links from resolved hosts. A temporary WebView may observe
-     * a media request only if the native extractors and HTML parsing fail.
-     * Actual playback still uses CloudStream's native player.
+     * Extract media links from resolved hosts with native HTTP only.
+     * The fiche WebView does not inspect or publish media.
      * Report aggregate statuses but never include full URLs or file IDs.
      */
     // No exception messages or request URLs: they may contain credentials.
@@ -1198,12 +1194,11 @@ class FlemmixProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean = coroutineScope {
-        playbackReport = "Demande de lecture reçue · décodage en cours."
-        val request = runCatching { FlemmixPlaybackRequest.decode(data) }.getOrNull()
-            ?: run {
-                playbackReport = "Demande de lecture invalide (données non reconnues)."
-                return@coroutineScope false
-            }
+        playbackReport = "Demande de lecture reçue"
+        val request = runCatching { FlemmixPlaybackRequest.decode(data) }.getOrNull() ?: run {
+            playbackReport = "Demande de lecture invalide"
+            return@coroutineScope false
+        }
         val item = request.episode?.let { "Épisode $it" } ?: "Film"
         var state = ""
         playbackReport = "$item · domaine en cours de résolution"
@@ -1216,41 +1211,12 @@ class FlemmixProvider : MainAPI() {
             if (state.isEmpty()) playbackReport = "$item · domaine introuvable."
             throw error
         } ?: return@coroutineScope false
-        var servers = if (request.type == "movie") {
-            parseMovieServers(page.html, page.origin)
-        } else {
-            request.episode?.let { parseSeriesServers(page.html, page.origin)[it] }
-                .orEmpty()
-        }
-        var direct = servers.count { it.url != null }
-        var opaque = servers.count { it.url == null && it.opaqueToken != null }
-        var interactive = servers.any { it.url == null } || request.type == "tv"
-        val proof = FlemmixPlayerKeyParser.extractProof(page.html)
-        val proofState = when {
-            proof?.signed == true -> "Clé et signature extraites du HTML"
-            proof != null -> "Clé simple extraite du HTML"
-            opaque > 0 -> "Clé/signature non reconnue dans le HTML"
-            else -> "Non nécessaire"
-        }
-        var summary = "v65 · $state\nAdresses directes · $direct" +
-            if (interactive) "\nBoutons fx1_ · $opaque\nPreuve de lecture · $proofState" else ""
-        playbackReport = summary
-        // For a series, try the attached WebView even if HTTP did not
-        // contain the player buttons. The episode controls can render them.
-        if (servers.isEmpty() && request.type == "movie") {
-            playbackReport = "$summary\nAucun lecteur détecté."
-            return@coroutineScope false
-        }
-
+        // Obtaining a valid, canonical fiche URL is the only network prerequisite.
+        // Do not inspect players, including direct links, until the fiche confirms the tap.
+        var progress = FlemmixFicheWebView.Progress("Attente du clic initial")
+        var summary = state
         val emitted = AtomicBoolean(false)
-        var tested = 0
-        var resolved = 0
-        var attempted = 0
-        var consecutiveEmpty = 0
-        var failure: String? = null
-        val seenEmbeds = hashSetOf<String>()
         val seenSources = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
-        val resolvedTokens = hashMapOf<String, PlayerResolveResult>()
         val extractorReports = CopyOnWriteArrayList<String>()
         val callbackOnce: (ExtractorLink) -> Unit = { link ->
             if (seenSources.add("${link.source}\u001F${link.url}")) {
@@ -1258,18 +1224,22 @@ class FlemmixProvider : MainAPI() {
                 emitted.set(true)
             }
         }
-        // The CloudStream settings dialog may be opened while extraction is running.
-        // Publish progress *before and after* each slow step; a cancelled load must
-        // never leave a misleading header-only report.
         val startedAtNs = System.nanoTime()
-        fun elapsedMs(): Long = (System.nanoTime() - startedAtNs) / 1_000_000L
         fun updateReport(step: String) {
-            playbackReport = summary +
-                "\nLecteurs fx1_ : $resolved résolus / $attempted tentés / $opaque détectés" +
-                "\nSources uniques : ${seenSources.size}" +
-                "\nAvancement : $step (${elapsedMs() / 1000}s)" +
-                (if (extractorReports.isNotEmpty())
-                    "\nLecteurs testés :\n${extractorReports.takeLast(16).joinToString("\n")}" else "")
+            val p = progress
+            val elapsed = (System.nanoTime() - startedAtNs) / 1_000_000L
+            playbackReport = buildString {
+                appendLine(summary)
+                appendLine("Clic initial · " + (if (p.confirmed) "confirmé par la fiche" else "non confirmé"))
+                appendLine("WebView · " + p.stage)
+                if (p.confirmed) {
+                    appendLine("Boutons de la fiche · ${p.detected} détectés, ${p.attempted} traités")
+                    appendLine("Iframes · ${p.resolved} acceptées, ${p.rejected} hôtes non reconnus")
+                    appendLine("Sources uniques · ${seenSources.size}")
+                }
+                append("$step · ${elapsed} ms")
+                for (line in extractorReports.takeLast(16)) append("\n$line")
+            }
         }
         val referer = page.url
         // Native HTTP extraction and fiche discovery are independent. Launch a
@@ -1280,10 +1250,8 @@ class FlemmixProvider : MainAPI() {
             extractorReports += "natif isolé : ${error.javaClass.simpleName}"
         })
         val tokenLanguages = ConcurrentHashMap<String, String>()
-        val bilingualDetected = AtomicBoolean(FlemmixSourceNaming.hasBoth(servers))
-        val originalPlayersByToken = servers.mapNotNull { player ->
-            player.opaqueToken?.let { token -> token to player }
-        }.toMap()
+        val bilingualDetected = AtomicBoolean(false)
+        var originalPlayersByToken = emptyMap<String, FlemmixPlayer>()
         val nativeSources = java.util.concurrent.atomic.AtomicInteger(0)
 
         fun queueNative(
@@ -1291,8 +1259,8 @@ class FlemmixProvider : MainAPI() {
             url: String,
             languageHint: String? = null,
             readerName: String? = null,
-            preferredLabel: FlemmixSourceNaming.SourceLabel? = null,
         ) {
+            check(progress.confirmed)
             val uri = runCatching { URI(url) }.getOrNull() ?: return
             if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) return
             val family = FlemmixHostFamilies.identify(readerName.orEmpty(), url)
@@ -1302,242 +1270,159 @@ class FlemmixProvider : MainAPI() {
             // A repeated callback for the same token must not start a duplicate
             // job; different VF/VOSTFR tokens still get independently labelled.
             nativeQueue.enqueue("${token ?: readerName ?: "direct"}\u001F$identity") {
-                    val original = token?.let(originalPlayersByToken::get)
-                        ?: FlemmixPlayer(
-                            readerName ?: listOfNotNull(
-                                FlemmixSourceNaming.languageFromGroup(languageHint)?.title,
-                                "Lecteur",
-                            ).joinToString(" · "),
-                            url,
-                            token,
-                        )
-                    val groups = token?.let { id ->
-                        (tokenLanguages[id] ?: languageHint)?.let { mapOf(id to it) }
-                    }.orEmpty()
-                    val label = preferredLabel ?: FlemmixSourceNaming.describe(
-                        original,
-                        bilingualDetected.get(),
-                        groups,
+                val original = token?.let(originalPlayersByToken::get)
+                    ?: FlemmixPlayer(
+                        readerName ?: listOfNotNull(
+                            FlemmixSourceNaming.languageFromGroup(languageHint)?.title,
+                            "Lecteur",
+                        ).joinToString(" · "),
+                        url,
+                        token,
                     )
-                    val nativeLinks = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
-                    val nativeSubtitles = java.util.Collections.synchronizedList(mutableListOf<SubtitleFile>())
-                    val notes = CopyOnWriteArrayList<String>()
-                    val result = try {
-                        withTimeoutOrNull(8_000L) {
-                            extractServer(
-                                server = FlemmixServer(original.label, url),
-                                referer = referer,
-                                subtitleCallback = { track -> nativeSubtitles.add(track) },
-                                callback = { link -> nativeLinks.add(link) },
-                                onDiagnostic = { note -> notes.add(note) },
-                            )
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        notes.add("erreur ${error.javaClass.simpleName}")
-                        false
-                    } catch (error: LinkageError) {
-                        notes.add("incompatibilité ${error.javaClass.simpleName}")
-                        false
+                val groups = token?.let { id ->
+                    (tokenLanguages[id] ?: languageHint)?.let { mapOf(id to it) }
+                }.orEmpty()
+                val label = FlemmixSourceNaming.describe(
+                    original,
+                    bilingualDetected.get(),
+                    groups,
+                )
+                val nativeLinks = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
+                val nativeSubtitles = java.util.Collections.synchronizedList(mutableListOf<SubtitleFile>())
+                val notes = CopyOnWriteArrayList<String>()
+                val result = try {
+                    withTimeoutOrNull(8_000L) {
+                        extractServer(
+                            server = FlemmixServer(original.label, url),
+                            referer = referer,
+                            subtitleCallback = { track -> nativeSubtitles.add(track) },
+                            callback = { link -> nativeLinks.add(link) },
+                            onDiagnostic = { note -> notes.add(note) },
+                        )
                     }
-                    // A single embed may generate multiple HLS renditions and an MP4.
-                    // Probe actual audio metadata without host, name or quality rules,
-                    // and publish at most one playable candidate per embed.
-                    // This runs in the native IO job, never in the fiche WebView.
-                    val selectedNative = NativeAudioSelection.best(nativeLinks.toList().filter { link ->
-                        FlemmixNative.accepts(link.url, url) ||
-                            (FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(uri.path.orEmpty()) &&
-                                link.url.substringBefore('#') == url.substringBefore('#'))
-                    })
-                    // CloudStream callbacks and progress reports are delivered
-                    // from the Android main dispatcher, not from an HTTP thread.
-                    withContext(Dispatchers.Main.immediate) {
-                        for (track in nativeSubtitles.toList()) subtitleCallback(track)
-                        var received = 0
-                        for (link in listOfNotNull(selectedNative)) {
-                            val verifiedDirectMedia =
-                                FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(uri.path.orEmpty()) &&
-                                link.url.substringBefore('#') == url.substringBefore('#')
-                            if (!FlemmixNative.accepts(link.url, url) && !verifiedDirectMedia) continue
-                            val before = seenSources.size
-                            val publishedLabel = FlemmixSourceNaming.withResolvedHost(
-                                label, url, link.source,
-                            )
-                            val renamed = newExtractorLink(
-                                source = publishedLabel.source,
-                                name = publishedLabel.name,
-                                url = link.url,
-                                type = link.type,
-                            ) {
-                                this.referer = link.referer
-                                quality = link.quality
-                                headers = link.headers
-                                audioTracks = link.audioTracks
-                            }
-                            callbackOnce(renamed)
-                            if (seenSources.size > before) received++
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    notes.add("erreur ${error.javaClass.simpleName}")
+                    false
+                } catch (error: LinkageError) {
+                    notes.add("incompatibilité ${error.javaClass.simpleName}")
+                    false
+                }
+                // A single embed may generate multiple HLS renditions and an MP4.
+                // Probe actual audio metadata without host, name or quality rules,
+                // and publish at most one playable candidate per embed.
+                // This runs in the native IO job, never in the fiche WebView.
+                val selectedNative = NativeAudioSelection.best(nativeLinks.toList().filter { link ->
+                    FlemmixNative.accepts(link.url, url) ||
+                        (FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(uri.path.orEmpty()) &&
+                            link.url.substringBefore('#') == url.substringBefore('#'))
+                })
+                // CloudStream callbacks and progress reports are delivered
+                // from the Android main dispatcher, not from an HTTP thread.
+                withContext(Dispatchers.Main.immediate) {
+                    for (track in nativeSubtitles.toList()) subtitleCallback(track)
+                    var received = 0
+                    for (link in listOfNotNull(selectedNative)) {
+                        val verifiedDirectMedia =
+                            FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(uri.path.orEmpty()) &&
+                            link.url.substringBefore('#') == url.substringBefore('#')
+                        if (!FlemmixNative.accepts(link.url, url) && !verifiedDirectMedia) continue
+                        val before = seenSources.size
+                        val publishedLabel = FlemmixSourceNaming.withResolvedHost(
+                            label, url, link.source,
+                        )
+                        val renamed = newExtractorLink(
+                            source = publishedLabel.source,
+                            name = publishedLabel.name,
+                            url = link.url,
+                            type = link.type,
+                        ) {
+                            this.referer = link.referer
+                            quality = link.quality
+                            headers = link.headers
+                            audioTracks = link.audioTracks
                         }
-                        nativeSources.addAndGet(received)
-                        val host = uri.host ?: "lecteur"
-                        extractorReports += "${original.label.take(35)} [$host] : natif " +
-                            when {
-                                received > 0 -> "$received flux"
-                                result == null -> "délai dépassé"
-                                else -> "0 flux"
-                            } + (if (notes.any { it.contains("HTTP ") }) " ; HTTP analysé" else "")
-                        updateReport("native ${nativeQueue.finished}/${nativeQueue.queued} · ${nativeSources.get()} flux")
+                        callbackOnce(renamed)
+                        if (seenSources.size > before) received++
                     }
+                    nativeSources.addAndGet(received)
+                    val host = uri.host ?: "lecteur"
+                    extractorReports += "$host · " +
+                        when {
+                            received > 0 -> "$received flux"
+                            result == null -> "délai dépassé"
+                            else -> "0 flux"
+                        } + (if (notes.any { it.contains("HTTP ") }) " · HTTP analysé" else "")
+                    updateReport("Extraction native · ${nativeSources.get()} flux")
+                }
             }
         }
 
-        // Start native extraction immediately for any direct embeds already in
-        // the HTTP document. This happens while fiche WebView is still loading.
-        for (player in servers) {
-            val url = player.url ?: continue
-            queueNative(player.opaqueToken, url, readerName = player.label)
-        }
-        // One attached WebView for the requested film or episode. It stays on
-        // that fiche, exposes embed URLs, and NEVER extracts media or emits links.
-        // Never use the site's default last episode for a different request.
-        updateReport("WebView : ${request.episode?.let { "épisode $it" } ?: "film"} et lecteurs")
-        val ficheClicks = try {
-            withTimeoutOrNull(37_000L) {
-                FlemmixFicheWebView.collect(
-                    page.url,
-                    request.episode,
-                    36_000L,
-                    onGroups = { byToken ->
-                        tokenLanguages.putAll(byToken)
-                        val groups = byToken.values.map { it.lowercase() }.toSet()
-                        if ("vf" in groups && "vs" in groups) bilingualDetected.set(true)
-                    },
-                    onEmbed = { token, url, language ->
-                        queueNative(token, url, languageHint = language)
-                    },
-                )
-            }
+        updateReport("Préparation")
+        val fiche = try {
+            FlemmixFicheWebView.collect(
+                pageUrl = page.url,
+                episode = request.episode,
+                onProgress = { current ->
+                    progress = current
+                    updateReport("Recherche")
+                },
+                onActivated = {
+                    // Only this callback opens access to the initial HTML. Keep
+                    // parsing off the UI thread, then enqueue without waiting.
+                    val servers = withContext(Dispatchers.Default) {
+                        if (request.type == "movie") parseMovieServers(page.html, page.origin)
+                        else request.episode?.let { parseSeriesServers(page.html, page.origin)[it] }.orEmpty()
+                    }
+                    val direct = servers.count { it.url != null }
+                    summary = "$state\nHTML · $direct adresse(s) directe(s), ${servers.size - direct} bouton(s)"
+                    bilingualDetected.set(FlemmixSourceNaming.hasBoth(servers))
+                    originalPlayersByToken = servers.mapNotNull { player ->
+                        player.opaqueToken?.let { token -> token to player }
+                    }.toMap()
+                    for (player in FlemmixSourceNaming.order(servers)) {
+                        val url = player.url ?: continue
+                        queueNative(player.opaqueToken, url, readerName = player.label)
+                    }
+                    servers.isEmpty() || direct < servers.size
+                },
+                onGroups = { byToken ->
+                    tokenLanguages.putAll(byToken)
+                    val languages = byToken.values.toSet()
+                    if ("vf" in languages && "vs" in languages) bilingualDetected.set(true)
+                },
+                onEmbed = { token, url, language ->
+                    queueNative(token, url, languageHint = language)
+                },
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (error: LinkageError) {
+            playbackReport = "$state\nDéfaillance WebView · ${error.javaClass.simpleName}"
+            throw ErrorLoadingException("WebView indisponible. Voir le diagnostic Flemmix.")
         } catch (error: Exception) {
-            FlemmixPlaybackDiagnostics.event("Erreur fiche WebView : ${error.javaClass.simpleName}")
-            null
+            playbackReport = "$state\nErreur WebView · ${error.javaClass.simpleName}"
+            throw ErrorLoadingException("WebView indisponible. Voir le diagnostic Flemmix.")
         }
-        extractorReports += "Fiche WebView : ${ficheClicks?.status ?: "indisponible"}"
-        val clickedEmbeds = ficheClicks?.embedsByToken.orEmpty()
-        val languagesByToken = ficheClicks?.languagesByToken.orEmpty()
-        if (servers.isEmpty() && request.type == "tv" && clickedEmbeds.isNotEmpty()) {
-            // The chosen episode's WebView supplied the buttons and URLs.
-            // Preserve their VF/VOSTFR groups instead of losing that metadata.
-            val readerIndexByLanguage = mutableMapOf<String, Int>()
-            servers = clickedEmbeds.keys.map { token ->
-                val language = FlemmixSourceNaming.languageFromGroup(languagesByToken[token])
-                val group = language?.title ?: ""
-                val readerIndex = readerIndexByLanguage.getOrDefault(group, 0) + 1
-                readerIndexByLanguage[group] = readerIndex
-                FlemmixPlayer(listOf(group, "Lecteur $readerIndex")
-                    .filter(String::isNotBlank).joinToString(" · "), null, token)
-            }
-            opaque = servers.size
-            direct = 0
-            interactive = true
-            summary = "v65 · $state\nAdresses directes · 0\nLecteurs de l’épisode détectés dans WebView · $opaque"
+        progress = fiche
+        if (!fiche.confirmed) {
+            updateReport("Arrêt avant la recherche des sources")
+            throw ErrorLoadingException("Flemmix · ${fiche.stage}")
         }
-        if (servers.isEmpty()) {
-            playbackReport = "$summary\nFiche WebView : ${ficheClicks?.status ?: "indisponible"}" +
-                "\nAucun lecteur détecté pour l'épisode demandé."
-            return@coroutineScope false
+        // Each candidate was already submitted exactly when it was discovered.
+        // No second pass over stale tokens from the separate HTTP response.
+        val completed = nativeQueue.await(35_000L)
+        if (!completed) nativeQueue.cancel()
+        val status = when {
+            !completed -> "Délai des extracteurs dépassé"
+            emitted.get() -> "${seenSources.size} flux transmis à CloudStream"
+            nativeQueue.queued == 0 -> "Aucune adresse exploitable"
+            else -> "Aucun flux fourni par les extracteurs"
         }
-        // CloudStream preference rules use link.source: VF and VOSTFR must be
-        // different sources, not merely suffixes in one Flemmix/Wiflix source.
-        val bilingual = FlemmixSourceNaming.hasBoth(servers, languagesByToken)
-        // Sorting by audio language must never associate the original default
-        // movie iframe with another reader after reordering the list.
-        val defaultMoviePlayerToken = if (request.type == "movie") servers.firstOrNull()?.opaqueToken else null
-        servers = FlemmixSourceNaming.order(servers, languagesByToken)
-        updateReport(if (bilingual) "résolution VF prioritaire, puis VOSTFR" else
-            "récupération automatique de tous les lecteurs")
-        for ((index, player) in servers.withIndex()) {
-            val sourceLabel = FlemmixSourceNaming.describe(player, bilingual, languagesByToken)
-            // Host pages and their own APIs can hang. Do not retain CloudStream's
-            // loading screen indefinitely for hosts that return no media.
-            if (elapsedMs() >= 65_000L) {
-                failure = "Limite de 65 s atteinte après $tested lecteur(s) testé(s)."
-                break
-            }
-            val step = "${index + 1}/${servers.size} · ${player.label.take(35)}"
-            updateReport("$step · résolution")
-            // The first player can be already active in the actual page.
-            // Match both its declared family and the iframe's family to avoid
-            // treating a trailer, an ad, or the wrong player as the requested video.
-            val token = player.opaqueToken
-            val clickedUrl = token?.let(clickedEmbeds::get)
-            val pageIframe = ficheClicks?.firstEmbedUrl?.takeIf { embed ->
-                request.type == "movie" &&
-                    token != null && token == defaultMoviePlayerToken &&
-                    clickedUrl == null && FlemmixHostFamilies.isKnownHost(embed) &&
-                    FlemmixHostFamilies.identify(player.label, "") != null &&
-                    FlemmixHostFamilies.identify(player.label, "") ==
-                        FlemmixHostFamilies.identify("", embed)
-            }
-            val url = when {
-                clickedUrl != null -> {
-                    attempted++
-                    resolved++
-                    extractorReports += "${player.label.take(35)} : iframe obtenue après clic DOM"
-                    clickedUrl
-                }
-                pageIframe != null -> {
-                    if (token != null) {
-                        attempted++
-                        resolved++
-                    }
-                    extractorReports += "${player.label.take(35)} : iframe active initialement"
-                    pageIframe
-                }
-                player.url != null -> player.url
-                token != null -> {
-                    attempted++
-                    extractorReports += "${player.label.take(35)} : clic DOM sans nouvelle iframe"
-                    updateReport("$step · clic sans résultat")
-                    continue
-                }
-                else -> continue
-            }
-            // The fiche WebView NEVER checks media or publishes CloudStream links.
-            // Its only output is the embed URL. The native queue, already running
-            // independently, is the sole publisher of playable sources.
-            queueNative(token, url, readerName = player.label, preferredLabel = sourceLabel)
-            val family = FlemmixHostFamilies.identify(player.label, url)
-            val identity = FlemmixHostFamilies.playerUrl(family, url).substringBefore('#')
-            if (!seenEmbeds.add(identity)) {
-                updateReport("$step · lecteur déjà découvert")
-                continue
-            }
-            tested++
-            updateReport("$step · adresse confiée à l'extracteur natif")
-        }
-
-        // Fiche discovery is complete. Native jobs were running throughout the
-        // WebView collection, and can finish without ever opening host WebViews.
-        val completedNative = nativeQueue.await(35_000L)
-        if (!completedNative) nativeQueue.cancel()
-        playbackReport = summary + "\nLecteurs fx1_ : $resolved résolus / $attempted tentés / $opaque détectés" +
-            "\nSources uniques : ${seenSources.size}" +
-            "\nNatif HTTP : ${nativeQueue.finished}/${nativeQueue.queued} testé(s), " +
-            "${nativeSources.get()} source(s) ajoutée(s) ; WebView de fiche uniquement" +
-            (if (extractorReports.isNotEmpty()) "\nLecteurs testés :\n${extractorReports.take(200).joinToString("\n")}" else "") +
-            when {
-                emitted.get() -> "\n${seenSources.size} flux transmis à CloudStream." + failure?.let { "\n$it" }.orEmpty()
-                !failure.isNullOrBlank() -> "\n$failure"
-                direct > 0 || resolved > 0 -> "\nAucun flux fourni par les extracteurs natifs."
-                proof == null && opaque > 0 -> "\nClé/signature Flemmix non reconnue."
-                else -> "\nAucune adresse exploitable renvoyée par Flemmix."
-            }
-        if (!emitted.get() && direct == 0 && interactive) throw ErrorLoadingException(
-            failure ?: "Aucun flux vidéo sur $tested lecteur(s). Détails dans les paramètres Flemmix.",
-        )
-        return@coroutineScope emitted.get()
+        updateReport("$status · natif ${nativeQueue.finished}/${nativeQueue.queued}")
+        if (!emitted.get()) throw ErrorLoadingException("Flemmix · $status. Voir le diagnostic de lecture.")
+        return@coroutineScope true
     }
 
     private suspend fun findTmdbMatch(source: SourceDetails): JSONObject? {

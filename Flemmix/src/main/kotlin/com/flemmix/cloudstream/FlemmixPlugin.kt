@@ -9,6 +9,7 @@ import android.content.ContextWrapper
 import android.widget.CheckBox
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
+import java.io.File
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,15 +40,15 @@ class FlemmixPlugin : Plugin() {
                             FlemmixWebViewSettings.setVisible(activity, checked)
                         }
                     }
+                    fun diagnostic() = FlemmixPlaybackDiagnostics.read(activity.filesDir, provider.playbackReport)
                     AlertDialog.Builder(activity)
-                        .setTitle("Flemmix v69 · diagnostic CS3D")
-                        .setMessage(FlemmixPlaybackDiagnostics.readForOptions(activity, provider.playbackReport))
+                        .setTitle("Flemmix v71 · diagnostic de lecture")
+                        .setMessage(diagnostic())
                         .setView(showWebView)
                         .setNeutralButton("Copier le diagnostic") { _, _ ->
                             val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             clipboard?.setPrimaryClip(
-                                ClipData.newPlainText("Flemmix diagnostic",
-                                    FlemmixPlaybackDiagnostics.readForOptions(activity, provider.playbackReport)),
+                                ClipData.newPlainText("Flemmix diagnostic", diagnostic()),
                             )
                         }
                         .setNegativeButton("Tester les extracteurs") { _, _ -> FlemmixExtractorTest.show(activity, discoveryScope, provider) }
@@ -64,10 +65,13 @@ class FlemmixPlugin : Plugin() {
 }
 
 object FlemmixRuntimeV16 {
-    private var contextRef: WeakReference<Context>? = null
+    @Volatile private var contextRef: WeakReference<Context>? = null
+    @Volatile internal var filesDirectory: File? = null
+        private set
 
     fun init(context: Context) {
         contextRef = WeakReference(context)
+        filesDirectory = runCatching { context.filesDir }.getOrNull()
     }
 
     fun currentActivity(context: Context? = contextRef?.get()): Activity? {
