@@ -6,7 +6,6 @@ import java.util.Locale
 internal object FlemmixHostFamilies {
     private val aliases = mapOf(
         "vidara.to" to "vidara",
-        "allisonargueworker.com" to "voe",
         "voe.sx" to "voe",
         "miixdrop.st" to "mixdrop",
         "lplaygo.com" to "lulu",
@@ -19,12 +18,27 @@ internal object FlemmixHostFamilies {
         "savefiles.com" to "save",
     )
 
-    /** Only open declared embed-host families in the temporary WebView. */
-    fun isKnownHost(url: String): Boolean {
+    // VOE serves the same /e/<video-id> player behind rotating throwaway
+    // domains. The path makes an embed a *candidate*, not a verified VOE
+    // stream: only the native Voe extractor can produce a playable link.
+    // Never maintain a hostname list for VOE mirrors.
+    private val voePlayerPath = Regex("""^/e/[A-Za-z0-9_-]{6,128}/?$""")
+
+    fun isVoeEmbedCandidate(url: String): Boolean {
         val uri = runCatching { URI(url) }.getOrNull() ?: return false
-        if (uri.scheme != "https" || uri.userInfo != null) return false
+        return uri.scheme == "https" && uri.host?.isNotBlank() == true &&
+            uri.userInfo == null && (uri.port == -1 || uri.port == 443) &&
+            voePlayerPath.matches(uri.rawPath.orEmpty())
+    }
+
+    /** Permit a known host or a narrowly shaped VOE embed (after the fiche click). */
+    fun isSupportedEmbed(url: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        if (uri.scheme != "https" || uri.userInfo != null ||
+            (uri.port != -1 && uri.port != 443)) return false
         val host = uri.host?.lowercase(Locale.ROOT) ?: return false
-        return aliases.keys.any { host == it || host.endsWith("." + it) }
+        return aliases.keys.any { host == it || host.endsWith("." + it) } ||
+            voePlayerPath.matches(uri.rawPath.orEmpty())
     }
 
     fun identify(label: String, url: String): String? {
@@ -43,6 +57,7 @@ internal object FlemmixHostFamilies {
             name.endsWith("fire") || host.startsWith("firestream.") -> "fire"
             "swish" in name || "streamwish" in name || "filelions" in name ||
                 "wish" in host -> "wish"
+            isVoeEmbedCandidate(url) -> "voe"
             else -> null
         }
     }

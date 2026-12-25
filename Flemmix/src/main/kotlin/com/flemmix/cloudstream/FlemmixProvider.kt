@@ -13,6 +13,7 @@ import android.webkit.WebViewClient
 import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.extractorApis
+import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
@@ -889,6 +890,11 @@ class FlemmixProvider : MainAPI() {
         onDiagnostic: (String) -> Unit,
     ): Boolean {
         val family = FlemmixHostFamilies.identify(server.label, server.url)
+        val rotatingVoeCandidate = family == "voe" &&
+            FlemmixHostFamilies.isVoeEmbedCandidate(server.url)
+        if (rotatingVoeCandidate) {
+            onDiagnostic("VOE · candidat /e/ (hôte tournant) ; registre natif d'abord")
+        }
         val playerUrl = FlemmixHostFamilies.playerUrl(family, server.url)
         val uri = URI(playerUrl)
         if (uri.host.isNullOrBlank() || uri.userInfo != null || uri.scheme !in setOf("https", "http")) {
@@ -956,34 +962,67 @@ class FlemmixProvider : MainAPI() {
                 }
             }
         } else {
-            try {
-                val route = FlemmixNative.select(family, origin, extractorApis.toList())
-                if (route != null) {
-                    val api = route.extractor
-                    val result = withTimeoutOrNull(5_000L) {
-                        api.getUrl(
+            // Same order as AnimeSama: give CloudStream's normal native
+            // URL dispatcher the first chance on rotating /e/<id> embeds.
+            // The Boolean result only means "an extractor was selected";
+            // a real media callback is required to skip forced native VOE.
+            if (rotatingVoeCandidate) {
+                try {
+                    val routed = withTimeoutOrNull(3_000L) {
+                        loadExtractor(
                             url = playerUrl,
-                            referer = if (api.requiresReferer) referer else null,
+                            referer = referer,
                             subtitleCallback = subtitleCallback,
                             callback = emit,
                         )
-                        true
                     }
-                    val state = when {
+                    onDiagnostic("VOE · natif normal : " + when {
                         emitted -> "flux reçu"
-                        result == null -> "délai dépassé"
-                        else -> "aucun flux"
-                    }
-                    onDiagnostic("${api.name} · ${route.via} · $state")
-                } else {
-                    onDiagnostic("${family ?: "autre"} · analyse HTML uniquement")
+                        routed == null -> "délai dépassé"
+                        routed -> "sélectionné mais 0 flux"
+                        else -> "extracteur non reconnu"
+                    })
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    onDiagnostic("VOE · natif normal : ${diagnosticError(error)}")
+                } catch (error: LinkageError) {
+                    onDiagnostic("VOE · natif normal incompatible : ${diagnosticError(error)}")
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                onDiagnostic("extracteur · ${diagnosticError(error)}")
-            } catch (error: LinkageError) {
-                onDiagnostic("incompatibilité · ${diagnosticError(error)}")
+            }
+            // Only if there is no playable link, force the *same native*
+            // Voe class with an origin bound to the current rotating host.
+            // Existing hosts use the native family route as before.
+            if (!emitted) {
+                try {
+                    val route = FlemmixNative.select(family, origin, extractorApis.toList())
+                    if (route != null) {
+                        val api = route.extractor
+                        val result = withTimeoutOrNull(if (rotatingVoeCandidate) 6_000L else 5_000L) {
+                            api.getUrl(
+                                url = playerUrl,
+                                referer = if (api.requiresReferer) referer else null,
+                                subtitleCallback = subtitleCallback,
+                                callback = emit,
+                            )
+                            true
+                        }
+                        val state = when {
+                            emitted -> "flux reçu"
+                            result == null -> "délai dépassé"
+                            else -> "aucun flux"
+                        }
+                        onDiagnostic("${api.name} · ${if (rotatingVoeCandidate) "natif VOE forcé" else route.via} · $state")
+                    } else {
+                        onDiagnostic("${family ?: "autre"} · analyse HTML uniquement")
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    onDiagnostic("extracteur · ${diagnosticError(error)}")
+                } catch (error: LinkageError) {
+                    onDiagnostic("incompatibilité · ${diagnosticError(error)}")
+                }
             }
         }
         if (emitted) return true
@@ -1264,7 +1303,7 @@ class FlemmixProvider : MainAPI() {
             val uri = runCatching { URI(url) }.getOrNull() ?: return
             if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) return
             val family = FlemmixHostFamilies.identify(readerName.orEmpty(), url)
-            if (!FlemmixHostFamilies.isKnownHost(url) &&
+            if (!FlemmixHostFamilies.isSupportedEmbed(url) &&
                 !FlemmixPlayerParser.MEDIA_PATH.containsMatchIn(uri.path.orEmpty())) return
             val identity = FlemmixHostFamilies.playerUrl(family, url).substringBefore('#')
             // A repeated callback for the same token must not start a duplicate
@@ -1291,7 +1330,12 @@ class FlemmixProvider : MainAPI() {
                 val nativeSubtitles = java.util.Collections.synchronizedList(mutableListOf<SubtitleFile>())
                 val notes = CopyOnWriteArrayList<String>()
                 val result = try {
-                    withTimeoutOrNull(8_000L) {
+                    // A rotating VOE host needs time for the normal native
+                    // dispatch (possibly a redirect) before a forced native
+                    // Voe attempt. Keep the 8s budget for every other host.
+                    val nativeBudgetMs = if (FlemmixHostFamilies.isVoeEmbedCandidate(url))
+                        15_000L else 8_000L
+                    withTimeoutOrNull(nativeBudgetMs) {
                         extractServer(
                             server = FlemmixServer(original.label, url),
                             referer = referer,

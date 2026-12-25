@@ -318,7 +318,7 @@ internal object FlemmixFicheWebView {
                 when (row.optString("state")) {
                     "active", "frame" -> {
                         val url = row.optString("url")
-                        if (FlemmixHostFamilies.isKnownHost(url)) return url
+                        if (FlemmixHostFamilies.isSupportedEmbed(url)) return url
                         rejected = true
                     }
                     "changed", "missing" -> return null
