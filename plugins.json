@@ -1,0 +1,107 @@
+[
+  {
+    "iconUrl": "https://raw.githubusercontent.com/yorik100/Cloudstream/refs/heads/main/icons/KeepLinkAfterDark.png",
+    "fileHash": "sha256-c72189ec383591cf0b293c6d01364a6ee633a85c510b9d407c9d7e2087b9c29a",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/yorik100/Cloudstream",
+    "fileSize": 3409,
+    "status": 3,
+    "language": "fr",
+    "authors": [
+      "yorik100"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 173,
+    "internalName": "AfterDark",
+    "description": "AfterDark temporairement indisponible. Android TV : https://gostrm.mom/application",
+    "url": "https://raw.githubusercontent.com/yorik100/Cloudstream/builds/AfterDark.cs3",
+    "name": "AfterDark"
+  },
+  {
+    "iconUrl": "https://raw.githubusercontent.com/yorik100/Cloudstream/refs/heads/main/icons/KeepLinkAnimeSama.png",
+    "fileHash": "sha256-9b670ca2d62c6ff0323d872c9db1baa78d5cbc485bcb447b45d3a9f569714bab",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/yorik100/Cloudstream",
+    "fileSize": 163970,
+    "status": 3,
+    "language": "fr",
+    "authors": [
+      "yorik100"
+    ],
+    "tvTypes": [
+      "Anime",
+      "AnimeMovie"
+    ],
+    "version": 32,
+    "internalName": "AnimeSama",
+    "description": "Anime-Sama · séries, films, OAV et séries dérivées en VF et VOSTFR",
+    "url": "https://raw.githubusercontent.com/yorik100/Cloudstream/builds/AnimeSama.cs3",
+    "name": "AnimeSama"
+  },
+  {
+    "iconUrl": "https://raw.githubusercontent.com/yorik100/Cloudstream/refs/heads/main/icons/KeepLinkFlemmix.png",
+    "fileHash": "sha256-203f7f3997a5d55cd5ccbc035a327191e6ff7260f7d1167cd91afd10d9d706ed",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/yorik100/Cloudstream",
+    "fileSize": 192959,
+    "status": 3,
+    "language": "fr",
+    "authors": [
+      "yorik100"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 73,
+    "internalName": "Flemmix",
+    "description": "Flemmix/Wiflix · WebView avec clic initial confirmé avant toute recherche de lecteur, diagnostic de lecture copiable, affichage facultatif, épisodes VF/VOSTFR, sources VF et VOSTFR séparées, priorité VF, WebView fiche uniquement pour découvrir les adresses, extraction HTTP native parallèle et unique, aucune source WebView, lecture native",
+    "url": "https://raw.githubusercontent.com/yorik100/Cloudstream/builds/Flemmix.cs3",
+    "name": "Flemmix/Wiflix"
+  },
+  {
+    "iconUrl": "https://raw.githubusercontent.com/yorik100/Cloudstream/refs/heads/main/icons/KeepLinkFrembed.png",
+    "fileHash": "sha256-e4fdee89b48e459acc5683c658618740d123a05b0ca1dccbd749a9499c92f5db",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/yorik100/Cloudstream",
+    "fileSize": 187851,
+    "status": 3,
+    "language": "fr",
+    "authors": [
+      "yorik100"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 85,
+    "internalName": "Frembed",
+    "description": "Frembed · Lecteurs gratuits et VIP en parallèle",
+    "url": "https://raw.githubusercontent.com/yorik100/Cloudstream/builds/Frembed.cs3",
+    "name": "Frembed"
+  },
+  {
+    "iconUrl": "https://raw.githubusercontent.com/yorik100/Cloudstream/refs/heads/main/icons/KeepLinkPurstream.png",
+    "fileHash": "sha256-279ec4d12468098034654046e6e9c102981bcfa8c6333c133e5652aff5b658fb",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/yorik100/Cloudstream",
+    "fileSize": 34839,
+    "status": 3,
+    "language": "fr",
+    "authors": [
+      "yorik100"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries"
+    ],
+    "version": 33,
+    "internalName": "Purstream",
+    "description": "Purstream · films et séries en français, recherche et lecture natives",
+    "url": "https://raw.githubusercontent.com/yorik100/Cloudstream/builds/Purstream.cs3",
+    "name": "Purstream"
+  }
+]
