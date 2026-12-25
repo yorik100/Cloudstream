@@ -135,7 +135,7 @@ internal class FlemmixKeepPlayerVisible(
             // Reschedule from Android independently of JS callback delivery.
             // Some pages suspend callbacks when another view covers Chromium.
             handler.postDelayed(this, INTERVAL_MS)
-            if (webView.parent == null) return
+            if (!FlemmixDesktopWebView.isUsable(webView)) return
             val now = android.os.SystemClock.elapsedRealtime()
             // Avoid piling up JS evaluations. If a callback is lost, the
             // watchdog permits a new evaluation after 1.5 seconds.
@@ -189,7 +189,7 @@ internal class FlemmixKeepPlayerVisible(
         lateinit var attempt: Runnable
         attempt = Runnable {
             if (completed) return@Runnable
-            if (!running || webView.parent == null) {
+            if (!running || !FlemmixDesktopWebView.isUsable(webView)) {
                 complete(false)
                 return@Runnable
             }

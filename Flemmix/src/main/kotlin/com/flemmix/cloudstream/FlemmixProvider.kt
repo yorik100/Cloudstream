@@ -93,7 +93,13 @@ class FlemmixProvider : MainAPI() {
     // Aggregate information only. Never retain cookies, page addresses or titles here.
     @Volatile
     internal var playbackReport = "Aucune demande de lecture depuis le démarrage."
-        private set
+        private set(value) {
+            field = value
+            // CS3D runs the resolver in a sandbox and the options in a fresh
+            // in-app plugin instance. A field in one instance is not visible
+            // to the other, so persist only this bounded, aggregate report.
+            FlemmixPlaybackDiagnostics.record(value)
+        }
 
     private val domainResolver = FlemmixDomainResolver(browserHeaders)
     private val playerParser = FlemmixPlayerParser { value ->
@@ -1192,8 +1198,12 @@ class FlemmixProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean = coroutineScope {
-        playbackReport = "Demande de lecture invalide."
-        val request = runCatching { FlemmixPlaybackRequest.decode(data) }.getOrNull() ?: return@coroutineScope false
+        playbackReport = "Demande de lecture reçue · décodage en cours."
+        val request = runCatching { FlemmixPlaybackRequest.decode(data) }.getOrNull()
+            ?: run {
+                playbackReport = "Demande de lecture invalide (données non reconnues)."
+                return@coroutineScope false
+            }
         val item = request.episode?.let { "Épisode $it" } ?: "Film"
         var state = ""
         playbackReport = "$item · domaine en cours de résolution"
@@ -1410,6 +1420,7 @@ class FlemmixProvider : MainAPI() {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
+            FlemmixPlaybackDiagnostics.event("Erreur fiche WebView : ${error.javaClass.simpleName}")
             null
         }
         extractorReports += "Fiche WebView : ${ficheClicks?.status ?: "indisponible"}"

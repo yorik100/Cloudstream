@@ -40,13 +40,14 @@ class FlemmixPlugin : Plugin() {
                         }
                     }
                     AlertDialog.Builder(activity)
-                        .setTitle("Flemmix v66 · WebView opacité 0.00")
-                        .setMessage(provider.playbackReport)
+                        .setTitle("Flemmix v69 · diagnostic CS3D")
+                        .setMessage(FlemmixPlaybackDiagnostics.readForOptions(activity, provider.playbackReport))
                         .setView(showWebView)
                         .setNeutralButton("Copier le diagnostic") { _, _ ->
                             val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             clipboard?.setPrimaryClip(
-                                ClipData.newPlainText("Flemmix diagnostic", provider.playbackReport),
+                                ClipData.newPlainText("Flemmix diagnostic",
+                                    FlemmixPlaybackDiagnostics.readForOptions(activity, provider.playbackReport)),
                             )
                         }
                         .setNegativeButton("Tester les extracteurs") { _, _ -> FlemmixExtractorTest.show(activity, discoveryScope, provider) }

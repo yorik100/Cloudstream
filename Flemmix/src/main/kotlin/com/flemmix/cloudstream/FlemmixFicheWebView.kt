@@ -103,6 +103,7 @@ internal object FlemmixFicheWebView {
     private fun nativeNeutralTap(view: WebView, handler: Handler, done: (Boolean) -> Unit) {
         val receiver = view as? FlemmixAutomationTouchTarget ?: run { done(false); return }
         val started = SystemClock.elapsedRealtime()
+        val desktop = FlemmixDesktopWebView.isDesktop
         var finished = false
         val overlayId = "__flemmix_neutral_native_tap_v61"
         val prepare = """
@@ -124,7 +125,8 @@ internal object FlemmixFicheWebView {
               el.addEventListener('touchstart',function(){window.__flemmixNativeTapObservedV61.down=true;});
               el.addEventListener('click',function(){window.__flemmixNativeTapObservedV61.click=true;});
               document.body.appendChild(el);
-              return JSON.stringify({x:x,y:y,w:window.innerWidth,h:window.innerHeight});
+              return JSON.stringify({x:x,y:y,w:window.innerWidth,h:window.innerHeight,
+                pixelRatio:window.devicePixelRatio||1});
             })()
         """.trimIndent()
         val check = """
@@ -168,8 +170,10 @@ internal object FlemmixFicheWebView {
         }
         lateinit var attempt: Runnable
         attempt = Runnable {
-            if (finished || view.parent == null) { finish(false); return@Runnable }
-            if (view.width <= 40 || view.height <= 40) {
+            if (finished || !FlemmixDesktopWebView.isUsable(view)) { finish(false); return@Runnable }
+            // CS3D's remote WebView owns a real browser, but its Android View
+            // in the sandbox often has zero size because no layout runs there.
+            if (!desktop && (view.width <= 40 || view.height <= 40)) {
                 if (SystemClock.elapsedRealtime()-started < 3_000L)
                     handler.postDelayed(attempt, 120L)
                 else finish(false)
@@ -188,7 +192,7 @@ internal object FlemmixFicheWebView {
                     val box = runCatching { JSONObject(text) }.getOrNull()
                     if (box == null) { finish(false); return@evaluateJavascript }
                     handler.postDelayed({
-                        if (finished || view.parent == null) { cleanAndFinish(false); return@postDelayed }
+                        if (finished || !FlemmixDesktopWebView.isUsable(view)) { cleanAndFinish(false); return@postDelayed }
                         try {
                             view.evaluateJavascript(check) { checked ->
                                 if (finished) return@evaluateJavascript
@@ -199,9 +203,18 @@ internal object FlemmixFicheWebView {
                                 val width = box.optDouble("w",0.0)
                                 val height = box.optDouble("h",0.0)
                                 if (width <= 0.0 || height <= 0.0) { cleanAndFinish(false); return@evaluateJavascript }
-                                val x = (box.optDouble("x")/width*view.width).toFloat()
-                                val y = (box.optDouble("y")/height*view.height).toFloat()
-                                if (x < 0 || y < 0 || x >= view.width || y >= view.height) {
+                                // The remote WebView's simulated Android width can
+                                // be zero. In that case, use the *actual* browser
+                                // viewport measured by JavaScript, and account for
+                                // desktop device scaling before CS3D forwards the
+                                // mouse event to the browser host.
+                                val ratio = box.optDouble("pixelRatio", 1.0)
+                                    .takeIf { it.isFinite() && it > 0.0 && it <= 4.0 } ?: 1.0
+                                val viewW = if (desktop) width * ratio else view.width.toDouble()
+                                val viewH = if (desktop) height * ratio else view.height.toDouble()
+                                val x = (box.optDouble("x") / width * viewW).toFloat()
+                                val y = (box.optDouble("y") / height * viewH).toFloat()
+                                if (x < 0 || y < 0 || x >= viewW || y >= viewH) {
                                     cleanAndFinish(false); return@evaluateJavascript
                                 }
                                 val now = SystemClock.uptimeMillis()
@@ -351,6 +364,8 @@ internal object FlemmixFicheWebView {
 
         val main = Handler(Looper.getMainLooper())
         val done = AtomicBoolean(false)
+        FlemmixPlaybackDiagnostics.event("Fiche WebView : démarrage, plateforme=" +
+            (if (FlemmixDesktopWebView.isDesktop) "CS3D" else "Android"))
         val embeds = linkedMapOf<String, String>()
         val languagesByToken = linkedMapOf<String, String>()
         var firstEmbed: String? = null
@@ -371,6 +386,7 @@ internal object FlemmixFicheWebView {
             scrollKeeper = null
             val result = Result(firstEmbed, embeds.toMap(), attempted, resolved,
                 status, languagesByToken.toMap())
+            FlemmixPlaybackDiagnostics.event("Fiche WebView : $status ; clics=$attempted ; iframes=$resolved")
             main.post {
                 runCatching {
                     view?.let { w ->
@@ -632,7 +648,10 @@ internal object FlemmixFicheWebView {
                 } else if (activity != null) {
                     FlemmixWebViewPanel.attachBehind(activity, w)
                 } else false
-                if (!attached) {
+                // On CS3D the actual browser is hosted remotely. The worker's
+                // simulated Activity may have no drawable root; a parent in
+                // this process is therefore *not* a browser-readiness test.
+                if (!attached && !FlemmixDesktopWebView.isDesktop) {
                     finish("impossible d'attacher la WebView de fiche à la fenêtre Android")
                     return@post
                 }
